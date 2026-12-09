@@ -182,27 +182,48 @@ async fn live_tls_notifications_recheck_channel_policy() -> Result<()> {
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let stream =
-        tokio::net::TcpStream::connect(tls.origin.strip_prefix("https://").context("TLS origin")?)
-            .await?;
-    let stream = TlsConnector::from(Arc::new(config))
-        .connect(
-            rustls::pki_types::ServerName::try_from("localhost")?,
-            stream,
+    let config = Arc::new(config);
+    let connect = || async {
+        let stream = tokio::net::TcpStream::connect(
+            tls.origin.strip_prefix("https://").context("TLS origin")?,
         )
         .await?;
-    let mut request = format!(
-        "{}/api/v1/events",
-        tls.origin.replacen("https://", "wss://", 1)
-    )
-    .into_client_request()?;
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {}", member.token).parse()?);
-    request
-        .headers_mut()
-        .insert("sec-websocket-protocol", WS_PROTOCOL.parse()?);
-    let (mut socket, _) = tokio_tungstenite::client_async(request, stream).await?;
+        let stream = TlsConnector::from(config.clone())
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost")?,
+                stream,
+            )
+            .await?;
+        let mut request = format!(
+            "{}/api/v1/events",
+            tls.origin.replacen("https://", "wss://", 1)
+        )
+        .into_client_request()?;
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {}", member.token).parse()?);
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", WS_PROTOCOL.parse()?);
+        Ok::<_, anyhow::Error>(tokio_tungstenite::client_async(request, stream).await?.0)
+    };
+    let mut socket = connect().await?;
+    async fn next_notice(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Result<tokio_tungstenite::tungstenite::Bytes> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Binary(bytes))) => return Ok::<_, anyhow::Error>(bytes),
+                    Some(Ok(Message::Ping(_))) => socket.flush().await?,
+                    other => anyhow::bail!("expected authenticated notice, got {other:?}"),
+                }
+            }
+        })
+        .await?
+    }
     // The second allowed route is an ordering barrier: a denied route must not
     // emit a notice, while the same established connection remains useful.
     for (expected_route, sequence) in [(&routes[0], 1), (&routes[2], 2), (&routes[1], 5)] {
@@ -216,22 +237,23 @@ async fn live_tls_notifications_recheck_channel_policy() -> Result<()> {
             .0
             .notifications
             .send((expected_route.clone(), sequence))?;
-        let received = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match socket.next().await {
-                    Some(Ok(Message::Binary(bytes))) => return Ok::<_, anyhow::Error>(bytes),
-                    Some(Ok(Message::Ping(_))) => socket.flush().await?,
-                    other => anyhow::bail!("expected authenticated notice, got {other:?}"),
-                }
-            }
-        })
-        .await??;
+        let received = next_notice(&mut socket).await?;
         assert_eq!(
             received.as_ref(),
             notification(expected_route, sequence)?.as_slice()
         );
     }
     socket.close(None).await?;
+    let mut reconnected = connect().await?;
+    for (route, sequence) in [(&routes[0], 6), (&routes[2], 7), (&routes[1], 8)] {
+        service.0.notifications.send((route.clone(), sequence))?;
+    }
+    assert_eq!(
+        next_notice(&mut reconnected).await?.as_ref(),
+        notification(&routes[1], 8)?.as_slice(),
+        "a new connection must filter both revoked routes"
+    );
+    reconnected.close(None).await?;
     Ok(())
 }
 

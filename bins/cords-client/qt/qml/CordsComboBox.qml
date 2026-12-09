@@ -13,6 +13,30 @@ ComboBox {
     palette.button: Theme.elevated
     palette.highlight: Theme.selected
     palette.highlightedText: Theme.text
+    delegate: ItemDelegate {
+        id: option
+        required property int index
+        width: control.popup.width
+        implicitHeight: Theme.controlHeight
+        text: control.textAt(index)
+        font: control.font
+        enabled: control.enabled
+        highlighted: control.highlightedIndex === index
+
+        contentItem: Text {
+            text: option.text
+            font: option.font
+            color: option.enabled ? Theme.text : Theme.muted
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+        }
+        background: Rectangle {
+            color: option.enabled && (option.highlighted || option.index === control.currentIndex)
+                   ? Theme.selected : option.enabled && option.hovered ? Theme.hover : Theme.elevated
+            border.color: Theme.focus
+            border.width: option.enabled && (option.highlighted || option.visualFocus) ? 2 : 0
+        }
+    }
     background: Rectangle {
         color: control.hovered ? Theme.hover : Theme.rail
         radius: Theme.radius
