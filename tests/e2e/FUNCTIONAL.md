@@ -72,6 +72,12 @@ procedure.
 | `CORDS-FUNC-GUI-010` | Authenticate the existing member from an independently verified fresh session. Record how the fresh session was established. |
 | `CORDS-FUNC-GUI-011` | Disconnect the member, restart the owned server with its persistent storage, verify server readiness, and reconnect the member. |
 
+With the isolated Linux launcher, create an empty `restart-member` file in
+the guest run directory before closing the member window normally for
+GUI-008. Wait for `control.env` to publish the new member PID, resolve its
+new window ID, and unlock the existing vault. The launcher treats a crash
+or exit without an armed restart as an error.
+
 For each row, require the control channel to receive a new marker to confirm
 the connection is active. Verify the restricted channel is absent and the
 member cannot read its new markers or participate in MLS. Supplement the GUI

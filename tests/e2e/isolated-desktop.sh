@@ -26,13 +26,27 @@ mkdir -m 700 "$run/owner" "$run/member"
 CORDS_CLIENT_STATE="$run/owner" CORDS_CLIENT_CA="$ca" \
     "$package/bin/Cords" --window-size 1080x760 > "$run/owner.log" 2>&1 &
 owner=$!
-CORDS_CLIENT_STATE="$run/member" CORDS_CLIENT_CA="$ca" \
-    "$package/bin/Cords" --window-size 1080x760 > "$run/member.log" 2>&1 &
-member=$!
+start_member() {
+    CORDS_CLIENT_STATE="$run/member" CORDS_CLIENT_CA="$ca" \
+        "$package/bin/Cords" --window-size 1080x760 >> "$run/member.log" 2>&1 &
+    member=$!
+    timeout 15 xdotool search --sync --onlyvisible --pid "$member" > /dev/null
+    printf 'export DISPLAY=%q XAUTHORITY=%q\nOWNER_PID=%q MEMBER_PID=%q\n' \
+        "$DISPLAY" "$XAUTHORITY" "$owner" "$member" > "$run/control.env.pending"
+    mv -- "$run/control.env.pending" "$run/control.env"
+}
 timeout 15 xdotool search --sync --onlyvisible --pid "$owner" > /dev/null
-timeout 15 xdotool search --sync --onlyvisible --pid "$member" > /dev/null
-printf 'export DISPLAY=%q XAUTHORITY=%q\nOWNER_PID=%q MEMBER_PID=%q\n' \
-    "$DISPLAY" "$XAUTHORITY" "$owner" "$member" > "$run/control.env"
-while [[ ! -e "$run/stop" ]] && kill -0 "$owner" "$member"; do sleep 1; done
+start_member
+while [[ ! -e "$run/stop" ]] && kill -0 "$owner"; do
+    if ! kill -0 "$member"; then
+        # A restart is armed before closing the member window. Require a clean
+        # exit so a crash during the scenario still fails the launcher.
+        [[ -f "$run/restart-member" ]]
+        wait "$member"
+        rm -- "$run/restart-member"
+        start_member
+    fi
+    sleep 1
+done
 [[ -e "$run/stop" ]]
 GUEST
