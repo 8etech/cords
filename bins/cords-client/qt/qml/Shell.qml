@@ -968,6 +968,10 @@ Item {
     CordsDialog {
         id: createChannel
         title: "Create channel"
+        onAboutToShow: {
+            channelName.clear();
+            publicChannel.checked = false;
+        }
         ColumnLayout {
             width: parent.width
             spacing: 12

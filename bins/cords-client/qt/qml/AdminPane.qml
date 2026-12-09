@@ -246,13 +246,13 @@ Item {
                         GridLayout {
                             columns: 3
                             CordsLabel { text: "Visibility" }
-                            CordsComboBox { id: visibilityChoice; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Visibility override" }
+                            CordsComboBox { id: visibilityChoice; Layout.minimumWidth: 116; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Visibility override" }
                             CordsLabel { text: overrideEditor.inherited("channel.view") }
                             CordsLabel { text: "Read messages" }
-                            CordsComboBox { id: readChoice; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Read override" }
+                            CordsComboBox { id: readChoice; Layout.minimumWidth: 116; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Read override" }
                             CordsLabel { text: overrideEditor.inherited("channel.read") }
                             CordsLabel { text: "Send messages" }
-                            CordsComboBox { id: writeChoice; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Write override" }
+                            CordsComboBox { id: writeChoice; Layout.minimumWidth: 116; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Write override" }
                             CordsLabel { text: overrideEditor.inherited("channel.write") }
                         }
                         RowLayout {
