@@ -306,6 +306,10 @@ mod tests {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
         let store = SqliteStore::connect(&url).await?;
         store.migrate(&source).await?;
+        let upgraded_version: i64 = sqlx::query_scalar("SELECT version FROM cords_schema_metadata")
+            .fetch_one(store.pool())
+            .await?;
+        assert!(upgraded_version >= 3);
         // An older migration set must reject this isolated upgraded fixture;
         // it cannot silently downgrade its schema.
         let older = directory.path().join("older-migrations");
@@ -322,7 +326,7 @@ mod tests {
         let version: i64 = sqlx::query_scalar("SELECT version FROM cords_schema_metadata")
             .fetch_one(store.pool())
             .await?;
-        assert_eq!(version, 3);
+        assert_eq!(version, upgraded_version);
         store.pool().close().await;
         Ok(())
     }

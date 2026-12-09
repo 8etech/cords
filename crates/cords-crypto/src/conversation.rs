@@ -374,11 +374,14 @@ mod tests {
         assert_eq!(a.roster("channel")?.len(), 2);
         let removal = a.remove("channel", "b")?;
         assert!(ConversationCrypto::application_epoch("channel", &removal).is_err());
+        let offline_b = ConversationCrypto::restore(&b.snapshot()?)?;
         a.merge_pending("channel")?;
         assert!(matches!(b.process("channel", &removal)?, Processed::Commit));
+        let after_removal = a.encrypt("channel", b"excluded")?;
+        assert!(b.process("channel", &after_removal).is_err());
         assert!(
-            b.process("channel", &a.encrypt("channel", b"excluded")?)
-                .is_err()
+            offline_b.process("channel", &after_removal).is_err(),
+            "an offline removed device must not decrypt ciphertext from the new epoch"
         );
         assert!(b.rejoin("channel", &commit.welcome).is_err());
         assert!(b.rejoin("channel", b"invalid welcome").is_err());
