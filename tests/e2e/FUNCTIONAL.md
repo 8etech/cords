@@ -46,4 +46,41 @@ The server checks the current scoped management permission and role hierarchy, s
 
 The PostgreSQL procedure CORDS-FUNC-WIRE-006 applies an encrypted channel read denial through the authenticated policy API and verifies that it queues a signed removal and fences application messages until the authorized commit succeeds.
 
+`CORDS-FUNC-WIRE-004` verifies that an authenticated TLS event connection still
+receives notices from the allowed route after read revocation, while notices
+from the public and encrypted restricted routes are suppressed. Repeat with a
+new connection using the same credentials. The socket is server-wide, so it
+must continue working for authorized routes. The test injects route notices
+at the server's broadcast boundary. Use WIRE-009 for the separate content and
+fresh-session checks.
+
+### Revoked access after reconnect
+
+Run against a newly provisioned server with the packaged client. Create an
+owner and independent ordinary member. Before each procedure, use the native
+editor to establish access and exchange markers on a public control and an
+encrypted test channel. Revoke the member's read permission through the native
+editor. Wait until an authorized member can send a new marker in the encrypted
+channel after exclusion. Keep both marker values synthetic and unique per
+procedure.
+
+| ID | Reconnection procedure |
+|---|---|
+| `CORDS-FUNC-GUI-007` | Interrupt only the member client's connectivity to the owned server, then restore it. Leave the client process running. |
+| `CORDS-FUNC-GUI-008` | Close the member client fully and reopen the same vault in a new packaged client process. |
+| `CORDS-FUNC-GUI-009` | Lock the member vault and unlock it in the same process. |
+| `CORDS-FUNC-GUI-010` | Authenticate the existing member from an independently verified fresh session. Record how the fresh session was established. |
+| `CORDS-FUNC-GUI-011` | Disconnect the member, restart the owned server with its persistent storage, verify server readiness, and reconnect the member. |
+
+For each row, require the control channel to receive a new marker to confirm
+the connection is active. Verify the restricted channel is absent and the
+member cannot read its new markers or participate in MLS. Supplement the GUI
+with a known-ID request for history, attachment content, and MLS Welcome
+material using the member's authenticated session. Record those outcomes
+individually. Prior plaintext cached by an authorized member is outside the
+future-access check. Verify cryptographic exclusion separately by giving a
+copy of the new ciphertext to the previously enrolled device's retained
+pre-exclusion test state and checking that decryption fails. Keep all secrets
+and raw client state out of exported evidence.
+
 For `CORDS-FUNC-GUI-006`, open a saved role's Manage Members pane, switch to Channels, then return to Roles & permissions. The role catalog should reopen with the editor closed and without an invalid-role request. If the role has unsaved edits, canceling the discard prompt should keep the editor open.
