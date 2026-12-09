@@ -89,4 +89,15 @@ copy of the new ciphertext to the previously enrolled device's retained
 pre-exclusion test state and checking that decryption fails. Keep all secrets
 and raw client state out of exported evidence.
 
+### Rejected-send presentation
+
+For `CORDS-CHANNEL-RC-002`, keep a member enrolled in an encrypted route, deny
+only Send through the owner’s native permission editor, and submit a unique
+marker from the member. The server must reject it and the peer must never see
+it. In the member’s GUI, the marker may remain as a draft or a clearly labeled
+failed send. It must not appear as a successfully delivered message. Restart
+the member and, after a later authorized re-enrollment, inspect the transcript
+again. Record the local presentation independently of server authorization.
+See `CORDS-DEF-CHANNEL-001` in the release-candidate acceptance report.
+
 For `CORDS-FUNC-GUI-006`, open a saved role's Manage Members pane, switch to Channels, then return to Roles & permissions. The role catalog should reopen with the editor closed and without an invalid-role request. If the role has unsaved edits, canceling the discard prompt should keep the editor open.
