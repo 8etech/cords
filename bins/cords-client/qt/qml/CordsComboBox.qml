@@ -21,6 +21,7 @@ ComboBox {
         text: control.textAt(index)
         font: control.font
         enabled: control.enabled
+        hoverEnabled: true
         highlighted: control.highlightedIndex === index
 
         contentItem: Text {

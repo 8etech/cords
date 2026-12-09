@@ -11,6 +11,7 @@ TestCase {
     Cords.CordsButton { id: button; x: 20; y: 20; text: "Send message"; property int activations: 0; onClicked: activations++ }
     Cords.CordsField { id: field; x: 20; y: 90; placeholderText: "Message" }
     Cords.CordsCheck { id: check; x: 20; y: 150; text: "Reduced motion" }
+    Cords.CordsComboBox { id: permissions; x: 20; y: 190; width: 135; model: ["Inherit", "Allow", "Deny"] }
     Cords.CordsIconButton { id: iconButton; x: 300; y: 20; iconName: "refresh"; text: "Refresh requests"; property int activations: 0; onClicked: activations++ }
     Cords.CordsMenu {
         id: menu
@@ -71,6 +72,44 @@ TestCase {
         tryCompare(menu, "opened", true)
         keyClick(Qt.Key_Escape)
         tryCompare(menu, "opened", false)
+    }
+    function test_permission_dropdown_theme_data() {
+        return [{ tag: "dark", appearance: "dark" }, { tag: "light", appearance: "light" }]
+    }
+    function test_permission_dropdown_theme(data) {
+        const previous = Cords.Theme.appearance
+        try {
+            Cords.Theme.appearance = data.appearance
+            permissions.currentIndex = 0
+            mouseClick(permissions)
+            tryCompare(permissions.popup, "opened", true)
+            const list = permissions.popup.contentItem
+            const selected = list.itemAtIndex(0)
+            const allow = list.itemAtIndex(1)
+            const normal = list.itemAtIndex(2)
+            compare(selected.text, "Inherit")
+            compare(selected.background.color, Cords.Theme.selected)
+            compare(normal.background.color, Cords.Theme.elevated)
+            compare(normal.contentItem.color, Cords.Theme.text)
+            keyClick(Qt.Key_Down)
+            tryCompare(allow, "highlighted", true)
+            compare(allow.background.border.color, Cords.Theme.focus)
+            compare(allow.background.border.width, 2)
+            mouseMove(normal, normal.width / 2, normal.height / 2)
+            tryCompare(normal, "hovered", true)
+            verify(normal.background.color === Cords.Theme.hover ||
+                   normal.background.color === Cords.Theme.selected)
+            mouseClick(normal)
+            tryCompare(permissions, "currentIndex", 2)
+            tryCompare(permissions.popup, "opened", false)
+            permissions.enabled = false
+            mouseClick(permissions)
+            verify(!permissions.popup.opened)
+        } finally {
+            permissions.popup.close()
+            permissions.enabled = true
+            Cords.Theme.appearance = previous
+        }
     }
     function test_semantic_text_contrast() {
         const previous = Cords.Theme.appearance
