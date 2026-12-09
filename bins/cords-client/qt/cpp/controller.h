@@ -77,6 +77,8 @@ public:
     Q_INVOKABLE void removeDevice(QString channel, QString device);
     Q_INVOKABLE void revokeDevice();
     Q_INVOKABLE void loadRoles();
+    Q_INVOKABLE void loadChannelOverrides(QString route);
+    Q_INVOKABLE void saveChannelOverride(QString route, QString role, qint64 revision, int visibility, int read, int write);
     Q_INVOKABLE void loadAccountRoles(QString account);
     Q_INVOKABLE void loadRoleMembers(QString role, bool assigned, QString after = {});
     Q_INVOKABLE void putRole(QVariantMap role, quint64 revision, QString requestId);

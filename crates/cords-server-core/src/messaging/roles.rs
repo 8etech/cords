@@ -254,6 +254,25 @@ pub(super) async fn change(
     s.authorize_mutation(&mut tx, &headers, &member, None)
         .await?;
     let actor = administrative_subject(&s, &mut tx, &member.value, &[]).await?;
+    if let RoleChange::SetChannelOverride { channel_id, .. } = &request.change {
+        s.require_current_policy(
+            &mut tx,
+            &member.value,
+            Permission::ManageChannelPermissions,
+            Some(channel_id),
+        )
+        .await?;
+        if !actor.owner {
+            for permission in [
+                Permission::ViewChannel,
+                Permission::ReadMessages,
+                Permission::SendMessages,
+            ] {
+                s.require_current_policy(&mut tx, &member.value, permission, Some(channel_id))
+                    .await?;
+            }
+        }
+    }
     let mut affected_routes = Vec::new();
     let revision = if let Some(revision) =
         persistence::committed_revision(&mut tx, &member.value.device_id, &request).await?
@@ -278,6 +297,9 @@ pub(super) async fn change(
         )
         .await?;
         affected_routes = reconcile_channel_access(&s, &mut tx, revision).await?;
+        if let RoleChange::SetChannelOverride { channel_id, .. } = &request.change {
+            affected_routes.push(channel_id.clone());
+        }
         revision
     };
     let response = s.sign(RoleChangeReceipt {
@@ -294,6 +316,68 @@ pub(super) async fn change(
         let _ = s.0.notifications.send((route, 0));
     }
     Ok(Json(response))
+}
+
+pub(super) async fn channel_overrides(
+    State(s): State<Service>,
+    headers: HeaderMap,
+    Path(route): Path<String>,
+) -> Result<Json<Signed<cords_protocol::roles::ChannelOverrides>>> {
+    use cords_protocol::roles::{ChannelOverrides, DEFAULT_ROLE, Overrides};
+    let member = s.authenticate(&headers, "channel.read").await?;
+    let mut tx = s.0.store.pool().begin().await?;
+    s.authorize_session(&mut tx, &headers, &member).await?;
+    let actor = administrative_subject(&s, &mut tx, &member.value, &[]).await?;
+    s.require_current_policy(
+        &mut tx,
+        &member.value,
+        Permission::ManageChannelPermissions,
+        Some(&route),
+    )
+    .await?;
+    let snapshot = persistence::load(&mut tx).await?;
+    let policy = snapshot
+        .policy
+        .filter(|_| snapshot.active)
+        .ok_or_else(denied)?;
+    let (rules, category): (String, String) = sqlx::query_as(
+        "SELECT p.overrides,COALESCE(g.overrides,'{}') FROM channel_access_policy p LEFT JOIN channel_categories g ON g.id=p.category_id WHERE p.channel_id=$1",
+    ).bind(&route).fetch_one(&mut *tx).await?;
+    let rules: Overrides = parse(&rules)?;
+    let category: Overrides = parse(&category)?;
+    let mut inherited = std::collections::BTreeMap::new();
+    let mut editable = std::collections::BTreeSet::new();
+    for id in policy.roles().keys() {
+        let mut subject = actor.clone();
+        subject.owner = false;
+        subject.roles = [id.clone()].into();
+        let mut lower = rules.clone();
+        lower.remove(id);
+        if id != DEFAULT_ROLE {
+            lower.retain(|role, _| role == DEFAULT_ROLE);
+        }
+        let access = policy
+            .access(&subject, &category, &lower)
+            .map_err(persistence::Error::from)?;
+        inherited.insert(id.clone(), access.permissions);
+        if policy
+            .can_edit_channel_role(&actor, id)
+            .map_err(persistence::Error::from)?
+        {
+            editable.insert(id.clone());
+        }
+    }
+    let result = s.sign(ChannelOverrides {
+        server_id: s.0.identity.server_id(),
+        channel_id: route,
+        revision: uint(snapshot.revision)?,
+        roles: policy.roles().values().cloned().collect(),
+        rules,
+        inherited,
+        editable,
+    })?;
+    tx.commit().await?;
+    Ok(Json(result))
 }
 
 /// Role mutations can only subtract existing delivery here. A role grant never

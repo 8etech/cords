@@ -32,7 +32,7 @@ ColumnLayout {
     readonly property var displayedRows: {
         const people = desktop.state.people || ({});
         const term = search.text.trim().toLocaleLowerCase();
-        return (current ? page.rows || [] : []).filter(row => !term || (row.account + " " + (people[row.account] || ({})).name).toLocaleLowerCase().includes(term));
+        return (current ? page.rows || [] : []).filter(row => !term || (row.account + " " + ((people[row.account] || ({})).name || "")).toLocaleLowerCase().includes(term));
     }
     spacing: 10
     function reset() {
@@ -47,7 +47,7 @@ ColumnLayout {
         autoRevision = -1;
         search.clear();
         removal.close();
-        pendingRead = visible && saved;
+        pendingRead = visible && saved && !!roleId;
         Qt.callLater(readPending);
     }
     function readPending() {
@@ -57,7 +57,7 @@ ColumnLayout {
         }
     }
     function reload(after) {
-        if (!saved || !visible || desktop.busy || stage || scope !== currentScope) return;
+        if (!saved || !roleId || !visible || desktop.busy || stage || scope !== currentScope) return;
         stage = "read";
         autoRevision = desktop.state.revision;
         desktop.loadRoleMembers(roleId, !adding, after);
@@ -184,7 +184,7 @@ ColumnLayout {
             ColumnLayout {
                 id: labels
                 Layout.fillWidth: true
-                CordsLabel { text: member.person.name || "Member"; Layout.fillWidth: true; maximumLineCount: 2; elide: Text.ElideRight }
+                CordsLabel { text: member.person.name || "Unnamed account"; Layout.fillWidth: true; maximumLineCount: 2; elide: Text.ElideRight }
                 CordsLabel { text: member.modelData.account; color: Theme.secondary; font.pixelSize: Theme.captionSize; Layout.fillWidth: true; maximumLineCount: 2; elide: Text.ElideMiddle }
             }
             CordsCheck {

@@ -207,6 +207,15 @@ impl ConversationCrypto {
     pub fn merge_pending(&self, route: &str) -> Result<(), CryptoError> {
         checked(self.group(route)?.merge_pending_commit(&self.provider))
     }
+    /// Discard a locally staged member commit after the relay conclusively rejected it.
+    /// # Errors
+    /// Returns an error if the group is missing or its storage cannot be updated.
+    pub fn discard_rejected_commit(&self, route: &str) -> Result<(), CryptoError> {
+        checked(
+            self.group(route)?
+                .clear_pending_commit(self.provider.storage()),
+        )
+    }
     /// Stage cryptographic removal; persist and obtain relay acceptance before merging.
     /// # Errors
     /// Returns an error if the device is absent or MLS rejects the removal.
@@ -358,6 +367,11 @@ mod tests {
             Processed::Application { .. }
         ));
         assert_eq!(a.epoch("channel")?, 1);
+        let _rejected = a.remove("channel", "b")?;
+        let a = ConversationCrypto::restore(&a.snapshot()?)?;
+        a.discard_rejected_commit("channel")?;
+        assert_eq!(a.epoch("channel")?, 1);
+        assert_eq!(a.roster("channel")?.len(), 2);
         let removal = a.remove("channel", "b")?;
         assert!(ConversationCrypto::application_epoch("channel", &removal).is_err());
         a.merge_pending("channel")?;

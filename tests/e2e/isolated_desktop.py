@@ -1,0 +1,107 @@
+"""Launch a verified Linux client package in an owned VM with a private X display."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+
+from deployment import Deployment
+from framework import prepare
+from host import ROOT, Results, VM, command, new_run, wait
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('package', type=Path)
+    parser.add_argument('server_source', type=Path)
+    parser.add_argument('--server-binary', type=Path, help='Run-owned release binary listed in the server build receipt')
+    args = parser.parse_args()
+    package, source = args.package.resolve(), args.server_source.resolve()
+    if not all(path.is_relative_to(ROOT / 'runs') for path in (package, source)):
+        parser.error('Package and verified server source must be under the owned runs root')
+    if not package.name.startswith('cords-client-linux-x86_64-') or package.suffixes[-2:] != ['.tar', '.gz']:
+        parser.error('Expected a Linux client package')
+    receipt = json.loads((package.parent / 'build-receipt.json').read_text())
+    if digest(package) != receipt['artifacts'][package.name]:
+        parser.error('Client package does not match its build receipt')
+    server_receipt = json.loads((source.parent / 'build-receipt.json').read_text())
+    binary = args.server_binary.resolve() if args.server_binary else ROOT / 'cache/linux-target/release/cords-server'
+    if args.server_binary and not binary.is_relative_to(source.parent):
+        parser.error('Explicit server binary must stay in the verified server source run')
+    if digest(binary) != server_receipt['artifacts']['cords-server']:
+        parser.error('Cached server binary does not match the verified source run')
+    with (ROOT / 'suite.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return exercise(package, source, binary)
+
+
+def exercise(package, source, binary):
+    prepare()
+    run = new_run()
+    results = Results(run)
+    print('RUN=' + str(run), flush=True)
+    server = Deployment(run, source, binary)
+    vm = None
+    desktop = None
+    try:
+        server.start()
+        vm = VM(run, 'desktop')
+        vm.start()
+        vm.ssh('sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade '
+               '--no-install-recommends xvfb xauth openbox x11-utils xdotool imagemagick x11vnc '
+               'libx11-xcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 '
+               'libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxkbcommon-x11-0 '
+               'libegl1 libgl1 libopengl0 libwayland-client0 libwayland-egl1 libvulkan1', timeout=600)
+        scp = ['scp', *vm.ssh_argv('')[1:-2]]
+        for item, name in ((package, 'client.tar.gz'), (server.ca, 'cords-ca.crt'),
+                           (Path(__file__).with_name('isolated-desktop.sh'), 'isolated-desktop.sh'),
+                           (Path(__file__).with_name('isolated-desktop-input.sh'), 'isolated-desktop-input.sh')):
+            command([*scp, item, f'testuser@{vm.ip}:{name}'], timeout=180)
+        package_hash = digest(package)
+        vm.ssh(f'test "$(sha256sum ~/client.tar.gz | cut -d" " -f1)" = {shlex.quote(package_hash)} '
+               '&& mkdir ~/cords-package && tar -xf ~/client.tar.gz --strip-components=1 -C ~/cords-package')
+        with (run / 'desktop.log').open('w', encoding='utf-8') as log:
+            desktop = subprocess.Popen(vm.ssh_argv('bash ~/isolated-desktop.sh ~/cords-package ~/cords-desktop ~/cords-ca.crt'),
+                                       stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        wait(lambda: subprocess.run(vm.ssh_argv('test -s ~/cords-desktop/control.env'),
+                                    capture_output=True, check=False).returncode == 0, 60, 'Private X display readiness')
+        (run / 'desktop-ready.json').write_text(json.dumps(dict(origin=server.origin, guest=vm.ip, package_sha256=package_hash)))
+        results.record('CORDS-REMEDIATION-DESKTOP-SETUP', 'pass', 'Two packaged clients launched on private guest X11')
+        desktop.wait(timeout=960)
+        results.record('CORDS-REMEDIATION-DESKTOP-EXIT', 'pass' if desktop.returncode == 0 else 'error',
+                       f'Desktop launcher exit {desktop.returncode}')
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        results.record('CORDS-REMEDIATION-DESKTOP-INFRA', 'error', type(error).__name__)
+    finally:
+        if desktop is not None and desktop.poll() is None:
+            desktop.terminate()
+            desktop.wait(timeout=15)
+        try:
+            if vm is not None:
+                if vm.ip:
+                    diagnostics = run / 'private-desktop-logs'
+                    diagnostics.mkdir(exist_ok=True, mode=0o700)
+                    scp = ['scp', *vm.ssh_argv('')[1:-2]]
+                    try:
+                        subprocess.run([*scp, f'testuser@{vm.ip}:cords-desktop/*.log', diagnostics],
+                                       check=False, timeout=30)
+                    except (OSError, subprocess.TimeoutExpired) as error:
+                        results.record('CORDS-REMEDIATION-DESKTOP-LOGS', 'error', type(error).__name__)
+                vm.stop_collect()
+        finally:
+            server.close()
+    return 2 if any(case['state'] == 'error' for case in results.cases) else 0
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    raise SystemExit(main())

@@ -145,20 +145,31 @@ async fn live_tls_notifications_recheck_channel_policy() -> Result<()> {
     let (member_id, member_contact) = identity()?;
     let member = join(&service, &member_id, member_contact).await?;
     let mut routes = Vec::new();
-    for name in ["access removed", "access retained"] {
-        routes.push(
-            create_channel(
-                State(service.clone()),
-                headers(&owner)?,
-                Json(ChannelCreate {
-                    confidentiality_mode: ConfidentialityMode::Public,
-                    name: name.into(),
-                    idempotency_key: id(),
-                }),
-            )
-            .await?
-            .0,
-        );
+    for (name, confidentiality_mode) in [
+        ("public access removed", ConfidentialityMode::Public),
+        ("access retained", ConfidentialityMode::Public),
+        ("encrypted access removed", ConfidentialityMode::Encrypted),
+    ] {
+        let route = create_channel(
+            State(service.clone()),
+            headers(&owner)?,
+            Json(ChannelCreate {
+                confidentiality_mode,
+                name: name.into(),
+                idempotency_key: id(),
+            }),
+        )
+        .await?
+        .0;
+        if confidentiality_mode == ConfidentialityMode::Encrypted {
+            // Model a current leaf for the subscription authorization test.
+            sqlx::query("INSERT INTO channel_members(channel_id,device_id) VALUES($1,$2)")
+                .bind(&route)
+                .bind(&member.membership.value.device_id)
+                .execute(service.0.store.pool())
+                .await?;
+        }
+        routes.push(route);
     }
     activate_candidate(&service).await?;
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -194,11 +205,12 @@ async fn live_tls_notifications_recheck_channel_policy() -> Result<()> {
     let (mut socket, _) = tokio_tungstenite::client_async(request, stream).await?;
     // The second allowed route is an ordering barrier: a denied route must not
     // emit a notice, while the same established connection remains useful.
-    for (denied_route, expected_route, sequence) in [(false, &routes[0], 1), (true, &routes[1], 3)]
-    {
-        if denied_route {
+    for (expected_route, sequence) in [(&routes[0], 1), (&routes[2], 2), (&routes[1], 5)] {
+        if sequence == 5 {
             deny_channel(&service, &routes[0], Permission::ReadMessages).await?;
-            service.0.notifications.send((routes[0].clone(), 2))?;
+            deny_channel(&service, &routes[2], Permission::ReadMessages).await?;
+            service.0.notifications.send((routes[0].clone(), 3))?;
+            service.0.notifications.send((routes[2].clone(), 4))?;
         }
         service
             .0
@@ -982,6 +994,190 @@ async fn deny_channel(service: &Service, route: &str, permission: Permission) ->
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL and real TLS"]
+async fn known_route_http_denies_old_session_in_both_channel_modes() -> Result<()> {
+    use cords_protocol::messaging::{Message, PublicMessage};
+    let (service, _directory) = fixture().await?;
+    let (owner_id, contact) = identity()?;
+    let owner = grant_fixture_owner(&service, join(&service, &owner_id, contact).await?).await?;
+    let (member_id, contact) = identity()?;
+    let member = join(&service, &member_id, contact.clone()).await?;
+    let mut routes = Vec::new();
+    for confidentiality_mode in [ConfidentialityMode::Public, ConfidentialityMode::Encrypted] {
+        let route = create_channel(
+            State(service.clone()),
+            headers(&owner)?,
+            Json(ChannelCreate {
+                name: "direct HTTP policy".into(),
+                confidentiality_mode,
+                idempotency_key: id(),
+            }),
+        )
+        .await?
+        .0;
+        if confidentiality_mode == ConfidentialityMode::Encrypted {
+            sqlx::query("INSERT INTO channel_members(channel_id,device_id) VALUES($1,$2)")
+                .bind(&route)
+                .bind(&member.membership.value.device_id)
+                .execute(service.0.store.pool())
+                .await?;
+        }
+        routes.push((route, confidentiality_mode));
+    }
+    activate_candidate(&service).await?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let http = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(certificate.cert.der())?)
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    for (route, mode) in routes {
+        let events = format!("{}/api/v1/routes/{route}/events", tls.origin);
+        let read = || http.get(&events).bearer_auth(&member.token);
+        let change_permission = |permission: Option<Permission>| {
+            let service = &service;
+            let owner = &owner;
+            let route = &route;
+            async move {
+                let editor = channel_overrides_for_test(service, owner, route).await?;
+                change(
+                    service,
+                    owner,
+                    request(
+                        editor.revision.try_into()?,
+                        RoleChange::SetChannelOverride {
+                            channel_id: route.clone(),
+                            role_id: cords_protocol::roles::DEFAULT_ROLE.into(),
+                            rule: cords_protocol::roles::Override {
+                                allow: [].into(),
+                                deny: permission.into_iter().collect(),
+                            },
+                        },
+                    ),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            }
+        };
+        assert_eq!(read().send().await?.status(), StatusCode::OK);
+        let mut upload = application(&member, &route)?;
+        if mode == ConfidentialityMode::Public {
+            upload.content_encoding = "public.signed".into();
+            upload.ciphertext.clear();
+            upload.public_message = Some(Box::new(member_id.sign_device(PublicMessage {
+                version: 1,
+                server_id: service.0.identity.server_id(),
+                channel_id: route.clone(),
+                event_id: upload.event_id.clone(),
+                idempotency_key: upload.idempotency_key.clone(),
+                contact: contact.clone(),
+                membership: member.membership.clone(),
+                message: Message {
+                    schema_version: 1,
+                    message_id: id(),
+                    sender_account_id: member.membership.value.account_id.clone(),
+                    sender_device_id: upload.sender_device_id.clone(),
+                    client_timestamp: upload.client_created_at,
+                    event_kind: "message.create".into(),
+                    body: "signed authorization control".into(),
+                },
+            })?));
+        }
+        change_permission(Some(Permission::SendMessages)).await?;
+        assert_eq!(
+            http.post(&events)
+                .bearer_auth(&member.token)
+                .json(&upload)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(read().send().await?.status(), StatusCode::OK);
+        change_permission(Some(Permission::ReadMessages)).await?;
+        assert_eq!(read().send().await?.status(), StatusCode::FORBIDDEN);
+        let fresh_challenge = challenge(
+            &service,
+            ChallengeRequest {
+                contact: contact.clone(),
+                purpose: "authenticate".into(),
+                idempotency_key: id(),
+            },
+        )
+        .await?;
+        let fresh = session(
+            State(service.clone()),
+            Json(SessionRequest {
+                role_policy_version: Some(1),
+                admission_profile: None,
+                proof: member_id.sign_device(fresh_challenge)?,
+                idempotency_key: id(),
+            }),
+        )
+        .await?
+        .0;
+        assert_ne!(fresh.token, member.token);
+        assert_eq!(
+            http.get(&events)
+                .bearer_auth(&fresh.token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            http.post(&events)
+                .bearer_auth(&fresh.token)
+                .json(&upload)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        if mode == ConfidentialityMode::Encrypted {
+            assert_eq!(
+                http.get(format!("{}/api/v1/channels/{route}/welcome", tls.origin))
+                    .bearer_auth(&member.token)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM route_events WHERE route_id=$1")
+            .bind(&route)
+            .fetch_one(service.0.store.pool())
+            .await?;
+        assert_eq!(count, 0);
+        if mode == ConfidentialityMode::Public {
+            change_permission(None).await?;
+            assert_eq!(
+                http.get(&events)
+                    .bearer_auth(&fresh.token)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::OK
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn channel_overrides_for_test(
+    service: &Service,
+    actor: &Session,
+    route: &str,
+) -> Result<cords_protocol::roles::ChannelOverrides> {
+    Ok(
+        roles::channel_overrides(State(service.clone()), headers(actor)?, Path(route.into()))
+            .await?
+            .0
+            .value,
+    )
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn application_and_history_reauthorize_current_channel_policy_and_exclusions() -> Result<()> {
     let (service, _directory) = fixture().await?;
@@ -1471,6 +1667,30 @@ async fn discretionary_removal_evidence_survives_requester_and_allows_committer_
     .await?
     .0;
     assert_ne!(abandoned.operation_id, replacement.operation_id);
+    let rejected = commit(
+        State(service.clone()),
+        headers(&owner)?,
+        Path(route.clone()),
+        Json(CommitUpload {
+            operation_id: abandoned.operation_id.clone(),
+            base_epoch: abandoned.base_epoch,
+            commit: encode(b"superseded commit bytes must never be appended"),
+            welcome: String::new(),
+            binding: owner_id.sign_device(cords_protocol::messaging::GroupBinding {
+                version: 1,
+                server_id: service.0.identity.server_id(),
+                channel_id: route.clone(),
+                creator_device_id: owner.membership.value.device_id.clone(),
+                group_id: route.clone(),
+            })?,
+            idempotency_key: id(),
+        }),
+    )
+    .await
+    .err()
+    .context("superseded removal commit must be rejected")?;
+    assert_eq!(rejected.0, StatusCode::CONFLICT);
+    assert_eq!(rejected.1, "CORDS_MLS_RESERVATION_LOST");
     let cancelled: bool = sqlx::query_scalar("SELECT cancelled FROM roster_operations WHERE id=$1")
         .bind(&abandoned.operation_id)
         .fetch_one(service.0.store.pool())
@@ -1754,7 +1974,7 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
         member.sync_route(route).await?;
     }
     activate_candidate(&service).await?;
-    let mut marker = Role {
+    let marker = Role {
         id: id(),
         name: "policy marker".into(),
         color: "#83bdd9".into(),
@@ -1780,22 +2000,22 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
             },
         ))
         .await?;
-    let overrides: cords_protocol::roles::Overrides = [(
-        marker.id.clone(),
-        cords_protocol::roles::Override {
-            allow: [].into(),
-            deny: [Permission::ReadMessages].into(),
-        },
-    )]
-    .into();
-    sqlx::query("UPDATE channel_access_policy SET overrides=$1 WHERE channel_id=$2")
-        .bind(json(&overrides)?)
-        .bind(&affected)
-        .execute(service.0.store.pool())
-        .await?;
-    marker.name = "changed marker".into();
+    let editor = owner.channel_overrides(&affected).await?;
+    assert_eq!(editor.revision, 2);
+    assert!(editor.editable.contains(&marker.id));
+    assert!(member.channel_overrides(&affected).await.is_err());
     owner
-        .change_role_policy(&request(2, RoleChange::PutRole { role: marker }))
+        .change_role_policy(&request(
+            2,
+            RoleChange::SetChannelOverride {
+                channel_id: affected.clone(),
+                role_id: marker.id,
+                rule: cords_protocol::roles::Override {
+                    allow: [].into(),
+                    deny: [Permission::ReadMessages].into(),
+                },
+            },
+        ))
         .await?;
     assert_eq!(member.role_catalog().await?.revision, 3);
     assert!(

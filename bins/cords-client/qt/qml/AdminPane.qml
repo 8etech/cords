@@ -10,6 +10,13 @@ Item {
     required property Controller desktop
     property string route: ""
     property int channelRevision: 0
+    readonly property var overrideState: {
+        const payload = desktop.state.channelOverrides;
+        if (!payload)
+            return null;
+        const parsed = JSON.parse(payload);
+        return parsed.channel_id === route && parsed.server_id === desktop.state.server ? parsed : null;
+    }
     Connections {
         target: admin.desktop.channels
         function onChanged() { ++admin.channelRevision; }
@@ -73,7 +80,7 @@ Item {
         selectPage(page)
     readonly property bool modalOpen: serverProfileForm.modalOpen || requestsWorkspace.modalOpen || rolesWorkspace.modalOpen || membersWorkspace.modalOpen || confirmation.visible
     function selectPage(index) {
-        if (page === 3 && index !== 3 && rolesWorkspace.dirty) {
+        if (page === 3 && index !== 3 && rolesWorkspace.editorOpen) {
             rolesWorkspace.leave(function () { admin.selectPage(index); });
             return;
         }
@@ -181,6 +188,87 @@ Item {
                         Layout.fillWidth: true
                         Accessible.name: "Selected channel ID"
                     }
+                    CordsLabel {
+                        objectName: "effectiveChannelPermissions"
+                        visible: !!admin.route
+                        text: !admin.channelActions.permissionsKnown
+                            ? "Effective permissions are unavailable. Synchronize this server to verify current policy."
+                            : "Last verified for this account and device: Visibility %1 · Read %2 · Send %3"
+                                .arg(admin.channelActions.canViewChannel ? "allowed" : "denied")
+                                .arg(admin.channelActions.canReadMessages ? "allowed" : "denied")
+                                .arg(admin.channelActions.canSendMessages ? "allowed" : "denied")
+                        Layout.fillWidth: true
+                    }
+                    CordsButton {
+                        text: "Load channel permissions"
+                        visible: !!admin.route
+                        enabled: !admin.desktop.busy
+                        onClicked: admin.desktop.loadChannelOverrides(admin.route)
+                    }
+                    ColumnLayout {
+                        id: overrideEditor
+                        visible: admin.overrideState !== null
+                        Layout.fillWidth: true
+                        readonly property var selectedRole: roleChoice.currentValue
+                        readonly property bool editable: visible && !!selectedRole
+                            && admin.overrideState.editable.includes(selectedRole)
+                        function selection(permission) {
+                            const rule = admin.overrideState?.rules[selectedRole];
+                            return rule?.allow.includes(permission) ? 1 : rule?.deny.includes(permission) ? 2 : 0;
+                        }
+                        function reload() {
+                            visibilityChoice.currentIndex = selection("channel.view");
+                            readChoice.currentIndex = selection("channel.read");
+                            writeChoice.currentIndex = selection("channel.write");
+                        }
+                        function inherited(permission) {
+                            return admin.overrideState?.inherited[selectedRole]?.includes(permission)
+                                ? "Allowed when inherited" : "Denied when inherited";
+                        }
+                        function save(visibility, read, write) {
+                            admin.desktop.saveChannelOverride(admin.route, selectedRole,
+                                admin.overrideState.revision, visibility, read, write);
+                        }
+                        onSelectedRoleChanged: reload()
+                        Connections {
+                            target: admin
+                            function onOverrideStateChanged() { overrideEditor.reload(); }
+                        }
+                        CordsLabel { text: "Channel role overrides"; font.pixelSize: Theme.headingSize }
+                        CordsComboBox {
+                            id: roleChoice
+                            Layout.fillWidth: true
+                            Accessible.name: "Role for channel permissions"
+                            textRole: "label"
+                            valueRole: "id"
+                            model: (admin.overrideState?.roles || []).map(role => ({id: role.id, label: "$" + role.name}))
+                        }
+                        GridLayout {
+                            columns: 3
+                            CordsLabel { text: "Visibility" }
+                            CordsComboBox { id: visibilityChoice; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Visibility override" }
+                            CordsLabel { text: overrideEditor.inherited("channel.view") }
+                            CordsLabel { text: "Read messages" }
+                            CordsComboBox { id: readChoice; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Read override" }
+                            CordsLabel { text: overrideEditor.inherited("channel.read") }
+                            CordsLabel { text: "Send messages" }
+                            CordsComboBox { id: writeChoice; model: ["Inherit", "Allow", "Deny"]; enabled: overrideEditor.editable; Accessible.name: "Write override" }
+                            CordsLabel { text: overrideEditor.inherited("channel.write") }
+                        }
+                        RowLayout {
+                            CordsButton {
+                                text: "Save channel permissions"
+                                primary: true
+                                enabled: overrideEditor.editable && !admin.desktop.busy
+                                onClicked: overrideEditor.save(visibilityChoice.currentIndex, readChoice.currentIndex, writeChoice.currentIndex)
+                            }
+                            CordsButton {
+                                text: "Restore inheritance"
+                                enabled: overrideEditor.editable && !admin.desktop.busy
+                                onClicked: overrideEditor.save(0, 0, 0)
+                            }
+                        }
+                    }
                     CordsField {
                         id: targetDevice
                         objectName: "targetDevice"
@@ -256,7 +344,7 @@ Item {
                         }
                     }
                     CordsLabel {
-                        text: "Category editing, resource permission overrides and moderation are unavailable through the current client API."
+                        text: "Category editing and moderation are unavailable through the current client API."
                         color: Theme.secondary
                         Layout.fillWidth: true
                     }

@@ -1015,6 +1015,7 @@ impl Client {
                 Some("CORDS_CLIENT_UPGRADE_REQUIRED") => "CORDS_CLIENT_UPGRADE_REQUIRED",
                 Some("CORDS_CHANNEL_REMOVAL_PENDING") => "CORDS_CHANNEL_REMOVAL_PENDING",
                 Some("CORDS_MLS_EPOCH_CONFLICT") => "CORDS_MLS_EPOCH_CONFLICT",
+                Some("CORDS_MLS_RESERVATION_LOST") => "CORDS_MLS_RESERVATION_LOST",
                 Some("CORDS_RECOVERY_STATE_CHANGED") => "CORDS_RECOVERY_STATE_CHANGED",
                 Some("CORDS_RECOVERY_QUEUE_LIMIT") => "CORDS_RECOVERY_QUEUE_LIMIT",
                 Some("CORDS_POLICY_CONFLICT") => "CORDS_POLICY_CONFLICT",
@@ -1908,6 +1909,22 @@ impl Client {
             let value = match response {
                 Ok(value) => value,
                 Err(error) => {
+                    if pending.kind == "commit"
+                        && error.downcast_ref::<ApiFailure>().is_some_and(|failure| {
+                            matches!(
+                                failure.code,
+                                "CORDS_MLS_EPOCH_CONFLICT" | "CORDS_MLS_RESERVATION_LOST"
+                            )
+                        })
+                    {
+                        // The relay checks the idempotency receipt before returning
+                        // either conflict. An accepted commit must never be discarded.
+                        self.crypto.discard_rejected_commit(&pending.route)?;
+                        self.durable.reserved_roster = None;
+                        self.durable.pending = None;
+                        self.persist(&[], &[]).await?;
+                        return Err(error);
+                    }
                     if error.downcast_ref::<ApiFailure>().is_some_and(|failure| {
                         matches!(failure.code, "CORDS_PERMISSION_DENIED" | "CHANNEL_RETIRED")
                             || (pending.kind == "application"
@@ -3119,11 +3136,34 @@ impl Client {
                             | "assign_role"
                             | "revoke_role"
                             | "reorder_roles"
+                            | "set_channel_override"
                     ),
                 "invalid role audit ordering or operation"
             );
         }
         Ok(page.value)
+    }
+
+    /// Read the signed channel override editor state.
+    /// # Errors
+    /// Rejects unauthorized, stale, or incorrectly scoped responses.
+    pub async fn channel_overrides(
+        &mut self,
+        route: &str,
+    ) -> Result<cords_protocol::roles::ChannelOverrides> {
+        uuid::Uuid::parse_str(route).context("Invalid channel ID")?;
+        self.ensure_session().await?;
+        let state: Signed<cords_protocol::roles::ChannelOverrides> = self
+            .get(&format!("/api/v1/channels/{route}/overrides"))
+            .await?;
+        state.verify(&self.durable.server_key)?;
+        ensure!(
+            state.value.server_id == self.durable.server_id && state.value.channel_id == route,
+            "Incorrect channel override scope"
+        );
+        self.observe_role_revision(state.value.revision, true)
+            .await?;
+        Ok(state.value)
     }
 
     /// Persist a preparatory role change; this does not activate channel permissions.
@@ -3419,8 +3459,14 @@ impl Client {
             "finish the previously approved roster operation before adding another device"
         );
         self.observe_contact(&operation.target)?;
+        let current_epoch = self.crypto.epoch(route)?;
+        if operation.base_epoch < current_epoch {
+            self.durable.reserved_roster = None;
+            self.persist(&[], &[]).await?;
+            anyhow::bail!("Roster reservation belongs to an earlier MLS epoch");
+        }
         ensure!(
-            operation.base_epoch == self.crypto.epoch(route)?,
+            operation.base_epoch == current_epoch,
             "MLS epoch differs from server epoch"
         );
         let commit = if action == RosterAction::Add {
@@ -3807,6 +3853,16 @@ impl Client {
         }
         self.ensure_session().await?;
         self.flush().await?;
+        // A crash between the reservation receipt and staging the commit leaves
+        // no outbox entry. Complete that reservation before choosing another target.
+        if let Some((route, operation)) = self.durable.reserved_roster.clone() {
+            self.change_member(
+                &route,
+                &operation.target.authorization.value.device_id,
+                operation.action,
+            )
+            .await?;
+        }
         // Discover retirement and successors even when this device was offline for the notice.
         let current_actions = if self.role_policy_version() == Some(1) {
             Some(self.effective_actions(None).await?)

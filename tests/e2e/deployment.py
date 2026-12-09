@@ -20,8 +20,9 @@ def unused_port():
 
 
 class Deployment:
-    def __init__(self, run, source):
+    def __init__(self, run, source, server_binary=None):
         self.run, self.source = Path(run), Path(source)
+        self.server_binary = server_binary or ROOT / 'cache/linux-target/release/cords-server'
         self.name = self.run.name
         self.port, self.http_port = unused_port(), unused_port()
         if self.port == self.http_port:
@@ -57,7 +58,7 @@ class Deployment:
             key.chmod(0o600)
         image = self.run / 'image'
         image.mkdir()
-        shutil.copy2(ROOT / 'cache/linux-target/release/cords-server', image / 'cords-server')
+        shutil.copy2(self.server_binary, image / 'cords-server')
         shutil.copytree(self.source / 'migrations/postgres', image / 'migrations')
         shutil.copy2(self.source / 'deploy/server.toml', image / 'server.toml')
         (image / 'Dockerfile').write_text('''FROM ubuntu:24.04

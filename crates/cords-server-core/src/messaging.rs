@@ -720,6 +720,10 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/channels/{route}/replace", post(replace_channel))
         .route("/api/v1/channels/{route}/retire", post(retire_channel))
         .route("/api/v1/channels/{route}", get(channel))
+        .route(
+            "/api/v1/channels/{route}/overrides",
+            get(roles::channel_overrides),
+        )
         .route("/api/v1/channels/{route}/binding", post(lifecycle::bind))
         .route(
             "/api/v1/channels/{route}/pending-removals",
@@ -2322,10 +2326,10 @@ async fn commit(
         .fetch_one(&mut *tx)
         .await?;
     if uint(epoch)? != request.base_epoch {
-        return Err(conflict());
+        return Err(ApiError(StatusCode::CONFLICT, "CORDS_MLS_EPOCH_CONFLICT"));
     }
     lifecycle::snapshot_epoch(&mut tx, &route).await?;
-    let operation=sqlx::query("SELECT target,package_id,action FROM roster_operations WHERE id=$1 AND channel_id=$2 AND requester=$3 AND base_epoch=$4 AND NOT complete AND NOT cancelled FOR UPDATE").bind(&request.operation_id).bind(&route).bind(&member.value.device_id).bind(epoch).fetch_optional(&mut *tx).await?.ok_or_else(conflict)?;
+    let operation=sqlx::query("SELECT target,package_id,action FROM roster_operations WHERE id=$1 AND channel_id=$2 AND requester=$3 AND base_epoch=$4 AND NOT complete AND NOT cancelled FOR UPDATE").bind(&request.operation_id).bind(&route).bind(&member.value.device_id).bind(epoch).fetch_optional(&mut *tx).await?.ok_or(ApiError(StatusCode::CONFLICT, "CORDS_MLS_RESERVATION_LOST"))?;
     let target: String = operation.try_get("target")?;
     let active: bool =
         sqlx::query_scalar("SELECT active FROM memberships WHERE device_id=$1 FOR SHARE")

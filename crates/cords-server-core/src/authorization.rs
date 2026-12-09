@@ -176,6 +176,18 @@ impl Policy {
         Ok(())
     }
 
+    pub(crate) fn can_edit_channel_role(
+        &self,
+        actor: &Subject,
+        id: &str,
+    ) -> Result<bool, PolicyError> {
+        let role = self.roles.get(id).ok_or(PolicyError::UnknownRole)?;
+        Ok(self.admitted(actor)
+            && (actor.owner
+                || (!self.effective_roles(actor)?.contains(id)
+                    && role.priority < self.rank(actor)?)))
+    }
+
     fn server_permissions(&self, subject: &Subject) -> Result<BTreeSet<Permission>, PolicyError> {
         let roles = self.effective_roles(subject)?;
         if !self.admitted(subject) {

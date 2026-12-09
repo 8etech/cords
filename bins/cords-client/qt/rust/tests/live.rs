@@ -42,6 +42,7 @@ fn automatic_presentation(desktop: &Desktop, owner: &str) -> Result<()> {
                 })
                 && view.people.iter().any(|person| {
                     person.id == owner
+                        && person.name == "Qt acceptance owner"
                         && person.image.starts_with("data:image/jxl;base64,")
                         && person.shape == "circle"
                 })

@@ -348,6 +348,7 @@ fn native_avatar_edit_persists_signed_profile_and_removal() -> Result<()> {
         .iter()
         .find(|person| person.id == account)
         .context("Cached avatar was not hydrated on unlock")?;
+    assert_eq!(person.name, saved.profile.name);
     assert_eq!(person.image, saved.profile.image);
     assert_eq!(person.shape, "square");
     desktop.load_profile(account.clone())?;

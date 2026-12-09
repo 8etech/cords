@@ -209,11 +209,28 @@ impl crate::messaging::Statement for RoleMembersPage {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RoleChange {
     Initialize,
-    PutRole { role: Role },
-    DeleteRole { role_id: String },
-    AssignRole { account_id: String, role_id: String },
-    RevokeRole { account_id: String, role_id: String },
-    ReorderRoles { positions: Vec<RolePosition> },
+    PutRole {
+        role: Role,
+    },
+    DeleteRole {
+        role_id: String,
+    },
+    AssignRole {
+        account_id: String,
+        role_id: String,
+    },
+    RevokeRole {
+        account_id: String,
+        role_id: String,
+    },
+    ReorderRoles {
+        positions: Vec<RolePosition>,
+    },
+    SetChannelOverride {
+        channel_id: String,
+        role_id: String,
+        rule: Override,
+    },
 }
 
 /// Complete catalog positions, highest priority first in presentation. Request
@@ -362,6 +379,21 @@ pub struct Override {
 }
 
 pub type Overrides = BTreeMap<String, Override>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelOverrides {
+    pub server_id: String,
+    pub channel_id: String,
+    pub revision: u64,
+    pub roles: Vec<Role>,
+    pub rules: Overrides,
+    pub inherited: BTreeMap<String, BTreeSet<Permission>>,
+    pub editable: BTreeSet<String>,
+}
+impl crate::messaging::Statement for ChannelOverrides {
+    const DOMAIN: &'static str = "CORDS-CHANNEL-OVERRIDES-V1";
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

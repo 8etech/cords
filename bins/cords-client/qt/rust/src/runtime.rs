@@ -24,6 +24,8 @@ use zeroize::Zeroizing;
 
 // Intentionally no Debug: commands may own transient passwords/bootstrap codes.
 pub(super) enum Command {
+    ChannelOverrides(String),
+    SaveChannelOverride(RoleChangeRequest),
     Refresh,
     Create(String, Zeroizing<String>, bool),
     Unlock(String, Zeroizing<String>),
@@ -248,6 +250,7 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         roles: Vec::new(),
         role_target: empty_role_target(),
         role_members: empty_role_members(),
+        channel_overrides: String::new(),
         audit: Vec::new(),
         profile: empty_profile(),
         avatar_draft: ffi::AvatarDraft::default(),
@@ -1201,6 +1204,23 @@ impl Worker {
                 client.revoke_device().await?;
                 self.view.notice = "Device revoked".into();
             }
+            Command::ChannelOverrides(route) => {
+                self.view.channel_overrides.clear();
+                self.view.channel_overrides =
+                    serde_json::to_string(&client.channel_overrides(&route).await?)?;
+            }
+            Command::SaveChannelOverride(request) => {
+                let cords_protocol::roles::RoleChange::SetChannelOverride { channel_id, .. } =
+                    &request.change
+                else {
+                    anyhow::bail!("Invalid channel override request");
+                };
+                client.change_role_policy(&request).await?;
+                self.view.channel_overrides.clear();
+                self.view.channel_overrides =
+                    serde_json::to_string(&client.channel_overrides(channel_id).await?)?;
+                self.view.notice = "Channel permissions saved".into();
+            }
             Command::Roles => {
                 if client.supports_role_policy() {
                     client.effective_actions(None).await?;
@@ -1815,6 +1835,11 @@ impl Worker {
             account.into(),
             ffi::PersonRow {
                 id: account.into(),
+                name: state
+                    .agreed
+                    .as_ref()
+                    .map(|profile| profile.display_name.clone())
+                    .unwrap_or_default(),
                 image,
                 shape: shape.into(),
             },
@@ -2013,9 +2038,19 @@ impl Worker {
         };
         let status = client.status();
         let identity = client.identity_view();
+        if self.view.account != status.account_id || self.view.server != status.server_id {
+            self.view.channel_overrides.clear();
+        }
         self.view.unlocked = true;
         self.view.account = status.account_id;
         self.view.device = status.device_id;
+        if self.view.server == status.server_id {
+            update_admission_notice(
+                &mut self.view.notice,
+                &self.view.admission,
+                &status.admission_state,
+            );
+        }
         self.view.server = status.server_id;
         self.view.origin = status.origin;
         self.view.ownership = status.ownership_state;
@@ -2103,74 +2138,88 @@ impl Worker {
         self.view.channels = client
             .cached_channels()
             .into_iter()
-            .map(|channel| ffi::ChannelRow {
-                id: channel.channel_id.clone(),
-                name: channel.name,
-                mode: if channel.confidentiality_mode == ConfidentialityMode::Public {
-                    "public"
-                } else {
-                    "encrypted"
+            .map(|channel| {
+                let actions = client
+                    .cached_effective_actions(Some(&channel.channel_id))
+                    .filter(|actions| {
+                        actions.active && actions.policy_revision >= self.view.revision
+                    });
+                ffi::ChannelRow {
+                    id: channel.channel_id.clone(),
+                    name: channel.name,
+                    mode: if channel.confidentiality_mode == ConfidentialityMode::Public {
+                        "public"
+                    } else {
+                        "encrypted"
+                    }
+                    .into(),
+                    epoch: channel.epoch,
+                    joined: channel
+                        .members
+                        .iter()
+                        .any(|contact| contact.authorization.value.device_id == self.view.device),
+                    retired: channel.locally_archived
+                        || channel
+                            .transition
+                            .as_ref()
+                            .is_some_and(|transition| transition.value.retired),
+                    acknowledgement: channel.requires_public_acknowledgement,
+                    can_manage: if client.role_policy_enforced() {
+                        client
+                            .cached_effective_actions(Some(&channel.channel_id))
+                            .is_some_and(|actions| {
+                                actions.active
+                                    && actions.permissions.contains(&Permission::ManageChannel)
+                            })
+                    } else {
+                        channel.creator_device_id == self.view.device || has("channel.manage")
+                    },
+                    can_roster: !channel.locally_archived
+                        && channel.confidentiality_mode == ConfidentialityMode::Encrypted
+                        && if client.role_policy_enforced() {
+                            client
+                                .cached_effective_actions(Some(&channel.channel_id))
+                                .is_some_and(|actions| {
+                                    actions.permissions.contains(&Permission::CommitMls)
+                                        && actions
+                                            .permissions
+                                            .contains(&Permission::ManageChannelMembers)
+                                })
+                        } else {
+                            channel.creator_device_id == self.view.device || has("channel.manage")
+                        },
+                    can_retire: !channel.locally_archived
+                        && if client.role_policy_enforced() {
+                            client
+                                .cached_effective_actions(Some(&channel.channel_id))
+                                .is_some_and(|actions| {
+                                    actions.permissions.contains(&Permission::RetireChannel)
+                                })
+                        } else {
+                            channel.creator_device_id == self.view.device || has("channel.manage")
+                        },
+                    can_replace: !channel.locally_archived
+                        && self.view.can_create
+                        && client
+                            .cached_effective_actions(None)
+                            .is_some_and(|actions| actions.owner)
+                        && if client.role_policy_enforced() {
+                            client
+                                .cached_effective_actions(Some(&channel.channel_id))
+                                .is_some_and(|actions| {
+                                    actions.permissions.contains(&Permission::ManageChannel)
+                                })
+                        } else {
+                            channel.creator_device_id == self.view.device || has("channel.manage")
+                        },
+                    permissions_known: actions.is_some(),
+                    can_view_channel: actions
+                        .is_some_and(|value| value.permissions.contains(&Permission::ViewChannel)),
+                    can_read_messages: actions
+                        .is_some_and(|value| value.permissions.contains(&Permission::ReadMessages)),
+                    can_send_messages: actions
+                        .is_some_and(|value| value.permissions.contains(&Permission::SendMessages)),
                 }
-                .into(),
-                epoch: channel.epoch,
-                joined: channel
-                    .members
-                    .iter()
-                    .any(|contact| contact.authorization.value.device_id == self.view.device),
-                retired: channel.locally_archived
-                    || channel
-                        .transition
-                        .as_ref()
-                        .is_some_and(|transition| transition.value.retired),
-                acknowledgement: channel.requires_public_acknowledgement,
-                can_manage: if client.role_policy_enforced() {
-                    client
-                        .cached_effective_actions(Some(&channel.channel_id))
-                        .is_some_and(|actions| {
-                            actions.active
-                                && actions.permissions.contains(&Permission::ManageChannel)
-                        })
-                } else {
-                    channel.creator_device_id == self.view.device || has("channel.manage")
-                },
-                can_roster: !channel.locally_archived
-                    && channel.confidentiality_mode == ConfidentialityMode::Encrypted
-                    && if client.role_policy_enforced() {
-                        client
-                            .cached_effective_actions(Some(&channel.channel_id))
-                            .is_some_and(|actions| {
-                                actions.permissions.contains(&Permission::CommitMls)
-                                    && actions
-                                        .permissions
-                                        .contains(&Permission::ManageChannelMembers)
-                            })
-                    } else {
-                        channel.creator_device_id == self.view.device || has("channel.manage")
-                    },
-                can_retire: !channel.locally_archived
-                    && if client.role_policy_enforced() {
-                        client
-                            .cached_effective_actions(Some(&channel.channel_id))
-                            .is_some_and(|actions| {
-                                actions.permissions.contains(&Permission::RetireChannel)
-                            })
-                    } else {
-                        channel.creator_device_id == self.view.device || has("channel.manage")
-                    },
-                can_replace: !channel.locally_archived
-                    && self.view.can_create
-                    && client
-                        .cached_effective_actions(None)
-                        .is_some_and(|actions| actions.owner)
-                    && if client.role_policy_enforced() {
-                        client
-                            .cached_effective_actions(Some(&channel.channel_id))
-                            .is_some_and(|actions| {
-                                actions.permissions.contains(&Permission::ManageChannel)
-                            })
-                    } else {
-                        channel.creator_device_id == self.view.device || has("channel.manage")
-                    },
             })
             .collect();
         if !self
@@ -2332,9 +2381,33 @@ impl Worker {
             }
         }
         self.view.people = self.people.values().cloned().collect();
+        let client = self.client.as_ref().context("Account locked")?;
+        for person in &mut self.view.people {
+            if person.name.is_empty()
+                && client
+                    .cached_account_profile_state(&person.id)?
+                    .heads
+                    .is_empty()
+            {
+                person.name = agreed_device_nickname(&self.view.devices, &person.id);
+            }
+        }
         Ok(())
     }
 }
+
+fn agreed_device_nickname(devices: &[ffi::DeviceRow], account: &str) -> String {
+    let mut names = devices
+        .iter()
+        .filter(|device| device.account == account)
+        .map(|device| device.name.as_str());
+    names
+        .next()
+        .filter(|first| names.all(|name| name == *first))
+        .unwrap_or_default()
+        .into()
+}
+
 fn append_directory(
     members: &mut Vec<ffi::MemberRow>,
     devices: &mut Vec<ffi::DeviceRow>,
@@ -2565,5 +2638,44 @@ fn admission_notice(state: &str) -> &'static str {
         "rejected" => "Your membership request was denied. You may submit a new request.",
         "active" => "Membership approved. Server access is available.",
         _ => "Server status updated.",
+    }
+}
+
+fn update_admission_notice(notice: &mut String, previous: &str, current: &str) {
+    if previous == "pending" && previous != current && notice == admission_notice(previous) {
+        *notice = admission_notice(current).into();
+    }
+}
+
+#[cfg(test)]
+mod admission_presentation_tests {
+    use super::*;
+
+    #[test]
+    fn background_approval_replaces_the_pending_notice_only() {
+        let mut notice = admission_notice("pending").to_owned();
+        update_admission_notice(&mut notice, "pending", "active");
+        assert_eq!(notice, admission_notice("active"));
+        let mut unrelated = "Role policy saved".to_owned();
+        update_admission_notice(&mut unrelated, "pending", "active");
+        assert_eq!(unrelated, "Role policy saved");
+    }
+
+    #[test]
+    fn disagreeing_device_names_do_not_pick_an_account_name() {
+        let device = |id: &str, name: &str| ffi::DeviceRow {
+            id: id.into(),
+            account: "account".into(),
+            name: name.into(),
+            generation: 1,
+        };
+        assert_eq!(
+            agreed_device_nickname(&[device("one", "Alice"), device("two", "Alice")], "account"),
+            "Alice"
+        );
+        assert!(
+            agreed_device_nickname(&[device("one", "Alice"), device("two", "Other")], "account")
+                .is_empty()
+        );
     }
 }

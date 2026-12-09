@@ -73,6 +73,10 @@ pub mod ffi {
         can_roster: bool,
         can_retire: bool,
         can_replace: bool,
+        permissions_known: bool,
+        can_view_channel: bool,
+        can_read_messages: bool,
+        can_send_messages: bool,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct MessageRow {
@@ -100,6 +104,7 @@ pub mod ffi {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct PersonRow {
         id: String,
+        name: String,
         image: String,
         shape: String,
     }
@@ -278,6 +283,7 @@ pub mod ffi {
         roles: Vec<RoleRow>,
         role_target: RoleTarget,
         role_members: RoleMembers,
+        channel_overrides: String,
         audit: Vec<AuditRow>,
         profile: Profile,
         avatar_draft: AvatarDraft,
@@ -372,6 +378,16 @@ pub mod ffi {
         fn remove_device(self: &Desktop, channel: String, device: String) -> Result<()>;
         fn revoke_device(self: &Desktop) -> Result<()>;
         fn load_roles(self: &Desktop) -> Result<()>;
+        fn load_channel_overrides(self: &Desktop, route: String) -> Result<()>;
+        fn save_channel_override(
+            self: &Desktop,
+            route: String,
+            role: String,
+            revision: i64,
+            view: i32,
+            read: i32,
+            write: i32,
+        ) -> Result<()>;
         fn load_account_roles(self: &Desktop, account: String) -> Result<()>;
         fn load_role_members(
             self: &Desktop,
@@ -861,6 +877,46 @@ impl Desktop {
     /// Returns a worker submission or input validation error.
     pub fn load_roles(&self) -> Result<()> {
         self.submit(Command::Roles)
+    }
+    pub fn load_channel_overrides(&self, route: String) -> Result<()> {
+        self.submit(Command::ChannelOverrides(route))
+    }
+    pub fn save_channel_override(
+        &self,
+        route: String,
+        role: String,
+        revision: i64,
+        view: i32,
+        read: i32,
+        write: i32,
+    ) -> Result<()> {
+        use cords_protocol::roles::{Override, Permission, RoleChange, RoleChangeRequest};
+        let mut rule = Override::default();
+        for (permission, value) in [
+            (Permission::ViewChannel, view),
+            (Permission::ReadMessages, read),
+            (Permission::SendMessages, write),
+        ] {
+            match value {
+                0 => (),
+                1 => {
+                    rule.allow.insert(permission);
+                }
+                2 => {
+                    rule.deny.insert(permission);
+                }
+                _ => anyhow::bail!("Invalid permission override"),
+            }
+        }
+        self.submit(Command::SaveChannelOverride(RoleChangeRequest {
+            expected_revision: revision,
+            request_id: uuid::Uuid::now_v7().to_string(),
+            change: RoleChange::SetChannelOverride {
+                channel_id: route,
+                role_id: role,
+                rule,
+            },
+        }))
     }
     /// # Errors
     /// Returns a worker submission or input validation error.

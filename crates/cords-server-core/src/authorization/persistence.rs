@@ -236,6 +236,51 @@ async fn apply_change(
             }
             ("reorder_roles", "server".to_owned())
         }
+        Change::SetChannelOverride {
+            channel_id,
+            role_id,
+            rule,
+        } => {
+            use cords_protocol::roles::{Override, Overrides, Permission};
+            let policy = snapshot.policy.as_ref().ok_or(Error::Uninitialized)?;
+            let managed = [
+                Permission::ViewChannel,
+                Permission::ReadMessages,
+                Permission::SendMessages,
+            ];
+            if !snapshot.active || !policy.can_edit_channel_role(actor, role_id)? {
+                return Err(PolicyError::Denied.into());
+            }
+            if rule
+                .allow
+                .union(&rule.deny)
+                .any(|permission| !managed.contains(permission))
+            {
+                return Err(PolicyError::Invalid.into());
+            }
+            let previous: String = sqlx::query_scalar("SELECT p.overrides FROM channel_access_policy p JOIN channels c ON c.id=p.channel_id WHERE c.id=$1 AND NOT c.retired FOR UPDATE OF c,p")
+                .bind(channel_id).fetch_optional(&mut **tx).await?.ok_or(PolicyError::Denied)?;
+            let mut rules: Overrides = serde_json::from_str(&previous)?;
+            let mut combined = rules.remove(role_id).unwrap_or_default();
+            combined
+                .allow
+                .retain(|permission| !managed.contains(permission));
+            combined
+                .deny
+                .retain(|permission| !managed.contains(permission));
+            combined.allow.extend(&rule.allow);
+            combined.deny.extend(&rule.deny);
+            if combined != Override::default() {
+                rules.insert(role_id.clone(), combined);
+            }
+            policy.validate_overrides(&rules)?;
+            sqlx::query("UPDATE channel_access_policy SET overrides=$1 WHERE channel_id=$2")
+                .bind(serde_json::to_string(&rules)?)
+                .bind(channel_id)
+                .execute(&mut **tx)
+                .await?;
+            ("set_channel_override", format!("{channel_id}/{role_id}"))
+        }
         Change::AssignRole {
             account_id,
             role_id,

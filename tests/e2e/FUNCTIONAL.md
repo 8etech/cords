@@ -1,0 +1,49 @@
+# Functional product acceptance
+
+Use the fixed source and verified package receipts described in [the E2E guide](README.md). Run the public-channel matrix with `python tests/e2e/run.py procedure CORDS-FUNC-RBAC-001`. Keep the disposable server and native client profiles private. Export only reviewed screenshots and structured results. Use different vault directories for the owner and member.
+
+## Server boundary
+
+On the test host, run `python3 functional_server.py /absolute/owned-run/source` from the staged E2E tools after verifying that snapshot. Add `--procedure CORDS-FUNC-WIRE-001` to select a single check. The runner uses the existing server-core PostgreSQL fixtures. The checks cover signed-session policy enforcement, live TLS notifications, admission, MLS roster changes, and device and root revocation. They complement the matrix and have their own scope.
+
+## Packaged Linux workflow
+
+Use the existing Linux builder and a new moderated-admission server. Verify the package checksum, use the run's certificate authority for the two isolated test profiles, and display both Qt windows through the Linux test display. Give each local vault a disposable passphrase using the UI. Enter only synthetic test text and verify the full draft before sending. Keep ownership codes and passphrases out of screenshots and exported artifacts.
+
+| ID | Procedure and expected result |
+|---|---|
+| `CORDS-FUNC-GUI-001` | In each package window, choose Add new and create a local identity. Both open the main view with independent empty server lists. Use the switcher and log back in as the member. The saved server, channel and local history reappear. |
+| `CORDS-FUNC-GUI-002` | Connect as owner to the unclaimed server and enter its startup claim code. Create a public channel. Connect as the independent member and verify the pending view has no channel access. Approve the applicant under Server settings → Requests. The member sees the channel and the pending status clears. |
+| `CORDS-FUNC-GUI-003` | As owner, create an empty custom role under Roles & permissions. In Manage Members → Add members, identify the applicant by verified name or by comparing the fingerprint, assign the role, and verify the assigned count and confirmation. Record any requirement for out-of-band identity lookup. |
+| `CORDS-FUNC-GUI-004` | Inspect Server settings → Channels and attempt to locate category editing, per-channel role overrides, and moderation controls. Record whether the operator can configure the matrix using supported controls. |
+| `CORDS-FUNC-GUI-005` | Open the same public channel in two native windows. Send a distinct synthetic message in each direction. Verify both clients display both markers in order. |
+
+Record separate results for initial package launch, native mouse and keyboard interaction, headless fixtures and live server workflows. Verify removal of the owned VMs, server containers and database storage after collecting evidence.
+
+## Isolated remediation retest
+
+On the dedicated host, stage `isolated_desktop.py` and `isolated-desktop.sh` with the existing E2E tools. Run `python3 isolated_desktop.py /absolute/verified-client.tar.gz /absolute/verified-server-run/source`. It checks both build receipts and launches two separate vaults against an owned deployment. The guest starts Xvfb with TCP disabled. Use the guest's `~/cords-desktop/control.env` over ordinary SSH to identify the private display and client processes. No workstation X11 forwarding, clipboard sync, vault reuse, or personal input is involved.
+
+Stage `isolated-desktop-input.sh` beside the launcher. For a separately packaged server, pass `--server-binary /absolute/verified-server-run/server-release/bin/cords-server`. Keep the binary inside the same run as the verified source. The launcher checks it against that run's build receipt before provisioning a guest.
+
+Repeat `CORDS-FUNC-GUI-002` and `CORDS-FUNC-GUI-003` with synthetic identities. Leave the requester idle after approval and verify that the waiting notice changes without a manual refresh. Check role-member search against the verified name, then verify the account fingerprint before assigning. For an account with no agreed canonical profile, the client may show a common signed nickname from its admitted device cards. Conflicting device names leave the fingerprint as the disambiguator.
+
+For visible Computer Use, attach a VNC viewer to the guest-local display over an authenticated SSH tunnel. Bind `x11vnc` to guest loopback and use `-noclipboard -nosetclipboard -noprimary -nosetprimary` to block both clipboard selections in both directions. Enter synthetic text through guest-local keyboard events and keep captures on the guest until reviewed.
+
+For a synthetic password or claim code, identify the packaged process from the private launcher receipt and observe the active window and focused field before typing. Pipe only the credential to the staged guest script `bash ~/isolated-desktop-input.sh ~/cords-desktop PID WINDOW_ID`. It rejects a different executable, process, active window, or focused window. Keep window switching, keyboard navigation, and submission outside that invocation. Verify the resulting view before typing another credential. Discard any capture or log from a misdirected entry and discard the affected disposable credential. Export only reviewed app-only captures and allowlisted metadata.
+
+When testing the channel permission summary, check visibility, read, and send separately. The summary represents the selected account and device's last verified server actions. It does not promise MLS history or authorize actions. Capture reviewed window-only screenshots before creating `~/cords-desktop/stop`. Retain neither the vaults nor the guest clipboard.
+
+Run `functional_server.py SOURCE --procedure CORDS-FUNC-WIRE-009` for authenticated HTTPS checks against known routes in both confidentiality modes. It checks send denial separately from read denial and repeats both checks with a fresh session. Run `CORDS-FUNC-WIRE-010` to exercise a stale MLS removal reservation after another committer takes over. The latter checks the relay refusal that permits the client to discard its rejected staged commit without disturbing the current epoch.
+
+For native roster restoration, keep the member's packaged client open throughout. Publish a KeyPackage in Account settings → Identity, then use Server settings → Channels → Add device from an authorized committer. Verify that both clients exchange a marker. Use Remove device, observe the channel disappear for the member without restarting, and confirm a fresh owner message succeeds once exclusion commits. Grant the member the built-in admin role, publish a new KeyPackage, add the device again, and exchange a second marker. Repeat with a custom granting role when the native channel override editor is available. This procedure exercises explicit MLS enrollment. Confirming a role assignment alone establishes policy eligibility only.
+
+### Channel permission editor
+
+Open a channel, then select Server settings → Channels → Load channel permissions. For a role, choose Inherit, Allow, or Deny independently for visibility, reading, and sending, then save. Restore inheritance clears those three overrides for the selected role. The inherited preview represents that role and its documented inherited roles. An account's effective access can also depend on other assignments, admission and current MLS participation.
+
+The server checks the current scoped management permission and role hierarchy, serializes the edit with its expected policy revision, and records its policy audit entry in the same transaction as affected MLS exclusions. A send-only denial does not change read eligibility. A loss of eligibility disables delivery and queues removal for each affected active leaf. The application-message fence stays in place until the encrypted roster is reconciled. Restoring eligibility permits fresh enrollment after the exclusion completes and does not reuse old group keys. Public channels use the same policy evaluator and have no MLS roster to reconcile.
+
+The PostgreSQL procedure CORDS-FUNC-WIRE-006 applies an encrypted channel read denial through the authenticated policy API and verifies that it queues a signed removal and fences application messages until the authorized commit succeeds.
+
+For `CORDS-FUNC-GUI-006`, open a saved role's Manage Members pane, switch to Channels, then return to Roles & permissions. The role catalog should reopen with the editor closed and without an invalid-role request. If the role has unsaved edits, canceling the discard prompt should keep the editor open.

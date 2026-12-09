@@ -40,7 +40,14 @@ void Controller::apply(const cords::Snapshot &s) {
     if (!s.unlocked) m_locking = false;
     m_accounts.replace(rows(s.accounts, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"avatar", qs(r.avatar)}, {"shape", qs(r.shape)}, {"xMilli", r.x_milli}, {"yMilli", r.y_milli}, {"zoomMilli", r.zoom_milli}}; }));
     m_servers.replace(rows(s.servers, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", r.name.empty() ? qs(r.origin) : qs(r.name)}, {"origin", qs(r.origin)}, {"image", qs(r.image)}, {"shape", qs(r.shape)}, {"state", qs(r.state)}, {"selected", r.selected}, {"archived", r.archived}, {"connected", r.connected}, {"error", qs(r.error)}, {"unread", r.unread}}; }));
-    m_channels.replace(rows(s.channels, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"mode", qs(r.mode)}, {"epoch", QVariant::fromValue(r.epoch)}, {"joined", r.joined}, {"retired", r.retired}, {"acknowledgement", r.acknowledgement}, {"canManage", r.can_manage}, {"canRoster", r.can_roster}, {"canRetire", r.can_retire}, {"canReplace", r.can_replace}}; }));
+    m_channels.replace(rows(s.channels, [](const auto &r) -> QVariantMap {
+        return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"mode", qs(r.mode)}, {"epoch", QVariant::fromValue(r.epoch)},
+                {"joined", r.joined}, {"retired", r.retired}, {"acknowledgement", r.acknowledgement},
+                {"canManage", r.can_manage}, {"canRoster", r.can_roster}, {"canRetire", r.can_retire},
+                {"canReplace", r.can_replace}, {"permissionsKnown", r.permissions_known},
+                {"canViewChannel", r.can_view_channel}, {"canReadMessages", r.can_read_messages},
+                {"canSendMessages", r.can_send_messages}};
+    }));
     m_messages.replace(rows(s.messages, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"account", qs(r.account)}, {"author", qs(r.author)}, {"body", qs(r.body)}, {"timestamp", QVariant::fromValue(r.timestamp)}}; }));
     m_members.replace(rows(s.members, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"roles", strings(r.roles)}, {"group", qs(r.group)}, {"color", qs(r.color)}}; }));
     m_devices.replace(rows(s.devices, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"account", qs(r.account)}, {"name", qs(r.name)}, {"generation", QVariant::fromValue(r.generation)}}; }));
@@ -51,8 +58,9 @@ void Controller::apply(const cords::Snapshot &s) {
     m_notifications.replace(rows(s.notifications, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"label", qs(r.label)}, {"body", qs(r.body)}}; }));
     QVariantMap people;
     for (const auto &person : s.people)
-        people.insert(qs(person.id), QVariantMap{{"image", qs(person.image)}, {"shape", qs(person.shape)}});
+        people.insert(qs(person.id), QVariantMap{{"name", qs(person.name)}, {"image", qs(person.image)}, {"shape", qs(person.shape)}});
     m_state = {{"people", people}, {"presentationError", qs(s.presentation_error)}, {"directoryLoaded", s.directory_loaded},
+        {"channelOverrides", qs(s.channel_overrides)},
         {"unlocked", s.unlocked}, {"legacy", s.legacy}, {"account", qs(s.account)}, {"device", qs(s.device)},
         {"server", qs(s.server)}, {"origin", qs(s.origin)}, {"ownership", qs(s.ownership)}, {"admission", qs(s.admission)}, {"joinPolicy", strings(s.join_policy)},
         {"route", qs(s.route)}, {"error", qs(s.error)}, {"notice", qs(s.notice)}, {"connected", s.connected},
@@ -75,6 +83,10 @@ void Controller::apply(const cords::Snapshot &s) {
     m_state.insert("recoveryAfter", qs(s.recovery_after));
     if (s.completed != m_completed) { m_completed = s.completed; m_busy = false; emit busyChanged(); }
     emit stateChanged();
+}
+void Controller::loadChannelOverrides(QString route) { submit([&] { m_desktop->load_channel_overrides(rs(route)); }); }
+void Controller::saveChannelOverride(QString route, QString role, qint64 revision, int visibility, int read, int write) {
+    submit([&] { m_desktop->save_channel_override(rs(route), rs(role), revision, visibility, read, write); });
 }
 // These wrappers only marshal typed input and queue work. Rust owns all decisions.
 void Controller::unlockStdin(QString account) { m_desktop->unlock_stdin(rs(account)); m_busy = true; emit busyChanged(); }
