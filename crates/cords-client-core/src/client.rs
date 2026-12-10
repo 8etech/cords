@@ -4434,7 +4434,9 @@ mod tests {
             .map(|index| {
                 (
                     "history".into(),
-                    index / 2,
+                    // Relay sequences start at one. Zero identifies a
+                    // local row awaiting proof of server acceptance.
+                    index / 2 + 1,
                     message(format!("m{index:04}"), "sealed body"),
                 )
             })
@@ -4467,6 +4469,11 @@ mod tests {
         let first = client.history_window("history", Some("m0000"), 300).await?;
         assert_eq!(first.messages.len(), 1);
         assert!(!first.has_older && first.has_newer);
+        let legacy_outgoing = client.history_window("other-route", None, 100).await?;
+        assert_eq!(
+            legacy_outgoing.outgoing.get("foreign-route"),
+            Some(&OutgoingState::Uncertain)
+        );
         for anchor in ["foreign-route", "foreign-server", "missing"] {
             assert!(
                 client
