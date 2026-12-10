@@ -106,7 +106,7 @@ Item {
             shell.selectCurrentChannel();
             shell.restoreDraft();
             if (shell.submittedBody && !shell.desktop.busy) {
-                if (shell.desktop.state.notice === "Message sent") {
+                if (shell.desktop.state.notice === "Accepted by server") {
                     if (composer.text === shell.submittedBody && shell.editingScope === shell.submittedScope)
                         composer.clear();
                     if (shell.drafts[shell.submittedScope] === shell.submittedBody)
@@ -557,7 +557,7 @@ Item {
             CordsLabel {
                 text: shell.desktop.state.notice || ""
                 color: Theme.secondary
-                visible: text.length > 0 && !["Account unlocked", "Synchronized", "Message sent"].includes(text)
+                visible: text.length > 0 && !["Account unlocked", "Synchronized", "Accepted by server"].includes(text)
                 Layout.fillWidth: true
                 padding: 8
             }
@@ -747,6 +747,13 @@ Item {
                                             background: null
                                             Accessible.name: "Message from " + message.row.author + ", " + new Date(message.row.timestamp * 1000).toLocaleString()
                                             Accessible.description: message.row.body
+                                        }
+                                        CordsLabel {
+                                            text: message.row.transmission || ""
+                                            visible: text.length > 0
+                                            font.pixelSize: Theme.captionSize
+                                            color: text === "Send failed" ? Theme.danger : Theme.muted
+                                            Layout.fillWidth: true
                                         }
                                     }
                                 }

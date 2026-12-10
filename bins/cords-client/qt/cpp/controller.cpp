@@ -48,7 +48,7 @@ void Controller::apply(const cords::Snapshot &s) {
                 {"canViewChannel", r.can_view_channel}, {"canReadMessages", r.can_read_messages},
                 {"canSendMessages", r.can_send_messages}};
     }));
-    m_messages.replace(rows(s.messages, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"account", qs(r.account)}, {"author", qs(r.author)}, {"body", qs(r.body)}, {"timestamp", QVariant::fromValue(r.timestamp)}}; }));
+    m_messages.replace(rows(s.messages, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"account", qs(r.account)}, {"author", qs(r.author)}, {"body", qs(r.body)}, {"timestamp", QVariant::fromValue(r.timestamp)}, {"transmission", qs(r.transmission)}}; }));
     m_members.replace(rows(s.members, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"roles", strings(r.roles)}, {"group", qs(r.group)}, {"color", qs(r.color)}}; }));
     m_devices.replace(rows(s.devices, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"account", qs(r.account)}, {"name", qs(r.name)}, {"generation", QVariant::fromValue(r.generation)}}; }));
     m_requests.replace(rows(s.requests, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"account", qs(r.account)}, {"name", qs(r.name)}, {"status", qs(r.state)}, {"hasProfile", r.has_profile}, {"requestedAt", QVariant::fromValue(r.requested_at)}}; }));

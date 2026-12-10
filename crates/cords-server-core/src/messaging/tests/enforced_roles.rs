@@ -1956,7 +1956,7 @@ async fn enrollment_rechecks_target_policy_at_reservation_and_commit() -> Result
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and independent TLS/MLS clients"]
 async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() -> Result<()> {
-    use cords_client_core::client::Client;
+    use cords_client_core::client::{ApiFailure, Client, OutgoingState};
     let (service, _directory, code) = fixture_with_state(false).await?;
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let tls = https_fixture(&service, &certificate).await?;
@@ -1996,6 +1996,42 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
         member.sync_route(route).await?;
     }
     activate_candidate(&service).await?;
+    deny_channel(&service, &unaffected, Permission::SendMessages).await?;
+    let refused = member
+        .send(&unaffected, "definitively refused")
+        .await
+        .expect_err("send override must reject the application upload");
+    assert_eq!(
+        refused
+            .downcast_ref::<ApiFailure>()
+            .map(|failure| failure.status.as_u16()),
+        Some(403)
+    );
+    let window = member.history_window(&unaffected, None, 10).await?;
+    let rejected = window
+        .messages
+        .iter()
+        .find(|message| message.body == "definitively refused")
+        .context("missing failed local message")?
+        .message_id
+        .clone();
+    assert_eq!(
+        window.outgoing.get(&rejected),
+        Some(&OutgoingState::Rejected)
+    );
+    sqlx::query("UPDATE channel_access_policy SET overrides='{}' WHERE channel_id=$1")
+        .bind(&unaffected)
+        .execute(service.0.store.pool())
+        .await?;
+    member.flush().await?;
+    owner.sync_route(&unaffected).await?;
+    assert!(
+        !owner
+            .history(&unaffected)
+            .await?
+            .iter()
+            .any(|message| message.message_id == rejected)
+    );
     let marker = Role {
         id: id(),
         name: "policy marker".into(),
@@ -2111,6 +2147,14 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
         Some(&ca),
     )
     .await?;
+    assert_eq!(
+        member
+            .history_window(&unaffected, None, 10)
+            .await?
+            .outgoing
+            .get(&rejected),
+        Some(&OutgoingState::Rejected)
+    );
     sqlx::query("UPDATE role_policy SET revision=2 WHERE singleton=TRUE")
         .execute(service.0.store.pool())
         .await?;

@@ -1131,7 +1131,7 @@ impl Worker {
                 client.send(&route, &body).await?;
                 self.history_end = None;
                 self.history_limit = 100;
-                self.view.notice = "Message sent".into();
+                self.view.notice = "Accepted by server".into();
             }
             Command::Sync => {
                 let result = client.synchronize().await?;
@@ -2318,10 +2318,19 @@ impl Worker {
                 .await?;
             self.view.history_older = window.has_older;
             self.view.history_newer = window.has_newer;
+            let outgoing = window.outgoing;
             window
                 .messages
                 .into_iter()
                 .map(|message| {
+                    use cords_client_core::client::OutgoingState;
+                    let transmission = match outgoing.get(&message.message_id) {
+                        Some(OutgoingState::Pending) => "Pending transmission",
+                        Some(OutgoingState::Accepted) => "Accepted by server",
+                        Some(OutgoingState::Rejected) => "Send failed",
+                        Some(OutgoingState::Uncertain) => "Transmission outcome unknown",
+                        None => "",
+                    };
                     let account = message.sender_account_id;
                     let author = client
                         .cached_account_profile_state(&account)?
@@ -2335,6 +2344,7 @@ impl Worker {
                         author,
                         body: message.body,
                         timestamp: message.client_timestamp,
+                        transmission: transmission.into(),
                     })
                 })
                 .collect::<Result<_>>()?

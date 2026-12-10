@@ -24,6 +24,7 @@ def main():
     parser.add_argument('package', type=Path)
     parser.add_argument('server_source', type=Path)
     parser.add_argument('--server-binary', type=Path, help='Run-owned release binary listed in the server build receipt')
+    parser.add_argument('--three-accounts', action='store_true', help='Launch a third packaged client with its own vault')
     args = parser.parse_args()
     package, source = args.package.resolve(), args.server_source.resolve()
     if not all(path.is_relative_to(ROOT / 'runs') for path in (package, source)):
@@ -41,10 +42,10 @@ def main():
         parser.error('Cached server binary does not match the verified source run')
     with (ROOT / 'suite.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return exercise(package, source, binary)
+        return exercise(package, source, binary, args.three_accounts)
 
 
-def exercise(package, source, binary):
+def exercise(package, source, binary, three_accounts=False):
     prepare()
     run = new_run()
     results = Results(run)
@@ -70,12 +71,14 @@ def exercise(package, source, binary):
         vm.ssh(f'test "$(sha256sum ~/client.tar.gz | cut -d" " -f1)" = {shlex.quote(package_hash)} '
                '&& mkdir ~/cords-package && tar -xf ~/client.tar.gz --strip-components=1 -C ~/cords-package')
         with (run / 'desktop.log').open('w', encoding='utf-8') as log:
-            desktop = subprocess.Popen(vm.ssh_argv('bash ~/isolated-desktop.sh ~/cords-package ~/cords-desktop ~/cords-ca.crt'),
+            desktop = subprocess.Popen(vm.ssh_argv('bash ~/isolated-desktop.sh ~/cords-package ~/cords-desktop ~/cords-ca.crt'
+                                                   + (' 1' if three_accounts else '')),
                                        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         wait(lambda: subprocess.run(vm.ssh_argv('test -s ~/cords-desktop/control.env'),
                                     capture_output=True, check=False).returncode == 0, 60, 'Private X display readiness')
         (run / 'desktop-ready.json').write_text(json.dumps(dict(origin=server.origin, guest=vm.ip, package_sha256=package_hash)))
-        results.record('CORDS-REMEDIATION-DESKTOP-SETUP', 'pass', 'Two packaged clients launched on private guest X11')
+        results.record('CORDS-REMEDIATION-DESKTOP-SETUP', 'pass',
+                       f'{3 if three_accounts else 2} packaged clients launched on private guest X11')
         desktop.wait(timeout=960)
         results.record('CORDS-REMEDIATION-DESKTOP-EXIT', 'pass' if desktop.returncode == 0 else 'error',
                        f'Desktop launcher exit {desktop.returncode}')

@@ -96,6 +96,8 @@ struct Durable {
     burned: bool,
     #[serde(default)]
     channel_identities: BTreeMap<String, LocalChannel>,
+    #[serde(default)]
+    outgoing: BTreeMap<String, OutgoingState>,
 }
 #[path = "client_profiles.rs"]
 mod profiles;
@@ -263,8 +265,17 @@ pub struct SyncResult {
 #[derive(Debug)]
 pub struct HistoryWindow {
     pub messages: Vec<Message>,
+    pub outgoing: BTreeMap<String, OutgoingState>,
     pub has_older: bool,
     pub has_newer: bool,
+}
+/// Local transmission state. Acceptance describes only the relay's acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OutgoingState {
+    Pending,
+    Accepted,
+    Rejected,
+    Uncertain,
 }
 #[derive(Debug)]
 pub enum Notification {
@@ -1903,6 +1914,28 @@ impl Client {
             let Some(pending) = self.durable.pending.clone() else {
                 return Ok(first_result.unwrap_or(serde_json::Value::Null));
             };
+            let application = if pending.kind == "application" {
+                let upload: EventUpload = serde_json::from_value(pending.body.clone())?;
+                let message = self
+                    .durable
+                    .own_events
+                    .get(&upload.event_id)
+                    .context("outgoing event is missing its local message")?;
+                let key = self.outgoing_key(&pending.route, message);
+                let first_attempt =
+                    self.durable.outgoing.get(&key) == Some(&OutgoingState::Pending);
+                if first_attempt {
+                    // Cancellation or process loss after this write can leave the
+                    // request in flight. Restart must reconcile the same envelope.
+                    self.durable
+                        .outgoing
+                        .insert(key.clone(), OutgoingState::Uncertain);
+                    self.persist(&[], &[]).await?;
+                }
+                Some((upload, key, first_attempt))
+            } else {
+                None
+            };
             let response: Result<serde_json::Value> = self
                 .post(&pending.path, &pending.body, pending.kind != "revoke")
                 .await;
@@ -1926,6 +1959,11 @@ impl Client {
                         return Err(error);
                     }
                     if error.downcast_ref::<ApiFailure>().is_some_and(|failure| {
+                        if application.is_some()
+                            && matches!(failure.status.as_u16(), 400 | 403 | 404 | 413 | 422)
+                        {
+                            return true;
+                        }
                         matches!(failure.code, "CORDS_PERMISSION_DENIED" | "CHANNEL_RETIRED")
                             || (pending.kind == "application"
                                 && matches!(
@@ -1940,8 +1978,13 @@ impl Client {
                                         | "CORDS_RECOVERY_STATE_CHANGED"
                                 ))
                     }) {
-                        // A verified refusal is terminal for this request, not an unknown delivery outcome.
+                        // A refusal stops replay. If a previous attempt had an
+                        // unknown outcome, current access may prevent the relay
+                        // from returning its earlier receipt.
                         self.durable.pending = None;
+                        if let Some((_, key, true)) = application {
+                            self.durable.outgoing.insert(key, OutgoingState::Rejected);
+                        }
                         self.persist(&[], &[]).await?;
                     }
                     return Err(error);
@@ -1951,6 +1994,13 @@ impl Client {
             first_result.get_or_insert_with(|| value.clone());
             let mut followup = None;
             match pending.kind.as_str() {
+                "application" => {
+                    let (upload, _, _) = application.context("missing outgoing upload")?;
+                    let event = serde_json::from_value(value)?;
+                    self.record_application_acceptance(&upload, &event, true)
+                        .await?;
+                    continue;
+                }
                 "revoke" => {
                     self.durable.revoked = true;
                     self.durable.session = None;
@@ -3630,6 +3680,8 @@ impl Client {
             .own_events
             .insert(request.event_id.clone(), message.message_id.clone());
         self.durable.last_upload = Some(request.clone());
+        let key = self.outgoing_key(route, &message.message_id);
+        self.durable.outgoing.insert(key, OutgoingState::Pending);
         self.durable.pending = Some(Pending {
             path: format!("/api/v1/routes/{route}/events"),
             body: serde_json::to_value(&request)?,
@@ -3640,7 +3692,6 @@ impl Client {
             .await?;
         crash_boundary("outbox_persisted", "application");
         self.flush().await?;
-        self.sync_route(route).await?;
         Ok(message.message_id)
     }
     /// # Errors
@@ -3650,12 +3701,50 @@ impl Client {
         let request = self
             .durable
             .last_upload
-            .as_ref()
+            .clone()
             .context("no previous upload")?;
-        self.post(
-            &format!("/api/v1/routes/{}/events", request.route_id),
-            request,
-            true,
+        let event = self
+            .post(
+                &format!("/api/v1/routes/{}/events", request.route_id),
+                &request,
+                true,
+            )
+            .await?;
+        self.record_application_acceptance(&request, &event, false)
+            .await?;
+        Ok(event)
+    }
+
+    fn outgoing_key(&self, route: &str, message: &str) -> String {
+        format!("{}/{route}/{message}", self.durable.server_id)
+    }
+
+    async fn record_application_acceptance(
+        &mut self,
+        upload: &EventUpload,
+        event: &RouteEvent,
+        clear_pending: bool,
+    ) -> Result<()> {
+        ensure!(
+            event.server_sequence > 0 && canonical(&event.envelope)? == canonical(upload)?,
+            "relay receipt does not match the outgoing event"
+        );
+        let id = self
+            .durable
+            .own_events
+            .get(&upload.event_id)
+            .context("outgoing event is missing its local message")?;
+        let message = self.cached_message(&upload.route_id, id).await?;
+        let key = self.outgoing_key(&upload.route_id, id);
+        self.durable.outgoing.remove(&key);
+        if clear_pending {
+            self.durable.pending = None;
+        }
+        // The upload receipt identifies this event only. Advancing the
+        // history cursor here would skip concurrent messages before it.
+        self.persist(
+            &[(upload.route_id.clone(), event.server_sequence, message)],
+            &[],
         )
         .await
     }
@@ -4051,34 +4140,49 @@ impl Client {
     ) -> Result<HistoryWindow> {
         ensure!((1..=300).contains(&limit), "History limit must be 1 to 300");
         let server = &self.durable.server_id;
-        let (mut ids, has_newer): (Vec<String>, bool) = if let Some(end) = end {
+        let (mut rows, has_newer): (Vec<(String, i64)>, bool) = if let Some(end) = end {
             let sequence: i64 = sqlx::query_scalar(
                 "SELECT sequence FROM message_cache WHERE server_id=?1 AND route_id=?2 AND message_id=?3",
             ).bind(server).bind(route).bind(end).fetch_optional(self.store.pool()).await?
                 .context("History anchor is unavailable in this conversation")?;
-            let ids = sqlx::query_scalar(
-                "SELECT message_id FROM message_cache WHERE server_id=?1 AND route_id=?2 AND (sequence,message_id)<=(?3,?4) ORDER BY sequence DESC,message_id DESC LIMIT ?5",
+            let rows = sqlx::query_as(
+                "SELECT message_id,sequence FROM message_cache WHERE server_id=?1 AND route_id=?2 AND (sequence=0,sequence,message_id)<=(?3=0,?3,?4) ORDER BY (sequence=0) DESC,sequence DESC,message_id DESC LIMIT ?5",
             ).bind(server).bind(route).bind(sequence).bind(end).bind(limit + 1)
                 .fetch_all(self.store.pool()).await?;
             let newer = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM message_cache WHERE server_id=?1 AND route_id=?2 AND (sequence,message_id)>(?3,?4))",
+                "SELECT EXISTS(SELECT 1 FROM message_cache WHERE server_id=?1 AND route_id=?2 AND (sequence=0,sequence,message_id)>(?3=0,?3,?4))",
             ).bind(server).bind(route).bind(sequence).bind(end)
                 .fetch_one(self.store.pool()).await?;
-            (ids, newer)
+            (rows, newer)
         } else {
-            (sqlx::query_scalar(
-                "SELECT message_id FROM message_cache WHERE server_id=?1 AND route_id=?2 ORDER BY sequence DESC,message_id DESC LIMIT ?3",
+            (sqlx::query_as(
+                "SELECT message_id,sequence FROM message_cache WHERE server_id=?1 AND route_id=?2 ORDER BY (sequence=0) DESC,sequence DESC,message_id DESC LIMIT ?3",
             ).bind(server).bind(route).bind(limit + 1).fetch_all(self.store.pool()).await?, false)
         };
-        let has_older = ids.len() > limit as usize;
-        ids.truncate(limit as usize);
-        ids.reverse();
-        let mut messages = Vec::with_capacity(ids.len());
-        for id in ids {
-            messages.push(self.cached_message_for_server(server, route, &id).await?);
+        let has_older = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        rows.reverse();
+        let mut messages = Vec::with_capacity(rows.len());
+        let mut outgoing = BTreeMap::new();
+        for (id, sequence) in rows {
+            let message = self.cached_message_for_server(server, route, &id).await?;
+            if message.sender_device_id == self.identity.authorization.value.device_id {
+                let state = if sequence > 0 {
+                    OutgoingState::Accepted
+                } else {
+                    self.durable
+                        .outgoing
+                        .get(&self.outgoing_key(route, &id))
+                        .copied()
+                        .unwrap_or(OutgoingState::Uncertain)
+                };
+                outgoing.insert(id, state);
+            }
+            messages.push(message);
         }
         Ok(HistoryWindow {
             messages,
+            outgoing,
             has_older,
             has_newer,
         })

@@ -85,6 +85,7 @@ pub mod ffi {
         author: String,
         body: String,
         timestamp: u64,
+        transmission: String,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct RecoveryRow {
