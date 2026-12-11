@@ -500,6 +500,30 @@ async fn fixture_with_state(
             .connect_with(options)
             .await?,
     );
+    initialize_test_store(store, claimed).await
+}
+
+async fn fixture_in_database() -> Result<(Service, tempfile::TempDir, zeroize::Zeroizing<String>)> {
+    let url = std::env::var("CORDS_TEST_DATABASE_URL")
+        .context("set CORDS_TEST_DATABASE_URL to an isolated PostgreSQL service")?;
+    let admin = sqlx::PgPool::connect(&url).await?;
+    let database = format!("cords_test_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&admin)
+        .await?;
+    let options = sqlx::postgres::PgConnectOptions::from_str(&url)?.database(&database);
+    let store = PostgresStore::from_pool(
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_with(options)
+            .await?,
+    );
+    initialize_test_store(store, false).await
+}
+
+async fn initialize_test_store(
+    store: PostgresStore,
+    claimed: bool,
+) -> Result<(Service, tempfile::TempDir, zeroize::Zeroizing<String>)> {
     let migrations =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/postgres");
     assert!(store.require_current().await.is_err());
@@ -615,12 +639,11 @@ async fn https_fixture_der_with_chunk_fault(
     let origin = format!("https://localhost:{}", listener.local_addr()?.port());
     let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
     let mut app = crate::router(
-        crate::AppState::new(
-            service
-                .0
-                .identity
-                .signed_metadata_with_policy("TLS acceptance", "moderator_approval")?,
-        )
+        crate::AppState::new(service.0.identity.signed_metadata_with_transfers(
+            "TLS acceptance",
+            "moderator_approval",
+            service.0.attachment_blobs.is_some(),
+        )?)
         .with_identity(service.0.identity.clone())
         .with_store(service.0.store.clone()),
     )

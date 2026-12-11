@@ -2480,6 +2480,9 @@ async fn upload_event(
 ) -> Result<Json<RouteEvent>> {
     let member = s.authenticate(&headers, "channel.write").await?;
     s.route_access(&route, &member.value, false).await?;
+    if !request.attachment_references.is_empty() {
+        attachments::require_format(&headers)?;
+    }
     if request.protocol_version != 1
         || request.route_kind != "channel"
         || request.route_id != route
@@ -2607,7 +2610,7 @@ async fn history(
     .await?;
     let rows=sqlx::query("SELECT e.sequence,e.envelope,e.received_at FROM route_events e JOIN channels c ON c.id=e.route_id WHERE e.route_id=$1 AND e.sequence>$3 AND (c.confidentiality_mode='public' OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id=c.id AND m.device_id=$2 AND m.active AND m.delivery_active AND e.sequence>m.joined_sequence)) ORDER BY e.sequence LIMIT 8")
         .bind(route).bind(&member.value.device_id).bind(int(query.after)?).fetch_all(&mut *tx).await?;
-    let events = rows
+    let mut events: Vec<RouteEvent> = rows
         .iter()
         .map(|row| {
             Ok(RouteEvent {
@@ -2617,6 +2620,18 @@ async fn history(
             })
         })
         .collect::<Result<_>>()?;
+    if attachments::require_format(&headers).is_err()
+        && let Some(index) = events
+            .iter()
+            .position(|event| !event.envelope.attachment_references.is_empty())
+    {
+        if index == 0 {
+            attachments::require_format(&headers)?;
+        }
+        // Preserve the contiguous text prefix. Never skip an MLS application
+        // event or rewrite a signed public envelope for an older reader.
+        events.truncate(index);
+    }
     tx.commit().await?;
     Ok(Json(events))
 }

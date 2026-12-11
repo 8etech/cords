@@ -750,7 +750,10 @@ impl Message {
                 .attachments
                 .iter()
                 .zip(references)
-                .all(|(descriptor, reference)| descriptor.object_id == reference.object_id)
+                .all(|(descriptor, reference)| {
+                    descriptor.object_id == reference.object_id
+                        && descriptor.server_id == reference.server_id
+                })
     }
 }
 

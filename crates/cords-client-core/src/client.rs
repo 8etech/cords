@@ -703,6 +703,14 @@ impl Client {
             roots.add(cert)?;
         }
         let mut http = reqwest::Client::builder()
+            .default_headers(reqwest::header::HeaderMap::from_iter([(
+                reqwest::header::HeaderName::from_static(
+                    cords_protocol::attachments::ATTACHMENT_FEATURE_HEADER,
+                ),
+                reqwest::header::HeaderValue::from_static(
+                    cords_protocol::attachments::ATTACHMENT_FORMAT_HEADER_V1,
+                ),
+            )]))
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none());
         if let Some(path) = ca {
@@ -1052,6 +1060,7 @@ impl Client {
                 Some("CHANNEL_RETIRED") => "CHANNEL_RETIRED",
                 Some("CORDS_AUTH_CHALLENGE_EXPIRED") => "CORDS_AUTH_CHALLENGE_EXPIRED",
                 Some("CORDS_RATE_LIMITED") => "CORDS_RATE_LIMITED",
+                Some("CORDS_ATTACHMENT_FORMAT_REQUIRED") => "CORDS_ATTACHMENT_FORMAT_REQUIRED",
                 Some("CORDS_STORAGE_UNAVAILABLE") => "CORDS_STORAGE_UNAVAILABLE",
                 Some("CORDS_OWNERSHIP_STATE_CONFLICT") => "CORDS_OWNERSHIP_STATE_CONFLICT",
                 Some("CORDS_OWNERSHIP_UNAVAILABLE") => "CORDS_OWNERSHIP_UNAVAILABLE",
@@ -3657,6 +3666,9 @@ impl Client {
         body: &str,
         attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
     ) -> Result<String> {
+        if !attachments.is_empty() {
+            self.require_attachment_support()?;
+        }
         self.ensure_session().await?;
         self.flush().await?;
         self.sync_route(route).await?;
@@ -3676,6 +3688,7 @@ impl Client {
             .map(
                 |descriptor| cords_protocol::attachments::AttachmentReferenceV1 {
                     object_id: descriptor.object_id,
+                    server_id: descriptor.server_id.clone(),
                 },
             )
             .collect();

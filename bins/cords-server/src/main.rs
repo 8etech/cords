@@ -288,9 +288,10 @@ async fn main() -> Result<()> {
             }
 
             let metadata = identity
-                .signed_metadata_with_policy(
+                .signed_metadata_with_transfers(
                     &settings.server.name,
                     settings.server.join_policy.as_str(),
+                    true,
                 )
                 .context("failed to sign server metadata")?;
             let now = std::time::SystemTime::now()

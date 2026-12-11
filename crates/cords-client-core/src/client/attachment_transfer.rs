@@ -14,6 +14,26 @@ struct StagedAttachment {
 }
 
 impl Client {
+    /// Whether the active server advertised attachment support in pinned discovery.
+    #[must_use]
+    pub fn supports_attachments(&self) -> bool {
+        self.durable
+            .server_features
+            .get(&self.durable.server_id)
+            .is_some_and(|features| {
+                features
+                    .iter()
+                    .any(|feature| feature == cords_protocol::attachments::ATTACHMENT_FEATURE)
+            })
+    }
+
+    pub(super) fn require_attachment_support(&self) -> Result<()> {
+        ensure!(
+            self.supports_attachments(),
+            "CORDS_ATTACHMENT_FORMAT_REQUIRED"
+        );
+        Ok(())
+    }
     /// Reserve a new upload or recover the manifest for the same request ID.
     ///
     /// # Errors
@@ -22,6 +42,11 @@ impl Client {
         &mut self,
         upload: &AttachmentUploadV1,
     ) -> Result<AttachmentManifestV1> {
+        self.require_attachment_support()?;
+        ensure!(
+            upload.server_id == self.durable.server_id,
+            "attachment server binding mismatch"
+        );
         self.ensure_session().await?;
         let manifest: AttachmentManifestV1 = self.post("/api/v1/attachments", upload, true).await?;
         ensure!(
@@ -112,6 +137,7 @@ impl Client {
         let manifest = self
             .reserve_attachment(&AttachmentUploadV1 {
                 format: ATTACHMENT_FORMAT_V1,
+                server_id: self.durable.server_id.clone(),
                 route_id: route,
                 upload_id: Uuid::now_v7(),
                 ciphertext_len: layout.ciphertext_len(),
@@ -146,6 +172,7 @@ impl Client {
         let sealed = encryptor.finish()?;
         let descriptor = AttachmentDescriptorV1 {
             format: ATTACHMENT_FORMAT_V1,
+            server_id: manifest.upload.server_id.clone(),
             object_id: manifest.object_id,
             ciphertext_len: layout.ciphertext_len(),
             ciphertext_hash: sealed.ciphertext_hash,
@@ -272,6 +299,7 @@ impl Client {
         descriptor: &AttachmentDescriptorV1,
         mut staging: impl Write,
     ) -> Result<()> {
+        self.require_attachment_support()?;
         self.ensure_session().await?;
         let manifest: AttachmentManifestV1 = self
             .get(&format!("/api/v1/attachments/{}", descriptor.object_id))
@@ -316,6 +344,10 @@ impl Client {
     }
 
     fn attachment_binding(&self, manifest: &AttachmentManifestV1) -> Result<AttachmentBinding> {
+        ensure!(
+            manifest.upload.server_id == self.durable.server_id,
+            "attachment server binding mismatch"
+        );
         Ok(AttachmentBinding {
             server_id: decode(&self.durable.server_id)?
                 .try_into()
@@ -332,6 +364,7 @@ impl Client {
         suffix: &str,
         body: Option<Vec<u8>>,
     ) -> Result<reqwest::Response> {
+        self.require_attachment_support()?;
         self.ensure_session().await?;
         let session = self.durable.session.as_ref().context("not authenticated")?;
         let mut request = self

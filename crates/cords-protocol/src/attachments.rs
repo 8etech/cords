@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const ATTACHMENT_FORMAT_V1: u16 = 1;
+pub const ATTACHMENT_FEATURE: &str = "attachments-v1";
+pub const ATTACHMENT_FEATURE_HEADER: &str = "cords-attachment-format";
+pub const ATTACHMENT_FORMAT_HEADER_V1: &str = "1";
 pub const MAX_PLAINTEXT_BYTES: u64 = 100 * 1024 * 1024;
 pub const PLAINTEXT_CHUNK_BYTES: u64 = 256 * 1024;
 pub const AUTH_TAG_BYTES: u64 = 16;
@@ -13,6 +16,7 @@ pub const AUTH_TAG_BYTES: u64 = 16;
 #[serde(deny_unknown_fields)]
 pub struct AttachmentUploadV1 {
     pub format: u16,
+    pub server_id: String,
     pub route_id: Uuid,
     pub upload_id: Uuid,
     pub ciphertext_len: u64,
@@ -43,6 +47,7 @@ pub struct AttachmentManifestV1 {
 #[serde(deny_unknown_fields)]
 pub struct AttachmentReferenceV1 {
     pub object_id: Uuid,
+    pub server_id: String,
 }
 
 /// Authenticated by the enclosing message. On an MLS route the entire
@@ -51,6 +56,7 @@ pub struct AttachmentReferenceV1 {
 #[serde(deny_unknown_fields)]
 pub struct AttachmentDescriptorV1 {
     pub format: u16,
+    pub server_id: String,
     pub object_id: Uuid,
     pub ciphertext_len: u64,
     pub ciphertext_hash: [u8; 32],
@@ -81,6 +87,7 @@ impl AttachmentDescriptorV1 {
     ) -> Option<ChunkLayout> {
         let layout = manifest.upload.layout()?;
         if self.format != manifest.upload.format
+            || self.server_id != manifest.upload.server_id
             || self.object_id.is_nil()
             || self.object_id != manifest.object_id
             || route_id != manifest.upload.route_id
@@ -227,6 +234,7 @@ mod tests {
             object_id,
             upload: AttachmentUploadV1 {
                 format: ATTACHMENT_FORMAT_V1,
+                server_id: "fixture-server".into(),
                 route_id,
                 upload_id: Uuid::from_u128(3),
                 ciphertext_len: AUTH_TAG_BYTES + 10,
@@ -234,6 +242,7 @@ mod tests {
         };
         let mut descriptor = AttachmentDescriptorV1 {
             format: ATTACHMENT_FORMAT_V1,
+            server_id: manifest.upload.server_id.clone(),
             object_id,
             ciphertext_len: manifest.upload.ciphertext_len,
             ciphertext_hash: [78; 32],

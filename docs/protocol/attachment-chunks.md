@@ -73,6 +73,26 @@ must serialize deletion against upload, finalization, and association.
 
 ## Authenticated transfers
 
+The server advertises `attachments-v1` in signed discovery when transfer
+storage is enabled. The client requires that declaration from its pinned
+server before staging or retrieving attachments. A transfer or attachment
+event requires exactly one `Cords-Attachment-Format: 1` request header.
+Missing, unknown and repeated versions fail with HTTP 426 and
+`CORDS_ATTACHMENT_FORMAT_REQUIRED`.
+
+Protocol-v1 text envelopes keep their existing representation. A legacy
+history request gets the contiguous text prefix before its first attachment
+event and then an explicit upgrade error at that boundary. Continuing that
+channel history requires an attachment-capable client. Other text-only
+streams retain protocol-v1 compatibility. The relay preserves signed public
+envelopes and MLS event order, including across mixed-client operation.
+
+Upload requests, descriptors and opaque references include the pinned server
+ID. This closes a gap in the provisional attachment format where a reservation
+request could be replayed against another endpoint using a colliding route ID.
+Provisional staged descriptors lacking this binding must be restaged. The
+chunk nonce and associated data construction are unchanged.
+
 | Operation | HTTP route |
 |---|---|
 | Reserve or recover by upload UUID | POST `/api/v1/attachments` |

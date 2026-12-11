@@ -2,7 +2,10 @@ use super::*;
 use crate::attachment_blobs::{AttachmentBlobs, BlobError, LocalAttachmentBlobs};
 use axum::{body::Bytes, routing::put};
 use cords_protocol::{
-    attachments::{AttachmentManifestV1, AttachmentUploadV1, ChunkLayout},
+    attachments::{
+        ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1, AttachmentManifestV1,
+        AttachmentUploadV1, ChunkLayout,
+    },
     roles::Permission,
 };
 use uuid::Uuid;
@@ -21,6 +24,21 @@ pub(super) fn router() -> Router<Service> {
 
 fn store(service: &Service) -> Result<Arc<LocalAttachmentBlobs>> {
     service.0.attachment_blobs.clone().ok_or_else(denied)
+}
+
+pub(super) fn require_format(headers: &HeaderMap) -> Result<()> {
+    if headers
+        .get_all(ATTACHMENT_FEATURE_HEADER)
+        .iter()
+        .map(|value| value.as_bytes())
+        .eq([ATTACHMENT_FORMAT_HEADER_V1.as_bytes()])
+    {
+        return Ok(());
+    }
+    Err(ApiError(
+        StatusCode::UPGRADE_REQUIRED,
+        "CORDS_ATTACHMENT_FORMAT_REQUIRED",
+    ))
 }
 
 fn storage_error(error: BlobError) -> ApiError {
@@ -84,7 +102,11 @@ async fn reserve(
     headers: HeaderMap,
     Json(upload): Json<AttachmentUploadV1>,
 ) -> Result<Json<AttachmentManifestV1>> {
+    require_format(&headers)?;
     store(&service)?;
+    if upload.server_id != service.0.identity.server_id() {
+        return Err(denied());
+    }
     upload.layout().ok_or_else(bad)?;
     let route = upload.route_id.to_string();
     let member = service.authenticate(&headers, "channel.write").await?;
@@ -170,6 +192,7 @@ async fn submit(
     Path((object, index)): Path<(Uuid, u64)>,
     bytes: Bytes,
 ) -> Result<StatusCode> {
+    require_format(&headers)?;
     let blobs = store(&service)?;
     let (tx, layout, sealed) = writable(&service, &headers, object).await?;
     // Move the transaction with the disk operation so connection cancellation
@@ -197,6 +220,7 @@ async fn seal(
     headers: HeaderMap,
     Path(object): Path<Uuid>,
 ) -> Result<StatusCode> {
+    require_format(&headers)?;
     let blobs = store(&service)?;
     let (tx, layout, sealed) = writable(&service, &headers, object).await?;
     let mut tx = tokio::task::spawn_blocking(move || {
@@ -225,6 +249,7 @@ async fn cancel(
     headers: HeaderMap,
     Path(object): Path<Uuid>,
 ) -> Result<StatusCode> {
+    require_format(&headers)?;
     store(&service)?;
     let (mut tx, _, _) = writable(&service, &headers, object).await?;
     sqlx::query("UPDATE attachment_reservations SET cancelled=TRUE WHERE object_id=$1::text::uuid")
@@ -262,6 +287,7 @@ async fn readable(
         .fetch_optional(&mut *tx).await?.ok_or_else(denied)?;
     let upload = AttachmentUploadV1 {
         format: 1,
+        server_id: service.0.identity.server_id(),
         route_id: route.parse().map_err(|_| unavailable())?,
         upload_id: row
             .try_get::<String, _>("upload_id")?
@@ -283,6 +309,7 @@ async fn manifest(
     headers: HeaderMap,
     Path(object): Path<Uuid>,
 ) -> Result<Json<AttachmentManifestV1>> {
+    require_format(&headers)?;
     store(&service)?;
     let (tx, metadata) = readable(&service, &headers, object).await?;
     tx.commit().await?;
@@ -294,6 +321,7 @@ async fn retrieve(
     headers: HeaderMap,
     Path((object, index)): Path<(Uuid, u64)>,
 ) -> Result<Response> {
+    require_format(&headers)?;
     let blobs = store(&service)?;
     let (tx, metadata) = readable(&service, &headers, object).await?;
     let layout = metadata.upload.layout().ok_or_else(unavailable)?;
@@ -330,6 +358,9 @@ pub(super) async fn associate(
     }
     let clock = int(now()?)?;
     for reference in references {
+        if reference.server_id != service.0.identity.server_id() {
+            return Err(denied());
+        }
         let count = sqlx::query("UPDATE attachment_reservations SET associated_at=$4,event_sequence=$5 WHERE object_id=$1::text::uuid AND route_id=$2 AND uploader_device_id=$3 AND sealed_at IS NOT NULL AND associated_at IS NULL AND NOT cancelled AND expires_at>$4")
             .bind(reference.object_id.to_string()).bind(&event.envelope.route_id).bind(&member.device_id)
             .bind(clock).bind(int(event.server_sequence)?).execute(&mut **tx).await?.rows_affected();

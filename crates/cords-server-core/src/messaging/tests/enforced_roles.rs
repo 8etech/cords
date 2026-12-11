@@ -1999,6 +1999,11 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
     .await?;
     owner.trust(&tls.origin).await?;
     owner.claim_ownership(&code).await?;
+    let (legacy_identity, legacy_contact) = identity()?;
+    let legacy = join(&service, &legacy_identity, legacy_contact).await?;
+    let legacy_http = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(certificate.cert.der())?)
+        .build()?;
     member.trust(&tls.origin).await?;
     member.authenticate().await?;
     let encrypted = owner.create_channel("encrypted attachments").await?;
@@ -2011,10 +2016,24 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
         .await?;
     member.join_channel(&encrypted).await?;
     activate_candidate(&service).await?;
+    owner
+        .send(&public, "ordinary text for protocol-v1 readers")
+        .await?;
+    let legacy_events = format!("{}/api/v1/routes/{public}/events", tls.origin);
+    let text: Vec<RouteEvent> = legacy_http
+        .get(&legacy_events)
+        .bearer_auth(&legacy.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let legacy_cursor = text.last().context("legacy text missing")?.server_sequence;
 
     for route in [&public, &encrypted] {
         let route_id = Uuid::parse_str(route)?;
         let upload = AttachmentUploadV1 {
+            server_id: service.0.identity.server_id(),
             format: ATTACHMENT_FORMAT_V1,
             route_id,
             upload_id: Uuid::now_v7(),
@@ -2109,6 +2128,7 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
 
         let unsealed = owner
             .reserve_attachment(&AttachmentUploadV1 {
+                server_id: service.0.identity.server_id(),
                 format: ATTACHMENT_FORMAT_V1,
                 route_id,
                 upload_id: Uuid::now_v7(),
@@ -2140,6 +2160,17 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
             .await?;
         owner.flush().await?;
         owner.flush().await?;
+        if route == &public {
+            let response = legacy_http
+                .get(&legacy_events)
+                .query(&[("after", legacy_cursor)])
+                .bearer_auth(&legacy.token)
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+            let body: serde_json::Value = response.json().await?;
+            assert_eq!(body["code"], "CORDS_ATTACHMENT_FORMAT_REQUIRED");
+        }
         assert!(owner.staged_attachment_ids().await?.is_empty());
         let messages = member.sync_route(route).await?;
         let message = messages
@@ -2178,9 +2209,203 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL and TLS"]
+async fn attachment_capable_client_preserves_text_without_server_feature() -> Result<()> {
+    use cords_client_core::client::Client;
+    let (service, directory, code) = fixture_with_state(false).await?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let ca = directory.path().join("ca.pem");
+    std::fs::write(&ca, certificate.cert.pem())?;
+    let migrations =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+    let mut client = Client::open(
+        &directory.path().join("client"),
+        &migrations,
+        Some(b"synthetic compatibility vault"),
+        Some(&ca),
+    )
+    .await?;
+    client.trust(&tls.origin).await?;
+    client.claim_ownership(&code).await?;
+    assert!(!client.supports_attachments());
+    let route = client
+        .create_channel_with_mode("text compatibility", ConfidentialityMode::Public)
+        .await?;
+    activate_candidate(&service).await?;
+    let id = client
+        .send(&route, "ordinary text without attachments")
+        .await?;
+    assert!(
+        client
+            .history(&route)
+            .await?
+            .iter()
+            .any(|message| message.message_id == id)
+    );
+    let error = client
+        .stage_attachment(
+            route.parse()?,
+            0,
+            "fixture.bin".into(),
+            "application/octet-stream".into(),
+            &[][..],
+        )
+        .await
+        .expect_err("a missing feature must prevent attachment staging");
+    assert!(
+        error
+            .to_string()
+            .contains("CORDS_ATTACHMENT_FORMAT_REQUIRED")
+    );
+    assert!(client.staged_attachment_ids().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires two disposable PostgreSQL databases and separate TLS endpoints"]
+async fn attachments_reject_foreign_server_bindings_over_tls() -> Result<()> {
+    use cords_client_core::client::Client;
+    use cords_protocol::attachments::{
+        ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1, AttachmentUploadV1,
+    };
+    use uuid::Uuid;
+
+    let (left, left_dir, left_code) = fixture_in_database().await?;
+    let (right, right_dir, right_code) = fixture_in_database().await?;
+    let left = left.with_attachment_blobs(crate::attachment_blobs::LocalAttachmentBlobs::new(
+        left_dir.path().join("blobs"),
+    )?);
+    let right = right.with_attachment_blobs(crate::attachment_blobs::LocalAttachmentBlobs::new(
+        right_dir.path().join("blobs"),
+    )?);
+    assert_ne!(left.0.identity.server_id(), right.0.identity.server_id());
+    let left_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let right_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let left_tls = https_fixture(&left, &left_cert).await?;
+    let right_tls = https_fixture(&right, &right_cert).await?;
+    let left_ca = left_dir.path().join("ca.pem");
+    let right_ca = right_dir.path().join("ca.pem");
+    std::fs::write(&left_ca, left_cert.cert.pem())?;
+    std::fs::write(&right_ca, right_cert.cert.pem())?;
+    let migrations =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+    let mut a = Client::open(
+        &left_dir.path().join("client"),
+        &migrations,
+        Some(b"synthetic server A vault"),
+        Some(&left_ca),
+    )
+    .await?;
+    let mut b = Client::open(
+        &right_dir.path().join("client"),
+        &migrations,
+        Some(b"synthetic server B vault"),
+        Some(&right_ca),
+    )
+    .await?;
+    a.trust(&left_tls.origin).await?;
+    a.claim_ownership(&left_code).await?;
+    b.trust(&right_tls.origin).await?;
+    b.claim_ownership(&right_code).await?;
+    let (observer, contact) = identity()?;
+    let observer = join(&right, &observer, contact).await?;
+    let left_route = a
+        .create_channel_with_mode("left attachment route", ConfidentialityMode::Public)
+        .await?;
+    let right_route = b
+        .create_channel_with_mode("right attachment route", ConfidentialityMode::Public)
+        .await?;
+    activate_candidate(&left).await?;
+    activate_candidate(&right).await?;
+    let source = a
+        .upload_attachment(
+            left_route.parse()?,
+            1,
+            "a.bin".into(),
+            "application/octet-stream".into(),
+            &[42][..],
+        )
+        .await?;
+    let sent = a
+        .stage_send_with_attachments(&left_route, "server A fixture", vec![source.clone()])
+        .await?;
+    assert!(!sent.is_empty());
+    a.flush().await?;
+    let http = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(right_cert.cert.der())?)
+        .build()?;
+    let url = format!("{}/api/v1/attachments", right_tls.origin);
+    let foreign = AttachmentUploadV1 {
+        format: 1,
+        route_id: right_route.parse()?,
+        upload_id: Uuid::now_v7(),
+        ciphertext_len: 17,
+        server_id: left.0.identity.server_id(),
+    };
+    assert_eq!(
+        http.post(&url)
+            .bearer_auth(&observer.token)
+            .header(ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1)
+            .json(&foreign)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for suffix in [String::new(), "/0".into()] {
+        assert_eq!(
+            http.get(format!("{url}/{}{suffix}", source.object_id))
+                .bearer_auth(&observer.token)
+                .header(ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut collision = b
+        .upload_attachment(
+            right_route.parse()?,
+            1,
+            "b.bin".into(),
+            "application/octet-stream".into(),
+            &[43][..],
+        )
+        .await?;
+    // Use an existing local object identifier with a foreign binding. The
+    // reservation is otherwise complete and belongs to the submitting device.
+    collision.server_id = source.server_id;
+    let rejected = b
+        .stage_send_with_attachments(&right_route, "foreign descriptor", vec![collision])
+        .await?;
+    assert!(b.flush().await.is_err());
+    let events: Vec<RouteEvent> = http
+        .get(format!(
+            "{}/api/v1/routes/{right_route}/events",
+            right_tls.origin
+        ))
+        .bearer_auth(&observer.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        events.is_empty(),
+        "foreign descriptor produced a relay event"
+    );
+    assert!(!rejected.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL and authenticated TLS"]
 async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
-    use cords_protocol::attachments::{AttachmentManifestV1, AttachmentUploadV1};
+    use cords_protocol::attachments::{
+        ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1, AttachmentManifestV1,
+        AttachmentUploadV1,
+    };
     use uuid::Uuid;
 
     let (service, _directory) = fixture().await?;
@@ -2211,6 +2436,10 @@ async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let tls = https_fixture(&service, &certificate).await?;
     let http = reqwest::Client::builder()
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static(ATTACHMENT_FEATURE_HEADER),
+            reqwest::header::HeaderValue::from_static(ATTACHMENT_FORMAT_HEADER_V1),
+        )]))
         .add_root_certificate(reqwest::Certificate::from_der(certificate.cert.der())?)
         .timeout(Duration::from_secs(15))
         .build()?;
@@ -2219,6 +2448,7 @@ async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
         http.post(&url)
             .bearer_auth(&member.token)
             .json(&AttachmentUploadV1 {
+                server_id: service.0.identity.server_id(),
                 format: 1,
                 route_id: routes[index % routes.len()],
                 upload_id: Uuid::now_v7(),
@@ -2238,6 +2468,7 @@ async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
     }
     assert_eq!((allowed.len(), limited), (8, 1));
     let quota_upload = || AttachmentUploadV1 {
+        server_id: service.0.identity.server_id(),
         format: 1,
         route_id: routes[0],
         upload_id: Uuid::now_v7(),
@@ -2324,6 +2555,135 @@ async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
             .await?
             .status(),
         StatusCode::FORBIDDEN
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and authenticated TLS"]
+async fn attachment_global_quota_serializes_accounts_over_tls() -> Result<()> {
+    use cords_protocol::attachments::{
+        ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1, AttachmentManifestV1,
+        AttachmentUploadV1, ChunkLayout,
+    };
+    use uuid::Uuid;
+
+    let (service, directory) = fixture().await?;
+    let service = service.with_attachment_blobs(
+        crate::attachment_blobs::LocalAttachmentBlobs::new(directory.path().join("blobs"))?,
+    );
+    let (owner_id, contact) = identity()?;
+    let owner = grant_fixture_owner(&service, join(&service, &owner_id, contact).await?).await?;
+    let (member_id, contact) = identity()?;
+    let member = join(&service, &member_id, contact).await?;
+    let public = create_channel(
+        State(service.clone()),
+        headers(&owner)?,
+        Json(ChannelCreate {
+            name: "global public quota".into(),
+            confidentiality_mode: ConfidentialityMode::Public,
+            idempotency_key: id(),
+        }),
+    )
+    .await?
+    .0;
+    let encrypted = create_channel(
+        State(service.clone()),
+        headers(&owner)?,
+        Json(ChannelCreate {
+            name: "global encrypted quota".into(),
+            confidentiality_mode: ConfidentialityMode::Encrypted,
+            idempotency_key: id(),
+        }),
+    )
+    .await?
+    .0;
+    activate_candidate(&service).await?;
+    // Seed reserved capacity without allocating 20 GiB on the shared host.
+    // The final competing reservations and their reclamation use real HTTP.
+    let mut tx = service.0.store.pool().begin().await?;
+    for account in 0..21 {
+        let device = format!("global-quota-fixture-{account}");
+        sqlx::query(
+            "INSERT INTO device_contacts(device_id,account_id,contact) VALUES ($1,$1,'{}')",
+        )
+        .bind(&device)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO memberships(device_id,credential) VALUES ($1,'{}')")
+            .bind(&device)
+            .execute(&mut *tx)
+            .await?;
+        let count = if account == 20 { 4 } else { 10 };
+        for _ in 0..count {
+            sqlx::query("INSERT INTO attachment_reservations(object_id,upload_id,route_id,uploader_device_id,format,ciphertext_len,created_at,expires_at) VALUES ($1::text::uuid,$2::text::uuid,$3,$4,1,104864000,$5,$5+3600)")
+                .bind(id()).bind(id()).bind(&public).bind(&device).bind(int(now()?)?).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let http = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(certificate.cert.der())?)
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let url = format!("{}/api/v1/attachments", tls.origin);
+    let make_request = |route_id, upload_id| AttachmentUploadV1 {
+        format: 1,
+        server_id: service.0.identity.server_id(),
+        route_id,
+        upload_id,
+        ciphertext_len: ChunkLayout::new(50 * 1024 * 1024)
+            .expect("50 MiB fits")
+            .ciphertext_len(),
+    };
+    let first = make_request(Uuid::parse_str(&public)?, Uuid::now_v7());
+    let second = make_request(Uuid::parse_str(&encrypted)?, Uuid::now_v7());
+    let reserve = |token: &str, upload: &AttachmentUploadV1| {
+        http.post(&url)
+            .bearer_auth(token)
+            .header(ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1)
+            .json(upload)
+            .send()
+    };
+    let (left, right) = tokio::join!(
+        reserve(&member.token, &first),
+        reserve(&owner.token, &second)
+    );
+    let (left, right) = (left?, right?);
+    let (winner, token, winning_request, loser, losing_request) = if left.status() == StatusCode::OK
+    {
+        assert_eq!(right.status(), StatusCode::TOO_MANY_REQUESTS);
+        (left, &member.token, &first, &owner.token, &second)
+    } else {
+        assert_eq!(left.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(right.status(), StatusCode::OK);
+        (right, &owner.token, &second, &member.token, &first)
+    };
+    let winner: AttachmentManifestV1 = winner.json().await?;
+    let replay: AttachmentManifestV1 = reserve(token, winning_request)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(winner, replay);
+    assert_eq!(
+        http.delete(format!("{url}/{}", winner.object_id))
+            .bearer_auth(token)
+            .header(ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        reserve(loser, losing_request).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    super::super::attachments::collect(&service).await?;
+    assert_eq!(
+        reserve(loser, losing_request).await?.status(),
+        StatusCode::OK
     );
     Ok(())
 }

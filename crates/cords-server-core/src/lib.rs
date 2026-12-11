@@ -89,6 +89,23 @@ impl ServerIdentity {
         server_name: &str,
         join_policy: &str,
     ) -> Result<SignedServerMetadataV1, IdentityError> {
+        self.signed_metadata_with_transfers(server_name, join_policy, false)
+    }
+
+    /// Sign discovery with the configured attachment capability.
+    ///
+    /// # Errors
+    /// Returns an error if deterministic encoding fails.
+    pub fn signed_metadata_with_transfers(
+        &self,
+        server_name: &str,
+        join_policy: &str,
+        attachments: bool,
+    ) -> Result<SignedServerMetadataV1, IdentityError> {
+        let mut features = server_features();
+        if attachments {
+            features.push(cords_protocol::attachments::ATTACHMENT_FEATURE.into());
+        }
         let metadata = ServerMetadataV1 {
             protocol_min: PROTOCOL_V1,
             protocol_max: PROTOCOL_V1,
@@ -98,7 +115,7 @@ impl ServerIdentity {
             websocket_path: "/api/v1/events".into(),
             server_signing_key: URL_SAFE_NO_PAD.encode(self.signing_key.verifying_key().to_bytes()),
             join_policy: vec![join_policy.into()],
-            features: server_features(),
+            features,
         };
         let signature = self.signing_key.sign(&metadata.signing_bytes()?).to_bytes();
         Ok(SignedServerMetadataV1 {
@@ -234,11 +251,11 @@ async fn metadata(
     }
     Ok(Json(state.metadata))
 }
-async fn capabilities() -> Json<CapabilitiesV1> {
+async fn capabilities(State(state): State<AppState>) -> Json<CapabilitiesV1> {
     Json(CapabilitiesV1 {
         protocol_min: PROTOCOL_V1,
         protocol_max: PROTOCOL_V1,
-        features: server_features(),
+        features: state.metadata.metadata.features,
     })
 }
 
