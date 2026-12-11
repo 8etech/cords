@@ -1,5 +1,5 @@
-//! Fixed authenticated chunks. Whole-file verification and publication belong
-//! to the transfer layer. Plaintext returned here must stay in private staging.
+//! Fixed authenticated chunks and complete ciphertext verification.
+//! Plaintext returned here must stay in private staging until verification.
 
 use chacha20poly1305::{
     KeyInit as _, XChaCha20Poly1305, XNonce,
@@ -7,6 +7,7 @@ use chacha20poly1305::{
 };
 use cords_protocol::attachments::{AUTH_TAG_BYTES, AttachmentBinding, ChunkLayout};
 use rand_core::{OsRng, RngCore as _};
+use sha2::{Digest as _, Sha256};
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -35,6 +36,13 @@ pub struct AttachmentEncryptor {
     layout: ChunkLayout,
     secrets: AttachmentSecrets,
     next_chunk: u64,
+    ciphertext_hash: Sha256,
+}
+
+#[derive(Debug)]
+pub struct SealedAttachment {
+    pub secrets: AttachmentSecrets,
+    pub ciphertext_hash: [u8; 32],
 }
 
 impl AttachmentEncryptor {
@@ -48,6 +56,7 @@ impl AttachmentEncryptor {
             layout,
             secrets: AttachmentSecrets { key, stream_header },
             next_chunk: 0,
+            ciphertext_hash: Sha256::new(),
         }
     }
 
@@ -73,25 +82,83 @@ impl AttachmentEncryptor {
             )
             .map_err(|_| AttachmentError)?;
         self.next_chunk += 1;
+        self.ciphertext_hash.update(&ciphertext);
         Ok(ciphertext)
     }
 
     /// # Errors
     /// Returns an error if any chunk is still missing.
-    pub fn finish(self) -> Result<AttachmentSecrets, AttachmentError> {
+    pub fn finish(self) -> Result<SealedAttachment, AttachmentError> {
         if self.next_chunk == self.layout.chunk_count() {
-            Ok(self.secrets)
+            Ok(SealedAttachment {
+                secrets: self.secrets,
+                ciphertext_hash: self.ciphertext_hash.finalize().into(),
+            })
         } else {
             Err(AttachmentError)
         }
     }
 }
 
-/// Authenticate and open one chunk for private staging.
-///
-/// # Errors
-/// Returns an error for an invalid index, invalid length, or failed authentication.
-pub fn open_chunk(
+#[derive(Debug)]
+pub struct AttachmentVerifier<'a> {
+    binding: AttachmentBinding,
+    layout: ChunkLayout,
+    secrets: &'a AttachmentSecrets,
+    expected_ciphertext_hash: [u8; 32],
+    next_chunk: u64,
+    ciphertext_hash: Sha256,
+}
+
+impl<'a> AttachmentVerifier<'a> {
+    #[must_use]
+    pub fn new(
+        binding: AttachmentBinding,
+        layout: ChunkLayout,
+        secrets: &'a AttachmentSecrets,
+        expected_ciphertext_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            binding,
+            layout,
+            secrets,
+            expected_ciphertext_hash,
+            next_chunk: 0,
+            ciphertext_hash: Sha256::new(),
+        }
+    }
+
+    /// Open the next authenticated chunk for private staging.
+    ///
+    /// # Errors
+    /// Returns an error when the next chunk is invalid or fails authentication.
+    pub fn open_next(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, AttachmentError> {
+        let plaintext = open_chunk(
+            self.binding,
+            self.layout,
+            self.secrets,
+            self.next_chunk,
+            ciphertext,
+        )?;
+        self.next_chunk += 1;
+        self.ciphertext_hash.update(ciphertext);
+        Ok(plaintext)
+    }
+
+    /// Complete verification before publishing any staged plaintext.
+    ///
+    /// # Errors
+    /// Returns an error when the stream is incomplete or the digest differs.
+    pub fn finish(self) -> Result<(), AttachmentError> {
+        let actual: [u8; 32] = self.ciphertext_hash.finalize().into();
+        if self.next_chunk != self.layout.chunk_count() || actual != self.expected_ciphertext_hash {
+            return Err(AttachmentError);
+        }
+        Ok(())
+    }
+}
+
+fn open_chunk(
     binding: AttachmentBinding,
     layout: ChunkLayout,
     secrets: &AttachmentSecrets,
@@ -157,17 +224,18 @@ mod tests {
                 stream_header: std::array::from_fn(|i| u8::try_from(i).unwrap()),
             },
             next_chunk: 0,
+            ciphertext_hash: Sha256::new(),
         };
         let expected = [
             0x0b, 0x47, 0x57, 0xee, 0x33, 0xb7, 0xf2, 0x4e, 0x13, 0x85, 0x0f, 0x12, 0xfc, 0xa5,
             0x64, 0xd9, 0x17, 0x78, 0x82, 0x16, 0x19,
         ];
         assert_eq!(encryptor.seal_next(b"cords")?, expected);
-        let secrets = encryptor.finish()?;
-        assert_eq!(
-            open_chunk(BINDING, layout, &secrets, 0, &expected)?.as_slice(),
-            b"cords"
-        );
+        let sealed = encryptor.finish()?;
+        let mut verifier =
+            AttachmentVerifier::new(BINDING, layout, &sealed.secrets, sealed.ciphertext_hash);
+        assert_eq!(verifier.open_next(&expected)?.as_slice(), b"cords");
+        verifier.finish()?;
         Ok(())
     }
 
@@ -179,7 +247,7 @@ mod tests {
         let mut stream = AttachmentEncryptor::new(BINDING, empty);
         let ciphertext = stream.seal_next(&[])?;
         assert!(stream.seal_next(&[]).is_err());
-        let secrets = stream.finish()?;
+        let secrets = stream.finish()?.secrets;
         assert!(open_chunk(BINDING, empty, &secrets, 0, &ciphertext)?.is_empty());
 
         let layout = ChunkLayout::new(2 * PLAINTEXT_CHUNK_BYTES).ok_or(AttachmentError)?;
@@ -187,7 +255,8 @@ mod tests {
         let mut stream = AttachmentEncryptor::new(BINDING, layout);
         let first = stream.seal_next(&chunk)?;
         let second = stream.seal_next(&chunk)?;
-        let secrets = stream.finish()?;
+        let sealed = stream.finish()?;
+        let secrets = sealed.secrets;
         assert_eq!(
             open_chunk(BINDING, layout, &secrets, 1, &second)?.as_slice(),
             chunk
@@ -201,6 +270,16 @@ mod tests {
         let wrong_size = ChunkLayout::new(2 * PLAINTEXT_CHUNK_BYTES - 1).ok_or(AttachmentError)?;
         assert!(open_chunk(BINDING, wrong_size, &secrets, 0, &first).is_err());
         assert!(open_chunk(BINDING, layout, &secrets, 0, &first[1..]).is_err());
+
+        let mut verifier =
+            AttachmentVerifier::new(BINDING, layout, &secrets, sealed.ciphertext_hash);
+        assert!(verifier.open_next(&second).is_err());
+        verifier.open_next(&first)?;
+        assert!(verifier.finish().is_err());
+        let mut verifier = AttachmentVerifier::new(BINDING, layout, &secrets, [0; 32]);
+        verifier.open_next(&first)?;
+        verifier.open_next(&second)?;
+        assert!(verifier.finish().is_err());
         Ok(())
     }
 }
