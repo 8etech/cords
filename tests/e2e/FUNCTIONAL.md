@@ -113,6 +113,16 @@ unique synthetic markers and keep all administrative changes in the native GUI.
 | `CORDS-FUNC-OUTGOING-004` | Withhold the relay response after the server accepts a different marker. Verify acceptance independently at the peer or by an authorized history read before restoring the sender's connection. Check the sender's uncertain status, then restore connectivity. Require one matching history record and one transcript row after reconciliation. |
 
 Record the interruption mechanism, ordering, and evidence for each boundary.
+The isolated launcher can start its fixture proxy with
+`CORDS_E2E_EVENT_FAULT=1`. Before submitting, write `before ROUTE_ID` or
+`after ROUTE_ID` to the owned run's `tls/event-fault` control file. Use the
+public test route's stable identifier. The proxy holds a matching event POST
+or its response for three seconds, then closes that connection. Confirm the
+intended boundary in `tls-proxy.log` and delete the control file before
+checking reconciliation. In the after case, require a successful backend HTTP
+status and independently confirm the accepted history. Leave the fixture
+mode disabled for ordinary runs.
+
 Run the composer Qt tests for a failure before durable recording and for edits
 and account or channel changes across a pending submission. Run the resilience
 scenario for process interruption on both sides of relay acceptance. Keep wire,
