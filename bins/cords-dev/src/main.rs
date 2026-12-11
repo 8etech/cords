@@ -20,7 +20,20 @@ struct Args {
     passphrase_stdin: bool,
 }
 fn emit(value: &Value) {
-    println!("{value}");
+    let mut output = value.clone();
+    redact_attachment_keys(&mut output);
+    println!("{output}");
+}
+
+fn redact_attachment_keys(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.remove("attachment_key");
+            fields.values_mut().for_each(redact_attachment_keys);
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_attachment_keys),
+        _ => {}
+    }
 }
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v.get(key)
@@ -95,6 +108,31 @@ async fn main() -> Result<()> {
                         "revoke"=>{client.revoke_device().await?;json!(true)},
                         "join"=>{client.join_channel(field(&request,"route")?).await?;json!(true)},
                         "send"=>json!(client.send(field(&request,"route")?,field(&request,"body")?).await?),
+                        "attachment-stage"=>{
+                            let text=field(&request,"synthetic_text")?.as_bytes();
+                            let object=client.stage_attachment(
+                                field(&request,"route")?.parse()?, u64::try_from(text.len())?,
+                                "fixture.bin".into(), "application/octet-stream".into(), text,
+                            ).await?;
+                            json!(object)
+                        },
+                        "attachment-staged"=>json!(client.staged_attachment_ids().await?),
+                        "attachment-send"=>{
+                            let attachment=client.resume_attachment(field(&request,"object")?.parse()?).await?;
+                            let message=client.stage_send_with_attachments(field(&request,"route")?,field(&request,"body")?,vec![attachment]).await?;
+                            client.flush().await?;
+                            json!(message)
+                        },
+                        "attachment-verify"=>{
+                            let route=field(&request,"route")?;
+                            let message_id=field(&request,"message")?;
+                            let history=client.history(route).await?;
+                            let descriptor=history.iter().find(|message| message.message_id==message_id)
+                                .and_then(|message|message.attachments.first()).context("attachment descriptor missing")?;
+                            let mut plaintext=Zeroizing::new(Vec::new());
+                            client.download_attachment(route.parse()?,descriptor,&mut *plaintext).await?;
+                            json!(plaintext.as_slice()==field(&request,"synthetic_text")?.as_bytes())
+                        },
                         "retry"=>serde_json::to_value(client.retry_last().await?)?,
                         "sync"=>serde_json::to_value(client.synchronize().await?)?,
                         "history"=>serde_json::to_value(client.history(field(&request,"route")?).await?)?,
@@ -136,4 +174,19 @@ async fn main() -> Result<()> {
         task.abort();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_keys_are_removed_from_nested_output() {
+        let mut result = json!({"result":{"messages":[{"attachments":[{"attachment_key":[42],"object_id":"fixture"}]}]}});
+        redact_attachment_keys(&mut result);
+        assert_eq!(
+            result,
+            json!({"result":{"messages":[{"attachments":[{"object_id":"fixture"}]}]}})
+        );
+    }
 }
