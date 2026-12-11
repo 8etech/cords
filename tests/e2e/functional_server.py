@@ -23,6 +23,7 @@ PROCEDURES = {
     'CORDS-FUNC-WIRE-009': 'known_route_http_denies_old_session_in_both_channel_modes',
     'CORDS-FUNC-WIRE-010': 'discretionary_removal_evidence_survives_requester_and_allows_committer_takeover',
     'CORDS-FUNC-ATTACHMENT-005': 'attachment_transfers_over_authenticated_tls',
+    'CORDS-FUNC-ATTACHMENT-006': 'attachment_quota_and_live_send_revocation_over_tls',
 }
 
 

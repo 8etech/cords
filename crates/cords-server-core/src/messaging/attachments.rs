@@ -52,20 +52,28 @@ async fn check_send(
     service
         .require_current_policy(tx, &member.value, Permission::SendMessages, Some(route))
         .await?;
-    service
-        .authorize_mutation(tx, headers, member, Some((route, false)))
-        .await?;
-    let admitted: bool = sqlx::query_scalar(
-        "SELECT confidentiality_mode='public' OR EXISTS (
+    let locked: bool = sqlx::query_scalar(
+        "SELECT locked_down FROM server_owner_control WHERE singleton=TRUE FOR SHARE",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if locked {
+        return Err(ApiError(StatusCode::CONFLICT, "OWNER_RECOVERY_REQUIRED"));
+    }
+    let channel = sqlx::query(
+        "SELECT retired, confidentiality_mode='public' OR EXISTS (
             SELECT 1 FROM channel_members
             WHERE channel_id=channels.id AND device_id=$2 AND active AND delivery_active
-        ) FROM channels WHERE id=$1",
+        ) AS admitted FROM channels WHERE id=$1 FOR SHARE",
     )
     .bind(route)
     .bind(&member.value.device_id)
     .fetch_one(&mut **tx)
     .await?;
-    if !admitted {
+    if channel.try_get::<bool, _>("retired")? {
+        return Err(ApiError(StatusCode::CONFLICT, "CHANNEL_RETIRED"));
+    }
+    if !channel.try_get::<bool, _>("admitted")? {
         return Err(denied());
     }
     Ok(())

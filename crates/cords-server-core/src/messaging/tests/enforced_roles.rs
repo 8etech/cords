@@ -2107,6 +2107,113 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL and authenticated TLS"]
+async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
+    use cords_protocol::attachments::{AttachmentManifestV1, AttachmentUploadV1};
+    use uuid::Uuid;
+
+    let (service, _directory) = fixture().await?;
+    let storage = tempfile::tempdir()?;
+    let service = service.with_attachment_blobs(
+        crate::attachment_blobs::LocalAttachmentBlobs::new(storage.path().to_path_buf())?,
+    );
+    let (owner_id, contact) = identity()?;
+    let owner = grant_fixture_owner(&service, join(&service, &owner_id, contact).await?).await?;
+    let (member_id, contact) = identity()?;
+    let member = join(&service, &member_id, contact).await?;
+    let mut routes = Vec::new();
+    for _ in 0..2 {
+        let route = create_channel(
+            State(service.clone()),
+            headers(&owner)?,
+            Json(ChannelCreate {
+                name: id(),
+                confidentiality_mode: ConfidentialityMode::Public,
+                idempotency_key: id(),
+            }),
+        )
+        .await?
+        .0;
+        routes.push(Uuid::parse_str(&route)?);
+    }
+    activate_candidate(&service).await?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let http = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(certificate.cert.der())?)
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let url = format!("{}/api/v1/attachments", tls.origin);
+    let requests = (0..9).map(|index| {
+        http.post(&url)
+            .bearer_auth(&member.token)
+            .json(&AttachmentUploadV1 {
+                format: 1,
+                route_id: routes[index % routes.len()],
+                upload_id: Uuid::now_v7(),
+                ciphertext_len: 17,
+            })
+            .send()
+    });
+    let mut allowed = Vec::new();
+    let mut limited = 0;
+    for response in futures_util::future::join_all(requests).await {
+        let response = response?;
+        match response.status() {
+            StatusCode::OK => allowed.push(response.json::<AttachmentManifestV1>().await?),
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            status => anyhow::bail!("unexpected reservation status {status}"),
+        }
+    }
+    assert_eq!((allowed.len(), limited), (8, 1));
+    let active = &allowed[0];
+    let path = format!("{url}/{}", active.object_id);
+    let chunk = format!("{path}/0");
+    assert_eq!(
+        http.put(&chunk)
+            .bearer_auth(&member.token)
+            .body(vec![1; 17])
+            .send()
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    deny_channel(
+        &service,
+        &active.upload.route_id.to_string(),
+        Permission::SendMessages,
+    )
+    .await?;
+    assert_eq!(
+        http.put(&chunk)
+            .bearer_auth(&member.token)
+            .body(vec![1; 17])
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.post(format!("{path}/finalize"))
+            .bearer_auth(&member.token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.post(&url)
+            .bearer_auth(&member.token)
+            .json(&active.upload)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL and independent TLS/MLS clients"]
 async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() -> Result<()> {
     use cords_client_core::client::{ApiFailure, Client, OutgoingState};
