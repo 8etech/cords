@@ -586,6 +586,16 @@ async fn https_fixture_der(
     key: Vec<u8>,
     address: &str,
 ) -> Result<TestHttps> {
+    https_fixture_der_with_chunk_fault(service, certificate, key, address, None).await
+}
+
+async fn https_fixture_der_with_chunk_fault(
+    service: &Service,
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+    address: &str,
+    interrupt_chunk_ack: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<TestHttps> {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
         server::conn::auto::Builder,
@@ -604,7 +614,7 @@ async fn https_fixture_der(
     let listener = tokio::net::TcpListener::bind(address).await?;
     let origin = format!("https://localhost:{}", listener.local_addr()?.port());
     let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
-    let app = crate::router(
+    let mut app = crate::router(
         crate::AppState::new(
             service
                 .0
@@ -615,6 +625,28 @@ async fn https_fixture_der(
         .with_store(service.0.store.clone()),
     )
     .merge(router(service.clone()));
+    if let Some(interrupt_chunk_ack) = interrupt_chunk_ack {
+        app = app.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let interrupt_chunk_ack = interrupt_chunk_ack.clone();
+                async move {
+                    let chunk = request.method() == axum::http::Method::PUT
+                        && request.uri().path().starts_with("/api/v1/attachments/");
+                    let response = next.run(request).await;
+                    if chunk
+                        && response.status() == StatusCode::NO_CONTENT
+                        && interrupt_chunk_ack.swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        // The authenticated write completed. Withhold its response
+                        // until the client loses the connection on timeout.
+                        std::future::pending::<Response>().await
+                    } else {
+                        response
+                    }
+                }
+            },
+        ));
+    }
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {

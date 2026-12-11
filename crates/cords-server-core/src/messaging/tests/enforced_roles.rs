@@ -1960,6 +1960,7 @@ async fn enrollment_rechecks_target_policy_at_reservation_and_commit() -> Result
 async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
     use cords_client_core::client::Client;
     use cords_protocol::attachments::{ATTACHMENT_FORMAT_V1, AttachmentUploadV1};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use uuid::Uuid;
 
     let (service, _directory, code) = fixture_with_state(false).await?;
@@ -1969,7 +1970,15 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
         crate::attachment_blobs::LocalAttachmentBlobs::new(blobs.clone())?,
     );
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-    let tls = https_fixture(&service, &certificate).await?;
+    let interrupt_chunk_ack = Arc::new(AtomicBool::new(false));
+    let tls = https_fixture_der_with_chunk_fault(
+        &service,
+        certificate.cert.der().to_vec(),
+        certificate.signing_key.serialize_der(),
+        "127.0.0.1:0",
+        Some(interrupt_chunk_ack.clone()),
+    )
+    .await?;
     let ca = root.path().join("test-ca.pem");
     std::fs::write(&ca, certificate.cert.pem())?;
     let migrations =
@@ -2042,6 +2051,20 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
                 marker.as_slice(),
             )
             .await?;
+        if route == &public {
+            interrupt_chunk_ack.store(true, Ordering::Release);
+            let error = owner
+                .resume_attachment(staged)
+                .await
+                .expect_err("lost acknowledgement should interrupt the active upload");
+            assert!(error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout)
+            }));
+            assert!(!interrupt_chunk_ack.load(Ordering::Acquire));
+            assert!(blobs.join(staged.to_string()).join("0").is_file());
+        }
         let descriptor = owner.resume_attachment(staged).await?;
         drop(owner);
         owner = Client::open(
@@ -2214,6 +2237,50 @@ async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
         }
     }
     assert_eq!((allowed.len(), limited), (8, 1));
+    let quota_upload = || AttachmentUploadV1 {
+        format: 1,
+        route_id: routes[0],
+        upload_id: Uuid::now_v7(),
+        ciphertext_len: 104_864_000,
+    };
+    for _ in 0..10 {
+        let object: AttachmentManifestV1 = http
+            .post(&url)
+            .bearer_auth(&owner.token)
+            .json(&quota_upload())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(
+            http.delete(format!("{url}/{}", object.object_id))
+                .bearer_auth(&owner.token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        http.post(&url)
+            .bearer_auth(&owner.token)
+            .json(&quota_upload())
+            .send()
+            .await?
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    super::super::attachments::collect(&service).await?;
+    assert_eq!(
+        http.post(&url)
+            .bearer_auth(&owner.token)
+            .json(&quota_upload())
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
     let active = &allowed[0];
     let path = format!("{url}/{}", active.object_id);
     let chunk = format!("{path}/0");
