@@ -9,9 +9,9 @@ at `d3441b447ccc5626539ca2b7d6851f5485870444`.
 | Scope | Status | Evidence |
 |---|---|---|
 | Protocol and cryptographic foundation | PASS | Existing descriptor and chunk verification passed. Relay storage held ciphertext for both channel modes. |
-| Authenticated server transfer | PASS for exercised HTTPS procedures | Independent clients reserved uploads, submitted chunks, sealed, associated, retrieved and verified exact bytes in public and MLS routes. An incomplete upload could not be sealed. |
-| Attachment authorization | PASS for exercised HTTPS cases | An independent member could not continue another device's upload, retrieve before association, or retrieve by known ID after Read revocation. Send revocation denied continuation, finalization and reservation replay under the existing session. |
-| Storage lifecycle and resource enforcement | PASS for tested limits | Identical reservation retries returned the same object. Nine concurrent reservations produced eight successes and one refusal. Reclamation removed cancelled bytes and retained associated files. |
+| Authenticated server transfer | PASS for exercised HTTPS procedures | Independent clients reserved uploads, submitted chunks, sealed, associated, retrieved and verified exact bytes in public and MLS routes. An incomplete upload could not be sealed. A withheld chunk acknowledgement caused a timeout after the relay stored the bytes. The next attempt replayed the same ciphertext and completed. |
+| Attachment authorization | PASS for exercised HTTPS cases | An independent member could not continue another device's upload, retrieve before association, or retrieve by known ID after Read revocation. Send revocation denied continuation, finalization and reservation replay under the existing session. Unsealed and cross-route references rolled back the event; the recipient saw neither rejected message. |
+| Storage lifecycle and resource enforcement | PASS for tested limits | Identical reservation retries returned the same object. Nine concurrent reservations produced eight successes and one refusal. The 1 GiB account byte limit rejected a reservation until cancelled reservations were reclaimed. Cleanup retained associated files. |
 | Encrypted attachment integration | PASS for exercised MLS round trip | A second device obtained the descriptor through MLS, used the authenticated relay to retrieve ciphertext, and recovered the exact synthetic file. Corruption failed verification. |
 | Native attachment workflows | NOT TESTED | Qt integration follows complete server-side transfer acceptance. No release packages were built. |
 | Linux channel authorization regression | PASS | All ten PostgreSQL/TLS wire procedures passed on the candidate. |
@@ -46,6 +46,9 @@ need release verification. The native attachment and packaged outgoing
 regressions remain separate procedures.
 
 The TLS evidence and source checksum are under
+`/opt/agent/artifacts/cords/cords-transfer-d3441b447ccc5626539ca2b7d6851f5485870444/`.
+The extended run passed all twelve procedures. The earlier candidate receipts
+are under
 `/opt/agent/artifacts/cords/cords-transfer-aa6ab5b04f98ff44ff997e867a3f12037d552cd2/`.
 The dedicated host used Rust 1.97.1 and a disposable PostgreSQL 17 container.
 See [the procedures](../../tests/e2e/FUNCTIONAL.md#attachment-format-and-blob-storage)
