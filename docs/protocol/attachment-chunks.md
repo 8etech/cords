@@ -56,3 +56,17 @@ associate it transactionally with a complete reservation on the same route,
 owned by the authenticated uploader. The server needs the opaque reference to
 apply eligibility and retention at retrieval time. On MLS routes the descriptor
 is protected by the MLS message, independently of the relay-visible reference.
+
+## Local relay blob storage
+
+The local storage implementation derives each chunk path from the server
+object UUID and a bounded numeric chunk index. It writes and synchronizes a
+temporary file before publishing the chunk without replacement. An exact
+retry succeeds, and a conflicting retry preserves the first complete chunk.
+Reads allocate at most one chunk plus a byte to detect oversized storage.
+
+The storage interface receives an already authorized reservation and layout.
+The HTTP service must hold the relevant authorization and reservation state
+around each operation. Only the transaction that associates a complete upload
+with an accepted event makes it eligible for recipient retrieval. Cleanup
+must serialize deletion against upload, finalization, and association.
