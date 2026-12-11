@@ -23,9 +23,8 @@ authorization and disclosure model.
   Bind the upload and message finalization to current send authorization and
   the same channel ID. Reuse the existing pending-removal fence for publishing
   protected descriptors. Revocation cannot retract already downloaded content
-  or keys. Require an explicit product and protocol decision for attachment
-  key distribution on public channels before enabling public attachment
-  posting. ADR 0006's plaintext exception covers public messages.
+  or keys. [ADR 0014](../adr/0014-public-channel-attachments.md) defines how
+  public attachment descriptors use the device-signed public application event.
 
 ## Transfer and storage
 
@@ -66,7 +65,7 @@ authorization and disclosure model.
   when public attachment semantics are approved.
 - Keep fixed-revision package, automation and sanitized result receipts.
   Release evidence must include server boundary, cryptographic and packaged
-  native results. This plan provides no attachment implementation or pass.
+  native results. Track execution in the acceptance reports.
 
 ## Channel lifecycle boundary
 
