@@ -1,5 +1,11 @@
 # Linux attachment transfer verification
 
+The authenticated transfer pipeline has provisional component acceptance for
+the original HTTPS, cryptographic, authorization, persistence and
+process-loss cases recorded below. Full attachment acceptance and production
+acceptance remain open. The Linux channel authorization and outgoing lifecycle
+component acceptances retain their documented scopes.
+
 The authenticated transfer candidate is
 `aa6ab5b04f98ff44ff997e867a3f12037d552cd2`. The same product code is used in
 the independent process-loss procedure at
