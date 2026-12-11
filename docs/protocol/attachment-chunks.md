@@ -35,3 +35,24 @@ ascending stream header bytes `00` through `0f`, server bytes all `01`, route
 bytes all `02`, object bytes all `03`, index zero and plaintext `cords`. The
 libsodium ciphertext and appended tag are
 `0b4757ee33b7f24e13850f12fca564d91778821619`.
+
+## Wire metadata
+
+`AttachmentUploadV1` reserves a transfer with format version 1, the route UUID,
+a client-generated upload UUID for retry, and the total ciphertext length.
+The relay derives a unique bounded chunk layout from that length and assigns an
+object UUID in `AttachmentManifestV1`. It carries no filename, media type,
+plaintext hash, or decryption material.
+
+`AttachmentDescriptorV1` carries the object UUID, format, ciphertext and
+plaintext lengths, the ciphertext SHA-256, the display filename, media type,
+stream header, and attachment key. Clients validate it against the authenticated
+route and manifest before opening the stream. A display filename never serves
+as a filesystem path. Cryptographic binding to the verified server, route, and
+object prevents successful opening under a different association.
+
+`AttachmentReferenceV1` carries only an object UUID. Event acceptance must
+associate it transactionally with a complete reservation on the same route,
+owned by the authenticated uploader. The server needs the opaque reference to
+apply eligibility and retention at retrieval time. On MLS routes the descriptor
+is protected by the MLS message, independently of the relay-visible reference.
