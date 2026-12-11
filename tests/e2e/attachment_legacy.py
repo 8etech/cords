@@ -36,6 +36,29 @@ def request(client, operation, expected=True, **fields):
     return reply.get('result') if expected else reply.get('error', '')
 
 
+def open_client(binary, source, vault, ca):
+    client = subprocess.Popen(
+        [str(binary), '--state', str(vault), '--migrations',
+         str(source / 'migrations/sqlite'), '--ca', str(ca), '--passphrase-stdin'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        client.stdin.write(secrets.token_urlsafe(24) + '\n')
+        client.stdin.flush()
+        assert read_reply(client)['event'] == 'ready'
+        return client
+    except BaseException:
+        stop_client(client)
+        raise
+
+
+def stop_client(client):
+    if client is not None and client.poll() is None:
+        client.terminate()
+        client.wait(timeout=10)
+
+
 def exercise(args):
     old_receipt = json.loads((args.old_source.parent / 'build-receipt.json').read_text())
     new_receipt = json.loads(args.client_receipt.read_text())
@@ -48,16 +71,7 @@ def exercise(args):
     client = None
     try:
         deployment.start()
-        client = subprocess.Popen(
-            [str(args.client_binary), '--state', str(run / 'vault'), '--migrations',
-             str(args.current_source / 'migrations/sqlite'), '--ca', str(deployment.ca),
-             '--passphrase-stdin'],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        client.stdin.write(secrets.token_urlsafe(24) + '\n')
-        client.stdin.flush()
-        assert read_reply(client)['event'] == 'ready'
+        client = open_client(args.client_binary, args.current_source, run / 'vault', deployment.ca)
         request(client, 'trust', origin=deployment.origin)
         request(client, 'claim-ownership', code=deployment.claim_code())
         route = request(client, 'create-with-mode', name='legacy protocol text', mode='public')
@@ -77,9 +91,7 @@ def exercise(args):
     except (AssertionError, OSError, KeyError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         results.record('CORDS-FUNC-ATTACHMENT-011', 'fail', type(error).__name__)
     finally:
-        if client is not None and client.poll() is None:
-            client.terminate()
-            client.wait(timeout=10)
+        stop_client(client)
         try:
             deployment.close()
         finally:
