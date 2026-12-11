@@ -9,7 +9,7 @@ It was removed after the run.
 | Scope | Verdict | Observed result |
 |---|---|---|
 | Attachment protocol and cryptography | PASS for exercised cases | Pinned server identity binds reservations, descriptors and references. The original chunk format authenticated ciphertext and rejected substitutions. |
-| Authenticated server-side transfer pipeline | PASS for exercised TLS cases | Public and MLS transfers, durable vault staging, identical chunk replay, message association, and lost chunk acknowledgement recovery passed. The fresh process-loss and restart execution is pending. |
+| Authenticated server-side transfer pipeline | PASS for exercised TLS and deployment cases | Public and MLS transfers, durable vault staging, identical chunk replay, message association, and lost chunk acknowledgement recovery passed. Three independent clients retained one message and one object per forced exit boundary, and verified the bytes after the server restarted. |
 | Mixed-version negotiation | PASS for exercised protocol and executable pairs | A current client sent text through the older server before and after an explicit attachment refusal. On the current server an older client sent text in a mixed channel before its first attachment, received an upgrade error at that boundary, and still sent text in a separate control channel. |
 | Cross-server isolation | PASS | Two actual HTTPS servers used distinct identities, PostgreSQL databases, blob directories and trust roots. A replayed foreign reservation and known-ID reads were denied. An attachment with a valid local object UUID but foreign server binding produced no event. Substituted ciphertext yielded no staged plaintext. |
 | Attachment authorization | PASS for exercised TLS cases | Current read and send policies continued to control known-ID retrieval, reservation replay, continuation and finalization. Unsealed and cross-channel associations rolled back. |
@@ -33,3 +33,11 @@ The executable compatibility runs used the pre-attachment revision
 `cords-e2e-20261211-175813-330c37` exercised a rebuilt older client.
 The current executable hashes were verified against the candidate build
 receipt. Both disposable deployments were removed.
+
+An initial three-client execution stopped before provisioning when the shared
+host fell below its memory safeguard. The retry
+`cords-e2e-20261211-185132-8f0cfc` reused the two verified executables once
+the host had sufficient memory. It completed all four public and MLS
+process-loss cases and the deployed server restart check. Its artifact
+directory contains the initial safeguard result, verified executable
+hashes, framework and guest image identities, and cleanup receipt.
