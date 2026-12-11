@@ -97,3 +97,9 @@ the original authenticated ciphertext. The accepted message transaction in
 the vault removes its local staging record. Failed sends retain it for
 explicit handling. Download verification writes only to private staging
 until both the per-chunk checks and complete ciphertext digest succeed.
+
+The server keeps ciphertext beneath `attachment-blobs` in its persistent data
+directory. Back up that directory and PostgreSQL from a consistent stopped
+deployment or coordinated snapshot. Restore both before starting the
+server, and verify referenced ciphertext with a client holding the original
+descriptor. Restoring only the database cannot restore attachment bytes.
