@@ -2336,12 +2336,18 @@ async fn attachments_reject_foreign_server_bindings_over_tls() -> Result<()> {
         .add_root_certificate(reqwest::Certificate::from_der(right_cert.cert.der())?)
         .build()?;
     let url = format!("{}/api/v1/attachments", right_tls.origin);
+    let reservation = a
+        .reserve_attachment(&AttachmentUploadV1 {
+            format: 1,
+            route_id: left_route.parse()?,
+            upload_id: Uuid::now_v7(),
+            ciphertext_len: 17,
+            server_id: left.0.identity.server_id(),
+        })
+        .await?;
     let foreign = AttachmentUploadV1 {
-        format: 1,
         route_id: right_route.parse()?,
-        upload_id: Uuid::now_v7(),
-        ciphertext_len: 17,
-        server_id: left.0.identity.server_id(),
+        ..reservation.upload
     };
     assert_eq!(
         http.post(&url)
@@ -2364,7 +2370,7 @@ async fn attachments_reject_foreign_server_bindings_over_tls() -> Result<()> {
             StatusCode::FORBIDDEN
         );
     }
-    let mut collision = b
+    let local = b
         .upload_attachment(
             right_route.parse()?,
             1,
@@ -2375,7 +2381,8 @@ async fn attachments_reject_foreign_server_bindings_over_tls() -> Result<()> {
         .await?;
     // Use an existing local object identifier with a foreign binding. The
     // reservation is otherwise complete and belongs to the submitting device.
-    collision.server_id = source.server_id;
+    let mut collision = local.clone();
+    collision.server_id.clone_from(&source.server_id);
     let rejected = b
         .stage_send_with_attachments(&right_route, "foreign descriptor", vec![collision])
         .await?;
@@ -2396,6 +2403,37 @@ async fn attachments_reject_foreign_server_bindings_over_tls() -> Result<()> {
         "foreign descriptor produced a relay event"
     );
     assert!(!rejected.is_empty());
+    b.stage_send_with_attachments(&right_route, "server B control", vec![local.clone()])
+        .await?;
+    b.flush().await?;
+    let mut control = Vec::new();
+    b.download_attachment(right_route.parse()?, &local, &mut control)
+        .await?;
+    assert_eq!(control, [43]);
+    let foreign_bytes = std::fs::read(
+        left_dir
+            .path()
+            .join("blobs")
+            .join(source.object_id.to_string())
+            .join("0"),
+    )?;
+    let local_path = right_dir
+        .path()
+        .join("blobs")
+        .join(local.object_id.to_string())
+        .join("0");
+    let original = std::fs::read(&local_path)?;
+    std::fs::write(&local_path, foreign_bytes)?;
+    let mut substitution = source;
+    substitution.object_id = local.object_id;
+    substitution.server_id = local.server_id;
+    let mut staging = Vec::new();
+    let result = b
+        .download_attachment(right_route.parse()?, &substitution, &mut staging)
+        .await;
+    std::fs::write(local_path, original)?;
+    assert!(result.is_err());
+    assert!(staging.is_empty());
     Ok(())
 }
 
