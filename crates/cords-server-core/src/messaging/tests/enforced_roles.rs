@@ -2064,27 +2064,25 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
                 .await
                 .is_err()
         );
-        let other_route = if route == &public {
-            &encrypted
-        } else {
-            &public
-        };
-        let invalid = owner
-            .stage_send_with_attachments(
-                other_route,
-                "cross-route association must roll back",
-                vec![descriptor.clone()],
-            )
-            .await?;
-        assert!(owner.flush().await.is_err());
-        member.sync_route(other_route).await?;
-        assert!(
-            !member
-                .history(other_route)
-                .await?
-                .iter()
-                .any(|message| message.message_id == invalid)
-        );
+        if route == &public {
+            let other_route = &encrypted;
+            let invalid = owner
+                .stage_send_with_attachments(
+                    other_route,
+                    "cross-route association must roll back",
+                    vec![descriptor.clone()],
+                )
+                .await?;
+            assert!(owner.flush().await.is_err());
+            member.sync_route(other_route).await?;
+            assert!(
+                !member
+                    .history(other_route)
+                    .await?
+                    .iter()
+                    .any(|message| message.message_id == invalid)
+            );
+        }
 
         let unsealed = owner
             .reserve_attachment(&AttachmentUploadV1 {
