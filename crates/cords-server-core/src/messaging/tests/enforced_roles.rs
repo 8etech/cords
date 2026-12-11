@@ -2084,7 +2084,12 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
             assert!(!interrupt_chunk_ack.load(Ordering::Acquire));
             assert!(blobs.join(staged.to_string()).join("0").is_file());
         }
-        let descriptor = owner.resume_attachment(staged).await?;
+        let (descriptor, cleanup) = tokio::join!(
+            owner.resume_attachment(staged),
+            super::super::attachments::collect(&service)
+        );
+        cleanup?;
+        let descriptor = descriptor?;
         drop(owner);
         owner = Client::open(
             &root.path().join("owner"),
@@ -2158,7 +2163,10 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
         let sent = owner
             .stage_send_with_attachments(route, "file attached", vec![descriptor.clone()])
             .await?;
-        owner.flush().await?;
+        let (delivery, cleanup) =
+            tokio::join!(owner.flush(), super::super::attachments::collect(&service));
+        cleanup?;
+        delivery?;
         owner.flush().await?;
         if route == &public {
             let response = legacy_http
@@ -2705,6 +2713,29 @@ async fn attachment_global_quota_serializes_accounts_over_tls() -> Result<()> {
         .json()
         .await?;
     assert_eq!(winner, replay);
+    // Restart the listener and recreate the service with the same database and
+    // identity. No in-memory quota state is carried over.
+    let restarted = Service::with_policy(
+        service.0.store.clone(),
+        service.0.identity.clone(),
+        60,
+        900,
+        service.0.join_policy,
+    )?
+    .with_attachment_blobs(crate::attachment_blobs::LocalAttachmentBlobs::new(
+        directory.path().join("blobs"),
+    )?);
+    let restarted_tls = https_fixture(&restarted, &certificate).await?;
+    assert_eq!(
+        http.post(format!("{}/api/v1/attachments", restarted_tls.origin))
+            .bearer_auth(loser)
+            .header(ATTACHMENT_FEATURE_HEADER, ATTACHMENT_FORMAT_HEADER_V1)
+            .json(losing_request)
+            .send()
+            .await?
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
     assert_eq!(
         http.delete(format!("{url}/{}", winner.object_id))
             .bearer_auth(token)
