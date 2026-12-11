@@ -70,3 +70,30 @@ The HTTP service must hold the relevant authorization and reservation state
 around each operation. Only the transaction that associates a complete upload
 with an accepted event makes it eligible for recipient retrieval. Cleanup
 must serialize deletion against upload, finalization, and association.
+
+## Authenticated transfers
+
+| Operation | HTTP route |
+|---|---|
+| Reserve or recover by upload UUID | POST `/api/v1/attachments` |
+| Submit immutable ciphertext | PUT `/api/v1/attachments/{object}/{index}` |
+| Seal a complete reservation | POST `/api/v1/attachments/{object}/finalize` |
+| Cancel an unassociated reservation | DELETE `/api/v1/attachments/{object}` |
+| Read associated metadata | GET `/api/v1/attachments/{object}` |
+| Read associated ciphertext | GET `/api/v1/attachments/{object}/{index}` |
+
+Reservations expire after 24 hours. The relay reserves ciphertext capacity
+under a global advisory lock before allocating the object. Limits are eight
+active reservations and 1 GiB of reserved or retained bytes per account, and
+20 GiB of reserved or retained bytes per server. Cancellation and expiry
+release reserved bytes when reclamation completes. The cleanup loop locks
+each eligible reservation, removes its files, and then commits deletion of
+its metadata. An interrupted deletion can repeat safely. Live event
+associations exclude a reservation from cleanup.
+
+The client commits encrypted chunks and vault-sealed transfer metadata to
+SQLite before uploading. Recovery reopens the same reservation and replays
+the original authenticated ciphertext. The accepted message transaction in
+the vault removes its local staging record. Failed sends retain it for
+explicit handling. Download verification writes only to private staging
+until both the per-chunk checks and complete ciphertext digest succeed.
