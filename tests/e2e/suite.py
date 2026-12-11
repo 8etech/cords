@@ -123,6 +123,10 @@ def main():
             name = aliases.get(name, name)
             if name is None:
                 continue
+            if name == 'attachment-resilience':
+                from attachment_resilience import exercise
+                exercise(scenarios)
+                continue
             if name not in ('messaging', 'public', 'permissions', 'profiles', 'resilience', 'security', 'wire_security'):
                 raise ValueError('Unknown scenario: ' + str(name))
             getattr(scenarios, name)()
