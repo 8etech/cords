@@ -267,6 +267,16 @@ mod tests {
             ..BINDING
         };
         assert!(open_chunk(wrong_object, layout, &secrets, 0, &first).is_err());
+        let wrong_server = AttachmentBinding {
+            server_id: [7; 32],
+            ..BINDING
+        };
+        assert!(open_chunk(wrong_server, layout, &secrets, 0, &first).is_err());
+        let wrong_route = AttachmentBinding {
+            route_id: [8; 16],
+            ..BINDING
+        };
+        assert!(open_chunk(wrong_route, layout, &secrets, 0, &first).is_err());
         let wrong_size = ChunkLayout::new(2 * PLAINTEXT_CHUNK_BYTES - 1).ok_or(AttachmentError)?;
         assert!(open_chunk(BINDING, wrong_size, &secrets, 0, &first).is_err());
         assert!(open_chunk(BINDING, layout, &secrets, 0, &first[1..]).is_err());
