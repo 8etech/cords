@@ -128,4 +128,16 @@ and account or channel changes across a pending submission. Run the resilience
 scenario for process interruption on both sides of relay acceptance. Keep wire,
 Qt, development-driver, and packaged native results individually attributable.
 
+### Attachment format and blob storage
+
+| ID | Procedure and expected result |
+|---|---|
+| `CORDS-FUNC-ATTACHMENT-001` | Run `cargo test --locked -p cords-protocol attachments::tests`. Reject impossible ciphertext layouts, mismatched route or object identifiers, invalid display metadata, and inconsistent plaintext lengths. The descriptor's debug representation omits the key and private metadata. |
+| `CORDS-FUNC-ATTACHMENT-002` | Run `cargo test --locked -p cords-crypto attachments::tests`. Require the libsodium vector to match and reject incorrect chunk order, binding, length, complete digest, and truncation. |
+| `CORDS-FUNC-ATTACHMENT-003` | Run `cargo test --locked -p cords-server-core --lib attachment_blobs`. A stored chunk survives reopening, exact retries succeed, and conflicting writes preserve the first complete chunk. Reject out-of-range and truncated chunks. |
+
+These tests exercise the format and storage boundary. Packaged transfer,
+current route authorization, message association, quotas and cleanup have
+separate acceptance procedures once those workflows are available.
+
 For `CORDS-FUNC-GUI-006`, open a saved role's Manage Members pane, switch to Channels, then return to Roles & permissions. The role catalog should reopen with the editor closed and without an invalid-role request. If the role has unsaved edits, canceling the discard prompt should keep the editor open.
