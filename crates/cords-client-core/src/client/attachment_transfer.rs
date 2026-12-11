@@ -7,6 +7,12 @@ use cords_protocol::attachments::{
 use std::io::{Read, Write};
 use uuid::Uuid;
 
+#[derive(Serialize, Deserialize)]
+struct StagedAttachment {
+    manifest: AttachmentManifestV1,
+    descriptor: AttachmentDescriptorV1,
+}
+
 impl Client {
     /// Reserve a new upload or recover the manifest for the same request ID.
     ///
@@ -65,7 +71,7 @@ impl Client {
     pub async fn cancel_attachment(&mut self, object: Uuid) -> Result<()> {
         self.attachment_request(reqwest::Method::DELETE, &format!("/{object}"), None)
             .await?;
-        Ok(())
+        self.discard_attachment_staging(object).await
     }
 
     /// Stream a new file to a new reservation and seal it before returning the descriptor.
@@ -78,9 +84,31 @@ impl Client {
         plaintext_len: u64,
         filename: String,
         media_type: String,
-        mut source: impl Read,
+        source: impl Read,
     ) -> Result<AttachmentDescriptorV1> {
+        let object = self
+            .stage_attachment(route, plaintext_len, filename, media_type, source)
+            .await?;
+        self.resume_attachment(object).await
+    }
+
+    /// Create restart-safe local ciphertext and sealed metadata for a new reservation.
+    ///
+    /// # Errors
+    /// Fails if reservation, local storage, encryption or input validation fails.
+    pub async fn stage_attachment(
+        &mut self,
+        route: Uuid,
+        plaintext_len: u64,
+        filename: String,
+        media_type: String,
+        mut source: impl Read,
+    ) -> Result<Uuid> {
         let layout = ChunkLayout::new(plaintext_len).context("attachment exceeds size limit")?;
+        let staged_count: i64 = sqlx::query_scalar("SELECT count(*) FROM attachment_staging")
+            .fetch_one(self.store.pool())
+            .await?;
+        ensure!(staged_count < 8, "local attachment staging limit reached");
         let manifest = self
             .reserve_attachment(&AttachmentUploadV1 {
                 format: ATTACHMENT_FORMAT_V1,
@@ -90,6 +118,14 @@ impl Client {
             })
             .await?;
         let mut encryptor = AttachmentEncryptor::new(self.attachment_binding(&manifest)?, layout);
+        let server = &self.durable.server_id;
+        let object = manifest.object_id.to_string();
+        let mut tx = self.store.pool().begin().await?;
+        sqlx::query("INSERT INTO attachment_staging VALUES (?1,?2,x'')")
+            .bind(server)
+            .bind(&object)
+            .execute(&mut *tx)
+            .await?;
         for index in 0..layout.chunk_count() {
             let mut plaintext = Zeroizing::new(vec![
                 0;
@@ -98,7 +134,12 @@ impl Client {
                     .context("invalid chunk")?
             ]);
             source.read_exact(&mut plaintext)?;
-            self.submit_attachment_chunk(&manifest, index, encryptor.seal_next(&plaintext)?)
+            sqlx::query("INSERT INTO attachment_staged_chunks VALUES (?1,?2,?3,?4)")
+                .bind(server)
+                .bind(&object)
+                .bind(i64::try_from(index)?)
+                .bind(encryptor.seal_next(&plaintext)?)
+                .execute(&mut *tx)
                 .await?;
         }
         ensure!(source.read(&mut [0])? == 0, "attachment length changed");
@@ -117,8 +158,107 @@ impl Client {
         descriptor
             .layout_for(route, &manifest)
             .context("invalid attachment metadata")?;
-        self.seal_attachment(manifest.object_id).await?;
-        Ok(descriptor)
+        let id = manifest.object_id;
+        let metadata = Zeroizing::new(serde_json::to_vec(&StagedAttachment {
+            manifest,
+            descriptor,
+        })?);
+        let sealed = protection::seal(&self.key, self.staging_context(id).as_bytes(), &metadata)?;
+        sqlx::query(
+            "UPDATE attachment_staging SET sealed_metadata=?3 WHERE server_id=?1 AND object_id=?2",
+        )
+        .bind(server)
+        .bind(&object)
+        .bind(sealed)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Enumerate recoverable stages scoped to the active pinned server and vault.
+    ///
+    /// # Errors
+    /// Fails if the vault cannot read its transfer records.
+    pub async fn staged_attachment_ids(&self) -> Result<Vec<Uuid>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT object_id FROM attachment_staging WHERE server_id=?1 ORDER BY object_id",
+        )
+        .bind(&self.durable.server_id)
+        .fetch_all(self.store.pool())
+        .await?;
+        ids.into_iter()
+            .map(|id| Ok(Uuid::parse_str(&id)?))
+            .collect()
+    }
+
+    /// Resume an upload with byte-identical ciphertext and a fresh authorization check.
+    ///
+    /// # Errors
+    /// Fails if the stage, reservation or ciphertext is invalid, expired, or denied.
+    pub async fn resume_attachment(&mut self, object: Uuid) -> Result<AttachmentDescriptorV1> {
+        let id = object.to_string();
+        let sealed: Vec<u8> = sqlx::query_scalar(
+            "SELECT sealed_metadata FROM attachment_staging WHERE server_id=?1 AND object_id=?2",
+        )
+        .bind(&self.durable.server_id)
+        .bind(&id)
+        .fetch_one(self.store.pool())
+        .await?;
+        let stage: StagedAttachment = serde_json::from_slice(&protection::open(
+            &self.key,
+            self.staging_context(object).as_bytes(),
+            &sealed,
+        )?)?;
+        let manifest = self.reserve_attachment(&stage.manifest.upload).await?;
+        ensure!(
+            manifest == stage.manifest && object == manifest.object_id,
+            "attachment reservation changed"
+        );
+        let layout = stage
+            .descriptor
+            .layout_for(manifest.upload.route_id, &manifest)
+            .context("invalid attachment stage")?;
+        let secrets = AttachmentSecrets {
+            key: Zeroizing::new(stage.descriptor.attachment_key),
+            stream_header: stage.descriptor.stream_header,
+        };
+        let mut verifier = AttachmentVerifier::new(
+            self.attachment_binding(&manifest)?,
+            layout,
+            &secrets,
+            stage.descriptor.ciphertext_hash,
+        );
+        for index in 0..layout.chunk_count() {
+            let ciphertext: Vec<u8> = sqlx::query_scalar("SELECT ciphertext FROM attachment_staged_chunks WHERE server_id=?1 AND object_id=?2 AND chunk_index=?3")
+                .bind(&self.durable.server_id).bind(&id).bind(i64::try_from(index)?).fetch_one(self.store.pool()).await?;
+            verifier.open_next(&ciphertext)?;
+            self.submit_attachment_chunk(&manifest, index, ciphertext)
+                .await?;
+        }
+        verifier.finish()?;
+        self.seal_attachment(object).await?;
+        Ok(stage.descriptor)
+    }
+
+    /// Discard local staging. A remote reservation has its own expiry and cleanup.
+    ///
+    /// # Errors
+    /// Fails if the local vault cannot update transfer state.
+    pub async fn discard_attachment_staging(&self, object: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM attachment_staging WHERE server_id=?1 AND object_id=?2")
+            .bind(&self.durable.server_id)
+            .bind(object.to_string())
+            .execute(self.store.pool())
+            .await?;
+        Ok(())
+    }
+
+    fn staging_context(&self, object: Uuid) -> String {
+        format!(
+            "{}/attachment-stage/{}/{object}/v1",
+            self.installation, self.durable.server_id
+        )
     }
 
     /// Verify an attachment into private staging. Publish the staged bytes only

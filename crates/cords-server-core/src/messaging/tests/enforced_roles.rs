@@ -2020,6 +2020,10 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
                 .await
                 .is_err()
         );
+        owner
+            .submit_attachment_chunk(&pending, 0, vec![0; 17])
+            .await?;
+        assert!(blobs.join(pending.object_id.to_string()).exists());
         owner.cancel_attachment(pending.object_id).await?;
         assert!(
             owner
@@ -2029,8 +2033,8 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
         );
 
         let marker = b"synthetic attachment plaintext marker";
-        let descriptor = owner
-            .upload_attachment(
+        let staged = owner
+            .stage_attachment(
                 route_id,
                 u64::try_from(marker.len())?,
                 "test.bin".into(),
@@ -2038,6 +2042,20 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
                 marker.as_slice(),
             )
             .await?;
+        let descriptor = owner.resume_attachment(staged).await?;
+        drop(owner);
+        owner = Client::open(
+            &root.path().join("owner"),
+            &migrations,
+            Some(b"synthetic owner attachment vault"),
+            Some(&ca),
+        )
+        .await?;
+        assert_eq!(owner.staged_attachment_ids().await?, vec![staged]);
+        assert_eq!(
+            owner.resume_attachment(staged).await?.ciphertext_hash,
+            descriptor.ciphertext_hash
+        );
         let chunk = std::fs::read(blobs.join(descriptor.object_id.to_string()).join("0"))?;
         assert!(!chunk.windows(marker.len()).any(|window| window == marker));
         assert!(
@@ -2051,6 +2069,7 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
             .await?;
         owner.flush().await?;
         owner.flush().await?;
+        assert!(owner.staged_attachment_ids().await?.is_empty());
         let messages = member.sync_route(route).await?;
         let message = messages
             .messages
@@ -2062,6 +2081,17 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
             .download_attachment(route_id, &message.attachments[0], &mut output)
             .await?;
         assert_eq!(output, marker);
+        let chunk_path = blobs.join(descriptor.object_id.to_string()).join("0");
+        let mut corrupted = chunk.clone();
+        corrupted[0] ^= 1;
+        std::fs::write(&chunk_path, corrupted)?;
+        assert!(
+            member
+                .download_attachment(route_id, &descriptor, Vec::new())
+                .await
+                .is_err()
+        );
+        std::fs::write(chunk_path, chunk)?;
         deny_channel(&service, route, Permission::ReadMessages).await?;
         assert!(
             member

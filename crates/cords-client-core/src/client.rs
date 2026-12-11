@@ -976,6 +976,19 @@ impl Client {
             )?;
             sqlx::query("INSERT INTO message_cache(server_id,route_id,message_id,sequence,sealed) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(server_id,route_id,message_id) DO UPDATE SET sequence=excluded.sequence,sealed=excluded.sealed")
                 .bind(&self.durable.server_id).bind(route).bind(&message.message_id).bind(i64::try_from(*sequence)?).bind(sealed).execute(&mut *tx).await?;
+            if *sequence > 0
+                && message.sender_device_id == self.identity.authorization.value.device_id
+            {
+                for descriptor in &message.attachments {
+                    sqlx::query(
+                        "DELETE FROM attachment_staging WHERE server_id=?1 AND object_id=?2",
+                    )
+                    .bind(&self.durable.server_id)
+                    .bind(descriptor.object_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
         }
         for event in events {
             sqlx::query("INSERT INTO ciphertext_cache(server_id,route_id,sequence,envelope) VALUES(?1,?2,?3,?4) ON CONFLICT(server_id,route_id,sequence) DO NOTHING")
