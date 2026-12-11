@@ -135,6 +135,7 @@ Qt, development-driver, and packaged native results individually attributable.
 | `CORDS-FUNC-ATTACHMENT-001` | Run `cargo test --locked -p cords-protocol attachments::tests`. Reject impossible ciphertext layouts, mismatched route or object identifiers, invalid display metadata, and inconsistent plaintext lengths. The descriptor's debug representation omits the key and private metadata. |
 | `CORDS-FUNC-ATTACHMENT-002` | Run `cargo test --locked -p cords-crypto attachments::tests`. Require the libsodium vector to match and reject incorrect chunk order, binding, length, complete digest, and truncation. |
 | `CORDS-FUNC-ATTACHMENT-003` | Run `cargo test --locked -p cords-server-core --lib attachment_blobs`. A stored chunk survives reopening, exact retries succeed, and conflicting writes preserve the first complete chunk. Reject out-of-range and truncated chunks. |
+| `CORDS-FUNC-ATTACHMENT-004` | Apply the PostgreSQL migrations in a disposable PostgreSQL 17 database, then run `psql -X -v ON_ERROR_STOP=1 -f tests/e2e/attachment-reservations.sql` against that database. Reject invalid length, unsealed association, and cross-route association. Event retention clears the live sequence while preserving prior association state. |
 
 These tests exercise the format and storage boundary. Packaged transfer,
 current route authorization, message association, quotas and cleanup have
