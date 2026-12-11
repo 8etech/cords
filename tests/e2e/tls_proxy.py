@@ -1,16 +1,38 @@
 #!/usr/bin/env python3
 """Run-scoped TLS 1.3 TCP proxy, including unmodified WebSocket byte streams."""
 import argparse
+import os
+from pathlib import Path
+import re
 import socket
 import socketserver
 import ssl
 import threading
+import time
 
 
 def serve(port, target, certificate, key):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(certificate, key)
+    # An explicit opt-in keeps ordinary acceptance proxies byte-transparent.
+    # The control files contain a route ID and fault mode, never HTTP data.
+    fault = Path(certificate).parent / 'event-fault'
+    faults_enabled = os.environ.get('CORDS_E2E_EVENT_FAULT') == '1'
+
+    def intercept(data):
+        if not faults_enabled or not data.startswith(b'POST /api/v1/routes/'):
+            return ''
+        route = re.match(rb'POST /api/v1/routes/([a-zA-Z0-9_-]+)/events HTTP/1\.[01]\r\n', data)
+        if not route:
+            return ''
+        try:
+            mode, selected = fault.read_text().split()
+        except (FileNotFoundError, ValueError):
+            return ''
+        if selected.encode() != route[1] or mode not in ('before', 'after'):
+            return ''
+        return mode
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
@@ -21,10 +43,25 @@ def serve(port, target, certificate, key):
                 return
             with client, socket.create_connection(('127.0.0.1', target), timeout=10) as backend:
                 backend.settimeout(None)
+                withhold_response = threading.Event()
 
-                def copy(source, destination):
+                def copy(source, destination, upstream=False):
                     try:
                         while data := source.recv(65536):
+                            if upstream:
+                                mode = intercept(data)
+                                if mode == 'before':
+                                    print('event fault: request not forwarded', flush=True)
+                                    time.sleep(3)
+                                    return
+                                if mode == 'after':
+                                    withhold_response.set()
+                            elif withhold_response.is_set():
+                                status = re.match(rb'HTTP/1\.[01] (\d{3}) ', data)
+                                code = status[1].decode() if status else 'unknown'
+                                print(f'event fault: response withheld, HTTP status {code}', flush=True)
+                                time.sleep(3)
+                                return
                             destination.sendall(data)
                     except (OSError, ssl.SSLError) as exc:
                         print('proxy stream closed:', type(exc).__name__, flush=True)
@@ -34,7 +71,7 @@ def serve(port, target, certificate, key):
                         except OSError:
                             pass  # Already closed by its peer.
 
-                reader = threading.Thread(target=copy, args=(client, backend), daemon=True)
+                reader = threading.Thread(target=copy, args=(client, backend, True), daemon=True)
                 reader.start()
                 copy(backend, client)
                 reader.join(timeout=5)
