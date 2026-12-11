@@ -313,7 +313,13 @@ async fn main() -> Result<()> {
                 settings.authentication.session_seconds,
                 settings.server.join_policy,
             )
-            .map_err(|_| anyhow::anyhow!("authentication lifetime configuration is invalid"))?;
+            .map_err(|_| anyhow::anyhow!("authentication lifetime configuration is invalid"))?
+            .with_attachment_blobs(
+                cords_server_core::attachment_blobs::LocalAttachmentBlobs::new(
+                    settings.server.data_dir.join("attachment-blobs"),
+                )?,
+            );
+            tokio::spawn(service.clone().maintain_attachment_storage());
             let app = router(
                 AppState::new(metadata)
                     .with_identity(identity)

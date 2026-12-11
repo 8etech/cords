@@ -54,6 +54,7 @@ async fn public_channel_signatures_identity_and_succession() -> Result<()> {
             sender_account_id: owner.authorization.value.account_id.clone(),
             sender_device_id: owner.authorization.value.device_id.clone(),
             client_timestamp: now()?,
+            attachments: Vec::new(),
             event_kind: "message.create".into(),
             body: "PUBLIC_PLAINTEXT_MARKER".into(),
         },
@@ -69,6 +70,7 @@ async fn public_channel_signatures_identity_and_succession() -> Result<()> {
         content_encoding: "public.signed".into(),
         ciphertext: String::new(),
         idempotency_key: payload.value.idempotency_key.clone(),
+        attachment_references: Vec::new(),
         public_message: Some(Box::new(payload.clone())),
     };
     let (unauthorized, _) = identity()?;
@@ -2868,6 +2870,7 @@ async fn route_permissions_sequence_concurrency_and_restart() -> Result<()> {
         .is_err()
     );
     let upload = EventUpload {
+        attachment_references: Vec::new(),
         public_message: None,
         protocol_version: 1,
         event_id: id(),
@@ -2996,6 +2999,7 @@ async fn failed_event_transaction_does_not_consume_sequence_or_idempotency() -> 
     .await?
     .0;
     let upload = EventUpload {
+        attachment_references: Vec::new(),
         public_message: None,
         protocol_version: 1,
         event_id: id(),

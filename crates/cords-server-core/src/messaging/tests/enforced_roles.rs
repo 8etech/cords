@@ -992,6 +992,7 @@ fn application(session: &Session, route: &str) -> Result<EventUpload> {
         client_created_at: now()?,
         content_encoding: "mls.application".into(),
         ciphertext: encode(crypto.encrypt(route, b"authorization fixture")?),
+        attachment_references: Vec::new(),
         public_message: None,
         idempotency_key: id(),
     })
@@ -1100,6 +1101,7 @@ async fn known_route_http_denies_old_session_in_both_channel_modes() -> Result<(
                     sender_account_id: member.membership.value.account_id.clone(),
                     sender_device_id: upload.sender_device_id.clone(),
                     client_timestamp: upload.client_created_at,
+                    attachments: Vec::new(),
                     event_kind: "message.create".into(),
                     body: "signed authorization control".into(),
                 },
@@ -1950,6 +1952,127 @@ async fn enrollment_rechecks_target_policy_at_reservation_and_commit() -> Result
             .fetch_one(service.0.store.pool())
             .await?;
     assert_eq!(reserved, 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and independent TLS/MLS clients"]
+async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
+    use cords_client_core::client::Client;
+    use cords_protocol::attachments::{ATTACHMENT_FORMAT_V1, AttachmentUploadV1};
+    use uuid::Uuid;
+
+    let (service, _directory, code) = fixture_with_state(false).await?;
+    let root = tempfile::tempdir()?;
+    let blobs = root.path().join("blobs");
+    let service = service.with_attachment_blobs(
+        crate::attachment_blobs::LocalAttachmentBlobs::new(blobs.clone())?,
+    );
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let ca = root.path().join("test-ca.pem");
+    std::fs::write(&ca, certificate.cert.pem())?;
+    let migrations =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+    let mut owner = Client::open(
+        &root.path().join("owner"),
+        &migrations,
+        Some(b"synthetic owner attachment vault"),
+        Some(&ca),
+    )
+    .await?;
+    let mut member = Client::open(
+        &root.path().join("member"),
+        &migrations,
+        Some(b"synthetic member attachment vault"),
+        Some(&ca),
+    )
+    .await?;
+    owner.trust(&tls.origin).await?;
+    owner.claim_ownership(&code).await?;
+    member.trust(&tls.origin).await?;
+    member.authenticate().await?;
+    let encrypted = owner.create_channel("encrypted attachments").await?;
+    let public = owner
+        .create_channel_with_mode("public attachments", ConfidentialityMode::Public)
+        .await?;
+    member.publish_key_package().await?;
+    owner
+        .add_member(&encrypted, &member.status().device_id)
+        .await?;
+    member.join_channel(&encrypted).await?;
+    activate_candidate(&service).await?;
+
+    for route in [&public, &encrypted] {
+        let route_id = Uuid::parse_str(route)?;
+        let upload = AttachmentUploadV1 {
+            format: ATTACHMENT_FORMAT_V1,
+            route_id,
+            upload_id: Uuid::now_v7(),
+            ciphertext_len: 17,
+        };
+        let pending = owner.reserve_attachment(&upload).await?;
+        assert_eq!(owner.reserve_attachment(&upload).await?, pending);
+        assert!(owner.seal_attachment(pending.object_id).await.is_err());
+        assert!(
+            member
+                .submit_attachment_chunk(&pending, 0, vec![0; 17])
+                .await
+                .is_err()
+        );
+        owner.cancel_attachment(pending.object_id).await?;
+        assert!(
+            owner
+                .submit_attachment_chunk(&pending, 0, vec![0; 17])
+                .await
+                .is_err()
+        );
+
+        let marker = b"synthetic attachment plaintext marker";
+        let descriptor = owner
+            .upload_attachment(
+                route_id,
+                u64::try_from(marker.len())?,
+                "test.bin".into(),
+                "application/octet-stream".into(),
+                marker.as_slice(),
+            )
+            .await?;
+        let chunk = std::fs::read(blobs.join(descriptor.object_id.to_string()).join("0"))?;
+        assert!(!chunk.windows(marker.len()).any(|window| window == marker));
+        assert!(
+            member
+                .download_attachment(route_id, &descriptor, Vec::new())
+                .await
+                .is_err()
+        );
+        let sent = owner
+            .stage_send_with_attachments(route, "file attached", vec![descriptor.clone()])
+            .await?;
+        owner.flush().await?;
+        owner.flush().await?;
+        let messages = member.sync_route(route).await?;
+        let message = messages
+            .messages
+            .iter()
+            .find(|message| message.message_id == sent)
+            .context("recipient attachment message missing")?;
+        let mut output = Vec::new();
+        member
+            .download_attachment(route_id, &message.attachments[0], &mut output)
+            .await?;
+        assert_eq!(output, marker);
+        deny_channel(&service, route, Permission::ReadMessages).await?;
+        assert!(
+            member
+                .download_attachment(route_id, &descriptor, Vec::new())
+                .await
+                .is_err()
+        );
+        super::super::attachments::collect(&service).await?;
+        assert!(!blobs.join(pending.object_id.to_string()).exists());
+        assert!(blobs.join(descriptor.object_id.to_string()).exists());
+    }
     Ok(())
 }
 

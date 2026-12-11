@@ -1,4 +1,5 @@
 //! Native client orchestration shared by the CLI and desktop frontends.
+mod attachment_transfer;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_crypto::{
     conversation::{ConversationCrypto, Processed},
@@ -3629,6 +3630,20 @@ impl Client {
     /// Returns an error before recording the draft if validation, synchronization,
     /// or authenticated storage fails. Reload durable state on error.
     pub async fn stage_send(&mut self, route: &str, body: &str) -> Result<String> {
+        self.stage_send_with_attachments(route, body, Vec::new())
+            .await
+    }
+
+    /// Stage an application message using completed attachment descriptors.
+    ///
+    /// # Errors
+    /// Returns an error on validation, synchronization or durable storage failure.
+    pub async fn stage_send_with_attachments(
+        &mut self,
+        route: &str,
+        body: &str,
+        attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
+    ) -> Result<String> {
         self.ensure_session().await?;
         self.flush().await?;
         self.sync_route(route).await?;
@@ -3642,12 +3657,22 @@ impl Client {
             "PUBLIC_ACKNOWLEDGEMENT_REQUIRED: future messages will not be end-to-end encrypted"
         );
         ensure!(body.len() <= MAX_TEXT, "message exceeds text limit");
+        ensure!(attachments.len() <= 8, "too many message attachments");
+        let attachment_references = attachments
+            .iter()
+            .map(
+                |descriptor| cords_protocol::attachments::AttachmentReferenceV1 {
+                    object_id: descriptor.object_id,
+                },
+            )
+            .collect();
         let message = Message {
             schema_version: 1,
             message_id: id(),
             sender_account_id: self.identity.authorization.value.account_id.clone(),
             sender_device_id: self.identity.authorization.value.device_id.clone(),
             client_timestamp: now()?,
+            attachments,
             event_kind: "message.create".into(),
             body: body.into(),
         };
@@ -3667,6 +3692,7 @@ impl Client {
             content_encoding: "mls.application".into(),
             ciphertext: String::new(),
             idempotency_key: id(),
+            attachment_references,
             public_message: None,
         };
         if channel.confidentiality_mode == ConfidentialityMode::Public {
@@ -3775,7 +3801,9 @@ impl Client {
                 && v.idempotency_key == event.envelope.idempotency_key
                 && v.membership.value.member_id == event.envelope.sender_member_id
                 && v.message.sender_device_id == event.envelope.sender_device_id
-                && v.message.client_timestamp == event.envelope.client_created_at,
+                && v.message.client_timestamp == event.envelope.client_created_at
+                && v.message
+                    .matches_attachments(&event.envelope.attachment_references),
             "invalid public envelope binding"
         );
         self.observe_contact(&v.contact)?;
@@ -3891,7 +3919,9 @@ impl Client {
                                     && uuid::Uuid::parse_str(&message.message_id).is_ok()
                                     && message.body.len() <= MAX_TEXT
                                     && message.sender_device_id == device_id
-                                    && event.envelope.sender_device_id == device_id,
+                                    && event.envelope.sender_device_id == device_id
+                                    && message
+                                        .matches_attachments(&event.envelope.attachment_references),
                                 "invalid encrypted message identity"
                             );
                             let epoch = self.crypto.epoch(route)?;
@@ -4418,6 +4448,7 @@ mod tests {
             sender_account_id: client.status().account_id,
             sender_device_id: client.status().device_id,
             client_timestamp: now()?,
+            attachments: Vec::new(),
             event_kind: "message.create".into(),
             body: body.into(),
         };
@@ -4437,6 +4468,7 @@ mod tests {
             sender_account_id: client.status().account_id,
             sender_device_id: client.status().device_id,
             client_timestamp: 1,
+            attachments: Vec::new(),
             event_kind: "message.create".into(),
             body: body.into(),
         };
@@ -4559,6 +4591,7 @@ mod tests {
             sender_account_id: client.status().account_id,
             sender_device_id: client.status().device_id,
             client_timestamp: now()?,
+            attachments: Vec::new(),
             event_kind: "message.create".into(),
             body: "retained legacy encrypted history".into(),
         };
@@ -4817,6 +4850,7 @@ mod tests {
             sender_account_id: a.status().account_id,
             sender_device_id: a.status().device_id,
             client_timestamp: now()?,
+            attachments: Vec::new(),
             event_kind: "message.create".into(),
             body: "independently protected cache".into(),
         };
@@ -4907,6 +4941,7 @@ mod tests {
             sender_account_id: client.status().account_id,
             sender_device_id: client.status().device_id,
             client_timestamp: now()?,
+            attachments: Vec::new(),
             event_kind: "message.create".into(),
             body: "SEALED_ARCHIVE_SECRET".into(),
         };

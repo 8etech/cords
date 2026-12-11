@@ -57,6 +57,22 @@ impl LocalAttachmentBlobs {
             .join(object_id.to_string())
             .join(index.to_string())
     }
+
+    /// Remove an object whose reservation is locked for cleanup.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid identifier or failed removal.
+    pub fn remove_object(&self, object_id: Uuid) -> Result<(), BlobError> {
+        if object_id.is_nil() {
+            return Err(BlobError::InvalidChunk);
+        }
+        match fs::remove_dir_all(self.root.join(object_id.to_string())) {
+            Ok(()) => sync_directory(&self.root)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
 }
 
 impl AttachmentBlobs for LocalAttachmentBlobs {

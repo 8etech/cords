@@ -145,6 +145,7 @@ mod tests {
                 sender_account_id: sender.into(),
                 sender_device_id: "device".into(),
                 client_timestamp: 1,
+                attachments: Vec::new(),
                 event_kind: "message.create".into(),
                 body: "private content".into(),
             }],

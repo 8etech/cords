@@ -44,6 +44,7 @@ struct Inner {
     ownership_budget: Mutex<(Instant, u32)>,
     profile_validation: Arc<tokio::sync::Semaphore>,
     join_policy: JoinPolicy,
+    attachment_blobs: Option<Arc<crate::attachment_blobs::LocalAttachmentBlobs>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
@@ -172,7 +173,30 @@ impl Service {
             ownership_budget: Mutex::new((Instant::now(), 0)),
             profile_validation: Arc::new(tokio::sync::Semaphore::new(1)),
             join_policy,
+            attachment_blobs: None,
         })))
+    }
+    /// Enable local attachment transfers on this server instance.
+    #[must_use]
+    pub fn with_attachment_blobs(
+        mut self,
+        blobs: crate::attachment_blobs::LocalAttachmentBlobs,
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.attachment_blobs = Some(Arc::new(blobs));
+        }
+        self
+    }
+
+    /// Run the bounded attachment reclamation loop until the server stops.
+    pub async fn maintain_attachment_storage(self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            if let Err(error) = attachments::collect(&self).await {
+                tracing::warn!(code = error.1, "attachment storage cleanup will retry");
+            }
+        }
     }
     fn limit_authentication(&self) -> Result<()> {
         let mut budget = self
@@ -761,6 +785,7 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/channels/recovery", get(recovery::list))
         .route("/api/v1/events", get(websocket))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_ENVELOPE))
+        .merge(attachments::router())
         .merge(
             Router::new()
                 .route("/api/v1/auth/session", post(session_upload))
@@ -2365,6 +2390,7 @@ async fn commit(
     let event = append(
         &mut tx,
         EventUpload {
+            attachment_references: Vec::new(),
             public_message: None,
             protocol_version: 1,
             event_id: id(),
@@ -2487,6 +2513,9 @@ async fn upload_event(
                 || v.event_id != request.event_id
                 || v.idempotency_key != request.idempotency_key
                 || v.message.client_timestamp != request.client_created_at
+                || !v
+                    .message
+                    .matches_attachments(&request.attachment_references)
                 || canonical(&v.membership)? != canonical(&member)?
             {
                 return Err(bad());
@@ -2548,6 +2577,7 @@ async fn upload_event(
         }
     }
     let event = append(&mut tx, request.clone()).await?;
+    attachments::associate(&s, &mut tx, &member.value, &event).await?;
     remember(&mut tx, &scope, &request.idempotency_key, &request, &event).await?;
     tx.commit().await?;
     let _ = s.0.notifications.send((route, event.server_sequence));
@@ -2687,6 +2717,7 @@ async fn socket_notice(
     Ok(())
 }
 
+mod attachments;
 mod departure;
 mod directory;
 mod lifecycle;

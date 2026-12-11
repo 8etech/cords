@@ -714,6 +714,8 @@ pub struct EventUpload {
     pub idempotency_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_message: Option<Box<Signed<PublicMessage>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_references: Vec<crate::attachments::AttachmentReferenceV1>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -732,6 +734,24 @@ pub struct Message {
     pub client_timestamp: u64,
     pub event_kind: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::AttachmentDescriptorV1>,
+}
+
+impl Message {
+    #[must_use]
+    pub fn matches_attachments(
+        &self,
+        references: &[crate::attachments::AttachmentReferenceV1],
+    ) -> bool {
+        self.attachments.len() == references.len()
+            && references.len() <= 8
+            && self
+                .attachments
+                .iter()
+                .zip(references)
+                .all(|(descriptor, reference)| descriptor.object_id == reference.object_id)
+    }
 }
 
 /// Binary CBOR array [version, kind, route, high-water sequence].
