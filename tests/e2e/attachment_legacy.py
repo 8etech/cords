@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
+import shutil
 import subprocess
 
 from deployment import Deployment
-from host import ROOT, Results, new_run, output
+from host import ROOT, Results, new_run
 
 
 def digest(path):
@@ -18,10 +20,17 @@ def digest(path):
         return hashlib.file_digest(binary, 'sha256').hexdigest()
 
 
+def read_reply(client):
+    ready, _, _ = select.select([client.stdout], [], [], 30)
+    if not ready:
+        raise TimeoutError('compatibility client response timed out')
+    return json.loads(client.stdout.readline())
+
+
 def request(client, operation, expected=True, **fields):
     client.stdin.write(json.dumps(dict(id=operation, op=operation, **fields)) + '\n')
     client.stdin.flush()
-    reply = json.loads(client.stdout.readline())
+    reply = read_reply(client)
     if reply.get('id') != operation or reply.get('ok') is not expected:
         raise AssertionError(f'{operation}: unexpected compatibility response')
     return reply.get('result') if expected else reply.get('error', '')
@@ -48,7 +57,7 @@ def exercise(args):
         )
         client.stdin.write(secrets.token_urlsafe(24) + '\n')
         client.stdin.flush()
-        assert json.loads(client.stdout.readline())['event'] == 'ready'
+        assert read_reply(client)['event'] == 'ready'
         request(client, 'trust', origin=deployment.origin)
         request(client, 'claim-ownership', code=deployment.claim_code())
         route = request(client, 'create-with-mode', name='legacy protocol text', mode='public')
@@ -65,13 +74,19 @@ def exercise(args):
             'current_client_sha256': digest(args.client_binary),
         }, indent=2))
         results.record('CORDS-FUNC-ATTACHMENT-011', 'pass', 'Current client and older server preserve text and reject attachment staging')
-    except (AssertionError, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+    except (AssertionError, OSError, KeyError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         results.record('CORDS-FUNC-ATTACHMENT-011', 'fail', type(error).__name__)
     finally:
         if client is not None and client.poll() is None:
             client.terminate()
             client.wait(timeout=10)
-        deployment.close()
+        try:
+            deployment.close()
+        finally:
+            if (run / 'vault').is_dir():
+                shutil.rmtree(run / 'vault')
+            for name in ('tls/ca.key', 'tls/server.key', 'server.log', 'postgres.log'):
+                (run / name).unlink(missing_ok=True)
     return 0 if all(case['state'] == 'pass' for case in results.cases) else 1
 
 
