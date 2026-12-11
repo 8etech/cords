@@ -111,6 +111,12 @@ each eligible reservation, removes its files, and then commits deletion of
 its metadata. An interrupted deletion can repeat safely. Live event
 associations exclude a reservation from cleanup.
 
+The quota is logical ciphertext capacity, including the per-chunk tags. It
+charges the complete reservation before any bytes arrive and continues to
+charge sealed and associated objects. Filesystem allocation units, directory
+entries, temporary writes, PostgreSQL storage and backups are outside this
+calculation. Configure sufficient physical headroom for those costs.
+
 The client commits encrypted chunks and vault-sealed transfer metadata to
 SQLite before uploading. Recovery reopens the same reservation and replays
 the original authenticated ciphertext. The accepted message transaction in

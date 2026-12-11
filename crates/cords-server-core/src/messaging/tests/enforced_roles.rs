@@ -2723,6 +2723,20 @@ async fn attachment_global_quota_serializes_accounts_over_tls() -> Result<()> {
         reserve(loser, losing_request).await?.status(),
         StatusCode::OK
     );
+    let additional = make_request(winning_request.route_id, Uuid::now_v7());
+    assert_eq!(
+        reserve(token, &additional).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let now = int(now()?)?;
+    sqlx::query("UPDATE attachment_reservations SET created_at=$1-2,expires_at=$1-1 WHERE object_id=(SELECT object_id FROM attachment_reservations WHERE uploader_device_id='global-quota-fixture-0' ORDER BY object_id LIMIT 1)")
+        .bind(now).execute(service.0.store.pool()).await?;
+    assert_eq!(
+        reserve(token, &additional).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    super::super::attachments::collect(&service).await?;
+    assert_eq!(reserve(token, &additional).await?.status(), StatusCode::OK);
     Ok(())
 }
 
