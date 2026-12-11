@@ -94,10 +94,28 @@ and raw client state out of exported evidence.
 For `CORDS-CHANNEL-RC-002`, keep a member enrolled in an encrypted route, deny
 only Send through the owner’s native permission editor, and submit a unique
 marker from the member. The server must reject it and the peer must never see
-it. In the member’s GUI, the marker may remain as a draft or a clearly labeled
-failed send. It must not appear as a successfully delivered message. Restart
+it. The member must see a failed row and the submitted version of the draft
+must clear once recorded. Restart
 the member and, after a later authorized re-enrollment, inspect the transcript
 again. Record the local presentation independently of server authorization.
 See `CORDS-DEF-CHANNEL-001` in the release-candidate acceptance report.
+
+### Durable outgoing messages
+
+Use two packaged clients with separate vaults and a disposable server. Use
+unique synthetic markers and keep all administrative changes in the native GUI.
+
+| ID | Procedure and expected result |
+|---|---|
+| `CORDS-FUNC-OUTGOING-001` | Send in a public channel while connected. The submitted draft clears once recorded. The sender reports server acceptance and the recipient sees the marker once. Neither the sender's status nor its tooltip implies recipient delivery or reading. |
+| `CORDS-FUNC-OUTGOING-002` | Deny only Send for the ordinary member. Keep both windows connected, submit, and check for a failed row and an empty composer. Restore Send, compose a distinct marker, and confirm that the peer sees exactly that text. Lock and unlock, then restart the member. Check that the failed row remains and neither submitted marker returns as a draft. |
+| `CORDS-FUNC-OUTGOING-003` | In the disposable environment, interrupt connectivity before the relay receives a submission. Confirm the durable row clears the submitted draft and that transport uncertainty appears separately from a rejection. Type a different draft while the operation is pending. Restore connectivity and check that the first marker appears once on the peer and that the new draft remains local. |
+| `CORDS-FUNC-OUTGOING-004` | Withhold the relay response after the server accepts a different marker. Verify acceptance independently at the peer or by an authorized history read before restoring the sender's connection. Check the sender's uncertain status, then restore connectivity. Require one matching history record and one transcript row after reconciliation. |
+
+Record the interruption mechanism, ordering, and evidence for each boundary.
+Run the composer Qt tests for a failure before durable recording and for edits
+and account or channel changes across a pending submission. Run the resilience
+scenario for process interruption on both sides of relay acceptance. Keep wire,
+Qt, development-driver, and packaged native results individually attributable.
 
 For `CORDS-FUNC-GUI-006`, open a saved role's Manage Members pane, switch to Channels, then return to Roles & permissions. The role catalog should reopen with the editor closed and without an invalid-role request. If the role has unsaved edits, canceling the discard prompt should keep the editor open.
