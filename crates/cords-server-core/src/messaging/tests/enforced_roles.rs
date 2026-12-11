@@ -2064,6 +2064,56 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
                 .await
                 .is_err()
         );
+        let other_route = if route == &public {
+            &encrypted
+        } else {
+            &public
+        };
+        let invalid = owner
+            .stage_send_with_attachments(
+                other_route,
+                "cross-route association must roll back",
+                vec![descriptor.clone()],
+            )
+            .await?;
+        assert!(owner.flush().await.is_err());
+        member.sync_route(other_route).await?;
+        assert!(
+            !member
+                .history(other_route)
+                .await?
+                .iter()
+                .any(|message| message.message_id == invalid)
+        );
+
+        let unsealed = owner
+            .reserve_attachment(&AttachmentUploadV1 {
+                format: ATTACHMENT_FORMAT_V1,
+                route_id,
+                upload_id: Uuid::now_v7(),
+                ciphertext_len: descriptor.ciphertext_len,
+            })
+            .await?;
+        let mut unsealed_descriptor = descriptor.clone();
+        unsealed_descriptor.object_id = unsealed.object_id;
+        let invalid = owner
+            .stage_send_with_attachments(
+                route,
+                "unsealed association must roll back",
+                vec![unsealed_descriptor],
+            )
+            .await?;
+        assert!(owner.flush().await.is_err());
+        member.sync_route(route).await?;
+        assert!(
+            !member
+                .history(route)
+                .await?
+                .iter()
+                .any(|message| message.message_id == invalid)
+        );
+        owner.cancel_attachment(unsealed.object_id).await?;
+
         let sent = owner
             .stage_send_with_attachments(route, "file attached", vec![descriptor.clone()])
             .await?;
