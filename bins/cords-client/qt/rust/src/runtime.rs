@@ -200,6 +200,7 @@ fn empty_role_target() -> ffi::RoleTarget {
 pub(super) fn empty_snapshot() -> ffi::Snapshot {
     ffi::Snapshot {
         completed: 0,
+        recorded_submission: 0,
         unlocked: false,
         legacy: false,
         account: String::new(),
@@ -1128,9 +1129,15 @@ impl Worker {
                     route == self.view.route,
                     "Channel changed before send; review the current conversation"
                 );
-                client.send(&route, &body).await?;
+                client.stage_send(&route, &body).await?;
+                self.view.recorded_submission = self.view.recorded_submission.wrapping_add(1);
                 self.history_end = None;
                 self.history_limit = 100;
+                // Publish the handoff independently of the relay response.
+                self.publish();
+                self.refresh_messages().await?;
+                self.publish();
+                self.client.as_mut().context("Account locked")?.flush().await?;
                 self.view.notice = "Accepted by server".into();
             }
             Command::Sync => {

@@ -1997,8 +1997,16 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
     }
     activate_candidate(&service).await?;
     deny_channel(&service, &unaffected, Permission::SendMessages).await?;
+    let rejected_id = member
+        .stage_send(&unaffected, "definitively refused")
+        .await?;
+    let staged = member.history_window(&unaffected, None, 10).await?;
+    assert_eq!(
+        staged.outgoing.get(&rejected_id),
+        Some(&OutgoingState::Pending)
+    );
     let refused = member
-        .send(&unaffected, "definitively refused")
+        .flush()
         .await
         .expect_err("send override must reject the application upload");
     assert_eq!(
@@ -2015,6 +2023,7 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
         .context("missing failed local message")?
         .message_id
         .clone();
+    assert_eq!(rejected, rejected_id);
     assert_eq!(
         window.outgoing.get(&rejected),
         Some(&OutgoingState::Rejected)

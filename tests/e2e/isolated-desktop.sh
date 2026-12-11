@@ -45,13 +45,19 @@ start_member() {
 }
 timeout 15 xdotool search --sync --onlyvisible --pid "$owner" > /dev/null
 start_member
-while [[ ! -e "$run/stop" ]] && kill -0 "$owner"; do
-    if [[ -n "$bravo" ]]; then kill -0 "$bravo"; fi
+report_exit() {
+    local name=$1 pid=$2 status=0
+    wait "$pid" || status=$?
+    printf 'Native %s process exited (status %s)\n' "$name" "$status" >&2
+}
+while [[ ! -e "$run/stop" ]]; do
+    if ! kill -0 "$owner"; then report_exit owner "$owner"; exit 1; fi
+    if [[ -n "$bravo" ]] && ! kill -0 "$bravo"; then report_exit bravo "$bravo"; exit 1; fi
     if ! kill -0 "$member"; then
         # A restart is armed before closing the member window. Require a clean
         # exit so a crash during the scenario still fails the launcher.
-        [[ -f "$run/restart-member" ]]
-        wait "$member"
+        if [[ ! -f "$run/restart-member" ]]; then report_exit member "$member"; exit 1; fi
+        if ! wait "$member"; then report_exit member "$member"; exit 1; fi
         rm -- "$run/restart-member"
         start_member
     fi

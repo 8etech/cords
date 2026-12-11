@@ -3618,6 +3618,17 @@ impl Client {
     /// # Errors
     /// Returns an error on invalid trust or protocol state, unavailable transport, or failed authenticated storage. Reload durable state after a failed operation.
     pub async fn send(&mut self, route: &str, body: &str) -> Result<String> {
+        let message_id = self.stage_send(route, body).await?;
+        self.flush().await?;
+        Ok(message_id)
+    }
+
+    /// Transfer a draft into the sealed outbox without transmitting that draft.
+    ///
+    /// # Errors
+    /// Returns an error before recording the draft if validation, synchronization,
+    /// or authenticated storage fails. Reload durable state on error.
+    pub async fn stage_send(&mut self, route: &str, body: &str) -> Result<String> {
         self.ensure_session().await?;
         self.flush().await?;
         self.sync_route(route).await?;
@@ -3691,7 +3702,6 @@ impl Client {
         self.persist(&[(route.into(), 0, message.clone())], &[])
             .await?;
         crash_boundary("outbox_persisted", "application");
-        self.flush().await?;
         Ok(message.message_id)
     }
     /// # Errors

@@ -13,12 +13,11 @@ Item {
     property bool showAdmin: false
     property var channel: ({})
     property string search: ""
-    property string submittedBody: ""
-    property string submittedScope: ""
     // Sensitive presentation state stays in this unlocked shell's memory.
     // Destroying the shell on lock drops every draft; never write plaintext to Settings.
-    property var drafts: ({})
+    ComposerDrafts { id: drafts }
     property string editingScope: ""
+    property bool restoringDraft: false
     property int matchingMessages: 0
     function updateMessageMatches() {
         const query = messageSearch.text.toLowerCase();
@@ -34,11 +33,11 @@ Item {
     function restoreDraft() {
         if (editingScope === draftScope)
             return;
-        if (editingScope)
-            drafts[editingScope] = composer.text;
-        composer.text = drafts[draftScope] || "";
-        messageSearch.clear();
         editingScope = draftScope;
+        restoringDraft = true;
+        composer.text = drafts.textFor(editingScope);
+        restoringDraft = false;
+        messageSearch.clear();
     }
     Component.onCompleted: restoreDraft()
     Connections {
@@ -105,15 +104,8 @@ Item {
         function onStateChanged() {
             shell.selectCurrentChannel();
             shell.restoreDraft();
-            if (shell.submittedBody && !shell.desktop.busy) {
-                if (shell.desktop.state.notice === "Accepted by server") {
-                    if (composer.text === shell.submittedBody && shell.editingScope === shell.submittedScope)
-                        composer.clear();
-                    if (shell.drafts[shell.submittedScope] === shell.submittedBody)
-                        delete shell.drafts[shell.submittedScope];
-                }
-                shell.submittedBody = "";
-            }
+            if (drafts.reconcile(shell.desktop.state.recordedSubmission, shell.desktop.busy) === shell.editingScope)
+                composer.clear();
         }
         function onNotificationsRequested() {
             activity.open();
@@ -860,6 +852,10 @@ Item {
                                     background: null
                                     Accessible.name: "Message composer"
                                     Accessible.description: shell.composerRestriction || "Enter to send. Shift+Enter for a new line."
+                                    onTextChanged: {
+                                        if (!shell.restoringDraft && shell.editingScope)
+                                            drafts.edit(shell.editingScope, text);
+                                    }
                                     Keys.onReturnPressed: event => {
                                         if (!(event.modifiers & Qt.ShiftModifier)) {
                                             send.clicked();
@@ -881,8 +877,7 @@ Item {
                                 onClicked: {
                                     if (!enabled)
                                         return;
-                                    shell.submittedBody = composer.text;
-                                    shell.submittedScope = shell.editingScope;
+                                    drafts.begin(shell.editingScope, shell.desktop.state.recordedSubmission);
                                     shell.desktop.sendMessage(shell.route, composer.text);
                                 }
                             }

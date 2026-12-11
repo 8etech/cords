@@ -235,6 +235,7 @@ pub mod ffi {
     #[derive(Clone, Debug)]
     struct Snapshot {
         completed: u64,
+        recorded_submission: u64,
         unlocked: bool,
         legacy: bool,
         account: String,

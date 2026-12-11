@@ -75,6 +75,7 @@ void Controller::apply(const cords::Snapshot &s) {
         {"profile", profile(s.profile)}, {"preferences", preferences(s.preferences)}, {"platformWarning", m_platformWarning},
         {"serverMuted", s.server_muted}, {"routeMuted", s.route_muted}, {"notificationStatus", m_notificationStatus}};
     m_state.insert("historyOlder", s.history_older);
+    m_state.insert("recordedSubmission", QVariant::fromValue(s.recorded_submission));
     m_state.insert("historyNewer", s.history_newer);
     m_state.insert("historyBrowsing", s.history_browsing);
     m_state.insert("historyLoaded", s.history_loaded);
