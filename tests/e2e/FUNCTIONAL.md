@@ -137,8 +137,11 @@ Qt, development-driver, and packaged native results individually attributable.
 | `CORDS-FUNC-ATTACHMENT-003` | Run `cargo test --locked -p cords-server-core --lib attachment_blobs`. A stored chunk survives reopening, exact retries succeed, and conflicting writes preserve the first complete chunk. Reject out-of-range and truncated chunks. |
 | `CORDS-FUNC-ATTACHMENT-004` | Apply the PostgreSQL migrations in a disposable PostgreSQL 17 database, then run `psql -X -v ON_ERROR_STOP=1 -f tests/e2e/attachment-reservations.sql` against that database. Reject invalid length, unsealed association, and cross-route association. Event retention clears the live sequence while preserving prior association state. |
 
-These tests exercise the format and storage boundary. Packaged transfer,
-current route authorization, message association, quotas and cleanup have
-separate acceptance procedures once those workflows are available.
+| `CORDS-FUNC-ATTACHMENT-005` | On the dedicated host run `python3 tests/e2e/functional_server.py VERIFIED_SOURCE --procedure CORDS-FUNC-ATTACHMENT-005`. Independent client-core vaults use authenticated HTTPS against a disposable PostgreSQL-backed server. Exercise public and MLS attachment messages, byte-for-byte retrieval, pre-association and revoked retrieval denial, incomplete finalization, idempotent reservation, cancellation, and reclamation that preserves associated bytes. |
+
+The TLS procedure uses synthetic attachments and a temporary trust root.
+Preserve the suite receipts and the structured per-procedure verdict.
+Packaged interaction, network and process interruption, server restart,
+quota races, and additional authorization cases have separate acceptance gates.
 
 For `CORDS-FUNC-GUI-006`, open a saved role's Manage Members pane, switch to Channels, then return to Roles & permissions. The role catalog should reopen with the editor closed and without an invalid-role request. If the role has unsaved edits, canceling the discard prompt should keep the editor open.
