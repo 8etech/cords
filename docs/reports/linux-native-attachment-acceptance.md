@@ -1,0 +1,148 @@
+# Linux native attachment acceptance
+
+The candidate is `c5637d53cdde0cc6dc7ffc49f51141c4e3db7c01`. The
+[authenticated boundary report](linux-attachment-boundaries.md) records
+the gate that preceded native integration.
+
+## Native implementation
+
+Qt uses the platform file dialog API for local file selection and saving.
+The native account worker reads the selected files and stages encrypted
+chunks and sealed descriptors in the vault. Qt receives the attachment ID
+and display name. The selected draft is scoped to the unlocked account,
+pinned server and channel. SQLite records ownership in the transaction that
+creates the outgoing message. Existing delivery states continue to report
+pending, accepted, rejected and uncertain transmissions.
+
+The worker reports upload and download progress by authenticated chunk.
+Cancelling an upload before handoff preserves the local draft. Sending
+again replays the stored ciphertext and checks current authorization.
+Removing a draft requests cancellation of its server reservation. Expiry
+reclaims reservations that cannot be reached.
+
+Downloads write verified chunks to an anonymous temporary stream in the
+selected directory. Only after complete content verification does Cords
+copy bytes into a private named temporary file and publish the destination
+without clobbering an existing path. A process kill during final local
+publication can leave a private `.cords-download-*` file containing
+already verified bytes. The operating system and filesystem may retain caches
+or deleted blocks. Downloads already saved by the user remain on their
+device after authorization changes.
+
+Transfers use the account worker outside the Qt GUI thread. They still occupy
+the serial command lane. Channel navigation and unrelated submissions can
+wait for completion or cancellation. Independent interaction during transfers
+remains open as `CORDS-DEF-ATTACH-NAV-001`. To reproduce, select a large
+attachment and start uploading it. While progress is visible, attempt to
+switch channels and submit ordinary text in another conversation. Expect
+both actions to remain available while the upload continues. The candidate's
+controller instead holds the command lane until the transfer stops.
+
+The eight-object vault staging limit includes stages already owned by
+outgoing records. Accepted records release their staging on reconciliation.
+The candidate has no equivalent local reclamation for a definitively
+rejected attachment. This limitation was identified in source review and
+was not exercised in the packaged smoke run.
+
+## Reproduction
+
+On the designated Linux acceptance host, place the checksum-verified
+candidate source under the owned runs directory with `source/`,
+`source.tar.gz` and its SHA-256 sidecar. Build the two archives using
+`build-scripts/linux-client-tar.sh` and `build-scripts/linux-server-tar.sh`,
+set `SOURCE_DATE_EPOCH` to the candidate commit timestamp, and set
+`CORDS_DIST_DIR` to the `client/` and `server/` directories respectively.
+The runner verifies both package checksums, extracts the release server
+binary and deploys it with the existing disposable Linux procedure.
+
+```bash
+bash tests/e2e/run-packaged-attachment.sh "$candidate_dir" "$source_revision" "$suite_revision"
+```
+
+The runner uses one dedicated guest with a private X11 display and three
+separate account vaults, keeping the host's testing footprint bounded.
+Synthetic credentials are sent through stdin after checking the expected
+process, active window and input focus. No vault or credential files are
+collected. The published screenshots are drawn from synthetic sessions.
+
+The packaged client rendered “Which account are you using?” both offscreen
+and in its X11 window. The Linux build passed all four Qt test groups.
+The targeted Rust library runs passed 71 tests covering storage,
+cryptography, protocol, client, server and Qt bridge. The local server
+unit run recorded 72 tests that require a separately provisioned service.
+
+Build and renderer receipts are under
+`/opt/agent/artifacts/cords/cords-qt-attachment-c5637d53cdde0cc6dc7ffc49f51141c4e3db7c01/`.
+
+| Linux artifact | SHA-256 |
+|---|---|
+| Client tar archive | `4c601acf34ae624c980b1c0e9af3b10f48d430caa4ddc66c736f02c1ce5d4381` |
+| `bin/Cords` | `56878078c020fb5eb87b146fbdba4eb5a4650b2bbe2d27c83ac0968e96e73d85` |
+| Server tar archive | `5e5f373cb2c375a6e51feda657c819968758096bdf3cea8d3c05fd3bcb62fc3f` |
+| `cords-server` | `2900029fc30b9357969301ce97a61b5810f93b68f557fda02b158b8a02e50b74` |
+
+The server executable is byte-identical to the one used by the preceding
+authenticated gate. The updated native client requires its own evidence.
+
+The first X11 run, `cords-e2e-20261212-001547-cae441`, launched three
+packaged client processes and captured the account picker. The automation
+failed to locate a focused nickname placeholder. No channel workflow ran.
+The test changed to target the form using its observed heading and the
+expected control positions. The first run's evidence and cleanup receipt
+are under `/opt/agent/artifacts/cords/cords-e2e-20261212-001547-cae441/`.
+
+The next run, `cords-e2e-20261212-001847-87e62e`, reproduced an
+automation recognition problem with the account submit control. The
+driver switched to the application's keyboard submit path. In the
+diagnostic run `cords-e2e-20261212-002145-93375e`, the owner claimed
+the server through the packaged GUI, both members requested admission,
+and the owner approved both requests. The approval notice moved the
+second control down. The reviewed screenshots record the requests and
+their resolution with no credential fields visible. The automatic
+attachment procedure remained blocked at setup in that run.
+
+## Packaged results
+
+Run `cords-e2e-20261212-002849-d1c27b` used Ubuntu 24.04.5 LTS in one
+disposable guest, with three packaged client processes, independent vaults,
+and a private X11 display. The launcher used test suite revision
+`a7e10b46b9dcc12e3d48b10143e43c647434013f`. The diagnostic continuations
+reused the same guest and package. The directory under
+`/opt/agent/artifacts/cords/cords-e2e-20261212-002849-d1c27b/` preserves the
+original failed automation attempts, continuation script checksum, reviewed
+screenshots, and teardown result.
+
+| Check | Status | Expected and observed |
+|---|---|---|
+| `CORDS-NATIVE-ATTACHMENT-001` | PASS | The scripted run created three identities and completed both native admission approvals. |
+| Public native submission | PASS | The owner staged files, removed one before sending, and the public transcript showed exactly the two retained files on the accepted message. A member independently displayed both files on that message. |
+| MLS native submission | PASS | The owner used the default encrypted channel and submitted a message with the synthetic file. The transcript showed the attachment and server acceptance. |
+| `CORDS-NATIVE-ATTACHMENT-002` | FAIL | Both public recipient vaults were expected to save both files and produce matching hashes. The first destination attempt returned an OS filesystem error. A manually selected Home destination later produced the success notice, but the intended file was not located or hashed before guest teardown. Root cause remains open as `CORDS-DEF-ATTACH-SAVE-001`. |
+| `CORDS-NATIVE-ATTACHMENT-003` | BLOCKED | The sender-side check completed. Both recipient saves and byte comparisons remained blocked by the native automation and destination verification gaps. |
+| Progress, cancellation, retry, interruption, and restart in the packaged GUI | NOT TESTED | The smoke procedure did not reach the controlled fault scenarios. |
+| Restricted attachment authorization during packaged GUI use | NOT TESTED | Native role-driven attachment authorization and revocation during active transfer remain open. |
+
+To reproduce `CORDS-DEF-ATTACH-SAVE-001`, send a synthetic attachment to a
+public channel, open Save from a second native vault, choose Home explicitly,
+enter a fresh basename, and record the displayed result and actual location.
+Compare bytes with the original before teardown. Record the selected local
+path in the synthetic fixture when investigating the discrepancy.
+
+## Scope verdicts
+
+| Scope | Verdict |
+|---|---|
+| Attachment protocol and cryptography | PASS for the exercised protocol and crypto cases |
+| Authenticated server-side transfer pipeline | PASS in the preceding exact server executable gate |
+| Mixed-version negotiation | PASS in the preceding executable compatibility matrix |
+| Cross-server isolation | PASS in independent HTTPS and PostgreSQL fixtures |
+| Attachment authorization | PASS for the exercised wire controls |
+| Storage lifecycle and global resources | PASS for logical quota and cleanup procedures |
+| Native Qt attachment workflows | FAIL for the current workflow gate. Verified native upload and draft removal passed. Local retrieval and concurrent navigation remain open. |
+| Packaged Linux attachment acceptance | FAIL for the complete gate. The required byte-for-byte recipient evidence is missing. |
+| Linux outgoing lifecycle regression | NOT TESTED through the current packaged GUI. Prior component acceptance remains scoped to its reported revision. |
+| Linux channel authorization regression | PASS for the authenticated TLS procedures in the preceding gate. Packaged native checks for this candidate remain NOT TESTED. |
+| Overall production readiness | BLOCKED. Attachment checkpoint §13, the v0.5 roadmap gate, and independent Windows and macOS native acceptance remain open. |
+
+`CORDS-DEF-LAUNCHER-001` remains an independent historical issue. The
+recorded launcher runs here exited cleanly.
