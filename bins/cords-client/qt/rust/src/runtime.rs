@@ -55,6 +55,7 @@ pub(super) enum Command {
     Join(String),
     Publish,
     Send(String, String),
+    SaveAttachment(String, String, String, String),
     Sync,
     Directory(String),
     Requests,
@@ -1137,8 +1138,44 @@ impl Worker {
                 self.publish();
                 self.refresh_messages().await?;
                 self.publish();
-                self.client.as_mut().context("Account locked")?.flush().await?;
+                self.client
+                    .as_mut()
+                    .context("Account locked")?
+                    .flush()
+                    .await?;
                 self.view.notice = "Accepted by server".into();
+            }
+            Command::SaveAttachment(route, message, object, destination) => {
+                ensure!(
+                    route == self.view.route,
+                    "Channel changed before saving the attachment"
+                );
+                let destination = std::path::Path::new(&destination);
+                ensure!(
+                    destination.is_absolute() && destination.file_name().is_some(),
+                    "Choose a local destination file"
+                );
+                let directory = destination
+                    .parent()
+                    .context("Missing destination directory")?;
+                let mut staging = tempfile::Builder::new()
+                    .prefix(".cords-download-")
+                    .tempfile_in(directory)?;
+                client
+                    .download_message_attachment(&route, &message, object.parse()?, &mut staging)
+                    .await?;
+                staging.as_file().sync_all()?;
+                staging.persist_noclobber(destination).map_err(|error| {
+                    if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                        anyhow::anyhow!("A file already exists at the selected destination")
+                    } else {
+                        anyhow::anyhow!(
+                            "Could not save the verified attachment: {}",
+                            error.error.kind()
+                        )
+                    }
+                })?;
+                self.view.notice = "Attachment saved".into();
             }
             Command::Sync => {
                 let result = client.synchronize().await?;
@@ -2346,12 +2383,32 @@ impl Worker {
                         .filter(|name| !name.is_empty())
                         .unwrap_or_else(|| account.clone());
                     Ok(ffi::MessageRow {
-                        id: message.message_id,
+                        id: message.message_id.clone(),
                         account,
                         author,
                         body: message.body,
                         timestamp: message.client_timestamp,
                         transmission: transmission.into(),
+                        attachments: if client.supports_attachments()
+                            && !matches!(
+                                outgoing.get(&message.message_id),
+                                Some(
+                                    OutgoingState::Pending
+                                        | OutgoingState::Rejected
+                                        | OutgoingState::Uncertain
+                                ),
+                            ) {
+                            message
+                                .attachments
+                                .iter()
+                                .map(|file| ffi::AttachmentRow {
+                                    id: file.object_id.to_string(),
+                                    name: file.filename.clone(),
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
                     })
                 })
                 .collect::<Result<_>>()?

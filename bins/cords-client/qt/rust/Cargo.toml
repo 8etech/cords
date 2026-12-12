@@ -17,15 +17,13 @@ sha2.workspace = true
 cords-protocol.workspace = true
 cxx = "=1.0.205"
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 uuid.workspace = true
 zeroize.workspace = true
 
 [build-dependencies]
 cxx-build = "=1.0.205"
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints.rust]
 # CXX generates the audited FFI glue. Only its macro module is allowed to

@@ -86,6 +86,12 @@ pub mod ffi {
         body: String,
         timestamp: u64,
         transmission: String,
+        attachments: Vec<AttachmentRow>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct AttachmentRow {
+        id: String,
+        name: String,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct RecoveryRow {
@@ -361,6 +367,13 @@ pub mod ffi {
         fn join_channel(self: &Desktop, channel: String) -> Result<()>;
         fn publish_keys(self: &Desktop) -> Result<()>;
         fn send_message(self: &Desktop, channel: String, body: String) -> Result<()>;
+        fn save_attachment(
+            self: &Desktop,
+            channel: String,
+            message: String,
+            object: String,
+            destination: String,
+        ) -> Result<()>;
         fn synchronize(self: &Desktop) -> Result<()>;
         fn load_directory(self: &Desktop, after: String) -> Result<()>;
         fn load_server_profile(self: &Desktop) -> Result<()>;
@@ -804,6 +817,22 @@ impl Desktop {
     /// Returns a worker submission or input validation error.
     pub fn send_message(&self, channel: String, body: String) -> Result<()> {
         self.submit(Command::Send(channel, body))
+    }
+    /// # Errors
+    /// Returns an error if the worker cannot accept the operation.
+    pub fn save_attachment(
+        &self,
+        channel: String,
+        message: String,
+        object: String,
+        destination: String,
+    ) -> Result<()> {
+        self.submit(Command::SaveAttachment(
+            channel,
+            message,
+            object,
+            destination,
+        ))
     }
     /// # Errors
     /// Returns a worker submission or input validation error.

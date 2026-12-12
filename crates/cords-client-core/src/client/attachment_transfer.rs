@@ -343,6 +343,28 @@ impl Client {
         Ok(())
     }
 
+    /// Read the protected descriptor from the active vault and verify the
+    /// corresponding object into a caller-owned private staging stream.
+    ///
+    /// # Errors
+    /// Fails on a missing message, invalid association, denial, or corrupt bytes.
+    pub async fn download_message_attachment(
+        &mut self,
+        route: &str,
+        message: &str,
+        object: Uuid,
+        staging: impl Write,
+    ) -> Result<()> {
+        let message = self.cached_message(route, message).await?;
+        let descriptor = message
+            .attachments
+            .iter()
+            .find(|file| file.object_id == object)
+            .context("Attachment is unavailable on this message")?;
+        self.download_attachment(route.parse()?, descriptor, staging)
+            .await
+    }
+
     fn attachment_binding(&self, manifest: &AttachmentManifestV1) -> Result<AttachmentBinding> {
         ensure!(
             manifest.upload.server_id == self.durable.server_id,

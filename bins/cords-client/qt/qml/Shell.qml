@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import Cords
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 import QtQuick.Layouts
 
 Item {
@@ -60,6 +61,18 @@ Item {
     readonly property bool wide: width >= 1120
     readonly property string route: desktop.state.route || ""
     readonly property bool settingsOpen: showSettings || showAdmin
+    FileDialog {
+        id: saveAttachmentFile
+        title: "Save attachment"
+        fileMode: FileDialog.SaveFile
+        property string contextScope: ""
+        property string messageId: ""
+        property string attachmentId: ""
+        onAccepted: {
+            if (contextScope === shell.draftScope)
+                shell.desktop.saveAttachment(shell.route, messageId, attachmentId, selectedFile)
+        }
+    }
     function closeSettings() {
         if (showSettings)
             settingsPane.requestClose();
@@ -739,6 +752,20 @@ Item {
                                             background: null
                                             Accessible.name: "Message from " + message.row.author + ", " + new Date(message.row.timestamp * 1000).toLocaleString()
                                             Accessible.description: message.row.body
+                                        }
+                                        Repeater {
+                                            model: message.row.attachments || []
+                                            delegate: CordsButton {
+                                                required property var modelData
+                                                text: "Save " + modelData.name
+                                                enabled: !shell.desktop.busy && shell.desktop.state.connected
+                                                onClicked: {
+                                                    saveAttachmentFile.contextScope = shell.draftScope
+                                                    saveAttachmentFile.messageId = message.row.id
+                                                    saveAttachmentFile.attachmentId = modelData.id
+                                                    saveAttachmentFile.open()
+                                                }
+                                            }
                                         }
                                         CordsLabel {
                                             text: message.row.transmission || ""
