@@ -216,7 +216,7 @@ def enroll_mls_devices(windows, channel):
         member.key('ctrl+a')
         member.key('ctrl+c')
         device = execute('xclip', '-selection', 'clipboard', '-o').decode().strip()
-        if not re.fullmatch('[A-Za-z0-9_-]{43}', device):
+        if not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', device):
             raise RuntimeError('The selected identity control did not yield a public device fingerprint')
         devices.append(device)
         member.click_at(x, y)
