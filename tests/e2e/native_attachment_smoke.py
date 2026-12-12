@@ -125,6 +125,17 @@ def record(procedure, state, detail):
         output.write(json.dumps(dict(procedure=procedure, state=state, detail=detail)) + '\n')
 
 
+def record_digest(channel, member, source, destination):
+    with source.open('rb') as expected, destination.open('rb') as observed:
+        wanted = hashlib.file_digest(expected, 'sha256').hexdigest()
+        actual = hashlib.file_digest(observed, 'sha256').hexdigest()
+    data = dict(channel=channel, member=member, fixture=source.name, expected=wanted, observed=actual)
+    with (EVIDENCE / 'verified-downloads.jsonl').open('a', encoding='utf-8') as output:
+        output.write(json.dumps(data) + '\n')
+    if wanted != actual:
+        raise RuntimeError('Downloaded bytes did not match the synthetic source')
+
+
 def create_identity(window, name):
     window.activate()
     window.locate('Which account are you using?')
@@ -206,9 +217,7 @@ def exercise_route(windows, name, files, removed=None):
         for source in files:
             destination = HOME / f'verified-{number}-{source.name}'
             save_file(member, source.name, destination)
-            with source.open('rb') as expected, destination.open('rb') as observed:
-                if hashlib.file_digest(expected, 'sha256').digest() != hashlib.file_digest(observed, 'sha256').digest():
-                    raise RuntimeError('Downloaded bytes did not match the synthetic source')
+            record_digest(name, number, source, destination)
         (EVIDENCE / f'{name}-member-{number}.png').write_bytes(member.capture())
 
 
@@ -254,6 +263,8 @@ def main():
         record(procedure, 'pass', 'Three independent vaults created and admitted through the packaged GUI')
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+        for inapplicable in ('CORDS-NATIVE-ATTACHMENT-002', 'CORDS-NATIVE-ATTACHMENT-003'):
+            record(inapplicable, 'unavailable', 'Three-account native setup did not complete')
         return 1
 
     sources = [HOME / name for name in ('fixture-cobalt.txt', 'fixture-amber.txt', 'fixture-removed.txt')]
