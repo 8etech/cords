@@ -253,11 +253,17 @@ def prepare_save_dialog(window, name, destination):
     # Qt's Linux fallback dialog presents a filename field and uses the same
     # save contract as a platform dialog supplied by a desktop environment.
     window.click('Home', region='125x46+20+82')
-    window.click(DESTINATIONS.name, region='410x315+157+88', times=2)
-    window.locate(DESTINATIONS.name, region='445x65+120+10')
-    if destination.parent != DESTINATIONS:
-        window.click(destination.parent.name, region='410x333+157+70', times=2)
-        window.locate(destination.parent.name, region='445x65+120+10')
+    if destination.parent == HOME:
+        window.locate(HOME.name, region='445x65+120+10')
+    elif destination.parent == HOME / 'Downloads':
+        window.click('Downloads', region='125x45+20+161')
+        window.locate('Downloads', region='445x65+120+10')
+    else:
+        window.click(DESTINATIONS.name, region='410x315+157+88', times=2)
+        window.locate(DESTINATIONS.name, region='445x65+120+10')
+        if destination.parent != DESTINATIONS:
+            window.click(destination.parent.name, region='410x333+157+70', times=2)
+            window.locate(destination.parent.name, region='445x65+120+10')
     x, y = window.locate('File name')
     window.click_at(x + 85, y)
     window.key('ctrl+a')
@@ -397,6 +403,92 @@ def scheduling_probe(windows, fixture):
     owner.locate('Attachment upload with independent navigation', timeout=40)
 
 
+def filesystem_edge_cases(windows, fixture):
+    owner, member, _ = windows
+    create_channel(owner, 'saveedgecases', True)
+    select_channel(owner, 'saveedgecases', administrator=True)
+    choose_file(owner, fixture.name)
+    owner.click_at(550, owner.geometry(owner.main)[1] - 62)
+    owner.enter('Synthetic filesystem edge cases')
+    owner.key('Return')
+    select_channel(member, 'saveedgecases')
+    member.locate('Synthetic filesystem edge cases', timeout=45)
+
+    def standard_folders():
+        (HOME / 'Downloads').mkdir(mode=0o700, exist_ok=True)
+        for folder in (HOME, HOME / 'Downloads'):
+            destination = folder / 'cords-verified.txt'
+            save_file(member, fixture.name, destination)
+            record_digest('saveedgecases', 1, fixture, destination)
+
+    def no_overwrite():
+        destination = DESTINATIONS / 'existing.txt'
+        sentinel = b'Keep the pre-existing local file'
+        destination.write_bytes(sentinel)
+        prepare_save_dialog(member, fixture.name, destination)
+        member.click('Save')
+        try:
+            member.locate('A file already exists at the selected destination', timeout=5)
+        except RuntimeError:
+            for label in ('Replace', 'Yes'):
+                try:
+                    member.point(*member.locate(label, timeout=4))
+                    member.xdo('click', '1')
+                    break
+                except RuntimeError:
+                    continue
+            member.locate('A file already exists at the selected destination')
+        if destination.read_bytes() != sentinel:
+            raise RuntimeError('Save changed the pre-existing file')
+
+    def removed_folder():
+        directory = DESTINATIONS / 'Vanished'
+        directory.mkdir(mode=0o700)
+        destination = directory / 'missing.txt'
+        prepare_save_dialog(member, fixture.name, destination)
+        directory.rmdir()
+        member.click('Save')
+        member.locate('Cannot open private staging in the selected folder')
+        if destination.exists():
+            raise RuntimeError('Save published a file in the disappeared folder')
+
+    def full_filesystem():
+        directory = DESTINATIONS / 'Small Disk'
+        directory.mkdir(mode=0o700)
+        execute('sudo', '-n', 'mount', '-t', 'tmpfs', '-o',
+                f'size=128K,uid={os.getuid()},gid={os.getgid()},mode=0700', 'tmpfs', directory)
+        try:
+            destination = directory / 'full.txt'
+            prepare_save_dialog(member, fixture.name, destination)
+            member.click('Save')
+            member.locate('No space left on device', timeout=40)
+            if destination.exists():
+                raise RuntimeError('A destination appeared after disk exhaustion')
+        finally:
+            execute('sudo', '-n', 'umount', directory)
+
+    failed = False
+    procedures = ((6, lambda: download_cancel_probe(member, fixture)), (7, standard_folders),
+                  (8, no_overwrite), (9, removed_folder), (10, full_filesystem))
+    for number, procedure in procedures:
+        case_id = f'CORDS-NATIVE-ATTACHMENT-{number:03d}'
+        try:
+            procedure()
+            record(case_id, 'pass', {
+                6: 'Cancelled an active download and verified the saved retry',
+                7: 'Verified exact paths, size and SHA-256 in Home and Downloads',
+                8: 'Verified that saving did not replace an existing file',
+                9: 'Verified that a removed destination directory prevented publication',
+                10: 'Verified that disk exhaustion did not publish a file',
+            }[number])
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            failed = True
+            record(case_id, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+            (EVIDENCE / f'{case_id}.png').write_bytes(member.capture())
+            member.key('Escape')
+    return int(failed)
+
+
 def main():
     execute('systemd-detect-virt', '--quiet', '--vm')
     if not (DESKTOP / 'control.env').stat().st_uid == os.getuid():
@@ -466,6 +558,8 @@ def main():
     sources = [FIXTURES / name for name in ('fixture-cobalt.txt', 'fixture-amber.txt', 'fixture-removed.txt')]
     for source in sources:
         source.write_bytes((f'Cords synthetic marker {source.name}\n'.encode()) * 15000)
+    if connection.get('save_edges'):
+        return filesystem_edge_cases(windows, sources[0])
     failed = False
     routes = (
         ('CORDS-NATIVE-ATTACHMENT-002', 'public-files', True, sources[:2], sources[2]),

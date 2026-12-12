@@ -31,6 +31,8 @@ def main():
                         help='Leave a failed attachment run available for bounded native diagnosis')
     parser.add_argument('--attachment-delay', action='store_true',
                         help='Delay fixture attachment requests and exercise background navigation')
+    parser.add_argument('--save-edges', action='store_true',
+                        help='Exercise synthetic local filesystem boundaries after GUI admission')
     args = parser.parse_args()
     package, source = args.package.resolve(), args.server_source.resolve()
     if not all(path.is_relative_to(ROOT / 'runs') for path in (package, source)):
@@ -51,11 +53,11 @@ def main():
     with (ROOT / 'suite.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return exercise(package, source, binary, args.three_accounts or args.attachment_smoke,
-                        args.attachment_smoke, args.diagnose_seconds, args.attachment_delay)
+                        args.attachment_smoke, args.diagnose_seconds, args.attachment_delay, args.save_edges)
 
 
 def exercise(package, source, binary, three_accounts=False, attachment_smoke=False,
-             diagnose_seconds=0, attachment_delay=False):
+             diagnose_seconds=0, attachment_delay=False, save_edges=False):
     prepare()
     run = new_run()
     results = Results(run)
@@ -102,7 +104,7 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
             try:
                 command(vm.ssh_argv(f'python3 ~/{script.name}'),
                         input=json.dumps(dict(origin=server.origin, claim=server.claim_code(),
-                                              attachment_delay=attachment_delay)),
+                                              attachment_delay=attachment_delay, save_edges=save_edges)),
                         timeout=650, stdout=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
                 results.record('CORDS-NATIVE-ATTACHMENT-DRIVER', 'error',
