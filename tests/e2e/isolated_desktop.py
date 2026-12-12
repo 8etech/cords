@@ -69,7 +69,7 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                'libx11-xcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 '
                'libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxkbcommon-x11-0 '
                'libegl1 libgl1 libopengl0 libwayland-client0 libwayland-egl1 libvulkan1'
-               + (' tesseract-ocr tesseract-ocr-eng' if attachment_smoke else ''), timeout=600)
+               + (' tesseract-ocr tesseract-ocr-eng strace' if attachment_smoke else ''), timeout=600)
         scp = ['scp', *vm.ssh_argv('')[1:-2]]
         for item, name in ((package, 'client.tar.gz'), (server.ca, 'cords-ca.crt'),
                            (Path(__file__).with_name('isolated-desktop.sh'), 'isolated-desktop.sh'),

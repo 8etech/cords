@@ -16,6 +16,7 @@ import time
 HOME = Path.home()
 DESKTOP = HOME / 'cords-desktop'
 EVIDENCE = HOME / 'native-attachment'
+DESTINATIONS = HOME / 'Cordstest'
 
 
 def execute(*args, data=None):
@@ -129,10 +130,12 @@ def record_digest(channel, member, source, destination):
     with source.open('rb') as expected, destination.open('rb') as observed:
         wanted = hashlib.file_digest(expected, 'sha256').hexdigest()
         actual = hashlib.file_digest(observed, 'sha256').hexdigest()
-    data = dict(channel=channel, member=member, fixture=source.name, expected=wanted, observed=actual)
+    data = dict(channel=channel, member=member, fixture=source.name, destination=str(destination),
+                expected=wanted, observed=actual, expected_bytes=source.stat().st_size,
+                observed_bytes=destination.stat().st_size)
     with (EVIDENCE / 'verified-downloads.jsonl').open('a', encoding='utf-8') as output:
         output.write(json.dumps(data) + '\n')
-    if wanted != actual:
+    if wanted != actual or data['expected_bytes'] != data['observed_bytes']:
         raise RuntimeError('Downloaded bytes did not match the synthetic source')
 
 
@@ -212,12 +215,40 @@ def save_file(window, name, destination):
     # Qt's Linux fallback dialog presents a filename field and uses the same
     # save contract as a platform dialog supplied by a desktop environment.
     window.click('Home')
+    window.click(DESTINATIONS.name, times=2)
+    window.locate(DESTINATIONS.name)
     x, y = window.locate('File name')
     window.click_at(x + 85, y)
     window.key('ctrl+a')
     window.enter(destination.name)
-    window.click('Save')
-    window.locate('Attachment saved')
+    window.locate(destination.name)
+    if destination.exists():
+        raise RuntimeError('Synthetic destination already exists before saving')
+    (EVIDENCE / (destination.name + '-selected.png')).write_bytes(window.capture())
+    trace_file = EVIDENCE / 'synthetic-save-trace.txt'
+    # Only trace pathname-related calls in the synthetic VM. Keep unrelated
+    # paths in memory and publish only the relevant lines.
+    with subprocess.Popen(
+        ['sudo', '-n', 'strace', '-f', '-qq', '-s', '256', '-e',
+         'trace=%file,fsync,fdatasync', '-p', window.pid],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+    ) as trace:
+        try:
+            time.sleep(0.25)
+            if trace.poll() is not None:
+                raise RuntimeError('Synthetic save tracing could not attach')
+            window.click('Save')
+            window.locate('Attachment saved')
+        finally:
+            execute('sudo', '-n', 'kill', '-INT', '--', '-' + str(trace.pid))
+            _, calls = trace.communicate(timeout=8)
+            with trace_file.open('a', encoding='utf-8') as output:
+                output.write(f'Expected destination: {destination}\n')
+                for line in calls.decode(errors='replace').splitlines():
+                    if str(DESTINATIONS) in line or '.cords-download-' in line or 'fsync(' in line:
+                        output.write(line + '\n')
+    if not destination.is_file():
+        raise RuntimeError('Save completed without a file at the verified synthetic destination')
 
 
 def exercise_route(windows, name, files, removed=None, submit=True):
@@ -239,7 +270,7 @@ def exercise_route(windows, name, files, removed=None, submit=True):
         select_channel(member, name)
         member.locate(body, timeout=60)
         for source in files:
-            destination = HOME / f'verified-{number}-{source.name}'
+            destination = DESTINATIONS / f'{name}-{number}-{source.name}'
             save_file(member, source.name, destination)
             record_digest(name, number, source, destination)
         (EVIDENCE / f'{name}-member-{number}.png').write_bytes(member.capture())
@@ -258,6 +289,7 @@ def main():
     use_existing_public = start == ['--existing-public']
     transfers_only = start == ['--transfers-only'] or use_existing_channels or use_existing_public
     EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission or resume_approval or transfers_only)
+    DESTINATIONS.mkdir(mode=0o700, exist_ok=True)
     connection = json.load(sys.stdin)
     env = execute('bash', '-c', 'set -a; source "$HOME/cords-desktop/control.env"; env -0')
     values = dict(pair.split('=', 1) for pair in env.decode().split('\0') if '=' in pair)
