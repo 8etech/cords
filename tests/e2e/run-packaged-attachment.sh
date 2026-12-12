@@ -6,6 +6,7 @@ suite=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 candidate=$(realpath "${1:?Provide the verified source and package run directory}")
 revision=${2:?Provide the built source revision}
 suite_revision=${3:?Provide the executable test suite revision}
+shift 3
 [[ "$candidate" == /mnt/1tb-disk/cords-e2e/runs/* ]]
 [[ "$revision" =~ ^[0-9a-f]{40}$ && "$suite_revision" =~ ^[0-9a-f]{40}$ ]]
 client="$candidate/client/cords-client-linux-x86_64-0.1.0.tar.gz"
@@ -39,7 +40,7 @@ RECEIPTS
 transcript=$(mktemp)
 trap 'rm -f -- "$transcript"' EXIT
 set +e
-python3 "$suite/isolated_desktop.py" "$client" "$candidate/source" --server-binary "$binary" --attachment-smoke |
+python3 "$suite/isolated_desktop.py" "$client" "$candidate/source" --server-binary "$binary" --attachment-smoke "$@" |
     tee "$transcript"
 status=${PIPESTATUS[0]}
 set -e
