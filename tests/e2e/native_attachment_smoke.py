@@ -173,13 +173,16 @@ def connect(window, origin):
 def create_channel(owner, name, public):
     owner.activate()
     _, y = owner.locate('Text channels', '230x280+78+42')
-    owner.click_at(307, y)
+    owner.click_at(284, y)
     owner.locate('Create channel')
-    owner.click('Channel name')
+    x, y = owner.locate('Public: messages readable by the server')
+    owner.click_at(x, y - 45)
     owner.enter(name)
+    owner.key('Tab')
     if public:
-        owner.click('Public: messages readable by the server')
-    owner.click('Create', '480x335+300+203')
+        owner.key('space')
+    owner.key('Tab')
+    owner.key('space')
     owner.locate(name, '230x480+78+160')
 
 
@@ -214,7 +217,7 @@ def exercise_route(windows, name, files, removed=None):
     for source in files:
         choose_file(owner, source.name)
     body = 'Packaged public transfer' if len(files) > 1 else 'Packaged encrypted transfer'
-    owner.click('Message')
+    owner.click_at(550, owner.geometry(owner.main)[1] - 62)
     owner.enter(body)
     owner.key('Return')
     owner.locate('Accepted by server', timeout=50)
@@ -233,8 +236,10 @@ def main():
     execute('systemd-detect-virt', '--quiet', '--vm')
     if not (DESKTOP / 'control.env').stat().st_uid == os.getuid():
         raise RuntimeError('Private display metadata is not owned by the test user')
-    resume_admission = sys.argv[1:] == ['--resume-admission']
-    EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission)
+    start = sys.argv[1:]
+    resume_admission = start == ['--resume-admission']
+    resume_approval = start == ['--resume-approval']
+    EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission or resume_approval)
     connection = json.load(sys.stdin)
     env = execute('bash', '-c', 'set -a; source "$HOME/cords-desktop/control.env"; env -0')
     values = dict(pair.split('=', 1) for pair in env.decode().split('\0') if '=' in pair)
@@ -245,35 +250,39 @@ def main():
     procedure = 'CORDS-NATIVE-ATTACHMENT-001'
     try:
         owner.activate()
-        if resume_admission:
-            owner.key('Escape')
-        else:
-            owner.locate('Which account are you using?')
-            (EVIDENCE / 'account-picker.png').write_bytes(owner.capture())
-            for window, name in zip(windows, ('Owner', 'Alpha', 'Bravo'), strict=True):
-                create_identity(window, name)
-        connect(owner, connection['origin'])
-        owner.locate('Claim this server')
-        owner.click('One-time server claim code')
-        owner.enter(connection.pop('claim'), confidential=True)
-        owner.key('Tab')
-        owner.key('space')
-        owner.locate('Text channels')
-        for member in members:
-            connect(member, connection['origin'])
-            member.locate('Waiting for administrator approval')
-        owner.activate()
-        owner.click_at(180, 68)
-        owner.click('Server settings')
-        owner.click('Requests', '205x535+0+96')
+        if not resume_approval:
+            if resume_admission:
+                owner.key('Escape')
+            else:
+                owner.locate('Which account are you using?')
+                (EVIDENCE / 'account-picker.png').write_bytes(owner.capture())
+                for window, name in zip(windows, ('Owner', 'Alpha', 'Bravo'), strict=True):
+                    create_identity(window, name)
+            connect(owner, connection['origin'])
+            owner.locate('Claim this server')
+            owner.click('One-time server claim code')
+            owner.enter(connection.pop('claim'), confidential=True)
+            owner.key('Tab')
+            owner.key('space')
+            owner.locate('Text channels')
+            for member in members:
+                connect(member, connection['origin'])
+                member.locate('Waiting for administrator approval')
+            owner.activate()
+            owner.click_at(180, 68)
+            owner.click('Server settings')
+            owner.click('Requests', '205x535+0+96')
         owner.locate('Membership requests')
-        owner.click('Approve', '500x375+242+245')
-        owner.click('Approve', '500x375+242+245')
+        for label in ('2 requests loaded', '1 request loaded'):
+            _, heading = owner.locate(label)
+            owner.click_at(296, heading + 90)
         owner.click('Close', '215x70+860+30')
         for member in members:
             member.activate()
             member.locate('Choose a conversation', timeout=55)
         record(procedure, 'pass', 'Three independent vaults created and admitted through the packaged GUI')
+        owner.activate()
+        (EVIDENCE / 'owner-after-admission.png').write_bytes(owner.capture())
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
         for inapplicable in ('CORDS-NATIVE-ATTACHMENT-002', 'CORDS-NATIVE-ATTACHMENT-003'):
