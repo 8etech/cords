@@ -141,6 +141,8 @@ def create_identity(window, name):
     window.locate('Which account are you using?')
     window.click('Add new')
     _, heading = window.locate('Create a local identity')
+    if name == 'Owner':
+        (EVIDENCE / 'empty-account-form.png').write_bytes(window.capture())
     # The picker focuses the nickname field when it opens. Its placeholder may
     # have a caret through the first word, so use the observed form heading.
     window.click_at(540, heading + 44)
@@ -150,7 +152,9 @@ def create_identity(window, name):
     window.enter(password, confidential=True)
     window.click_at(540, heading + 140)
     window.enter(password, confidential=True)
-    window.click('Create account')
+    # The password field handles Enter by invoking the guarded form submit.
+    window.click_at(540, heading + 92)
+    window.key('Return')
     window.locate('Choose a conversation', timeout=45)
 
 

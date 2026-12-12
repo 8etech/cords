@@ -27,6 +27,8 @@ def main():
     parser.add_argument('--three-accounts', action='store_true', help='Launch a third packaged client with its own vault')
     parser.add_argument('--attachment-smoke', action='store_true',
                         help='Exercise packaged attachment dialogs on public and MLS channels')
+    parser.add_argument('--diagnose-seconds', type=int, default=0, choices=range(0, 241), metavar='0..240',
+                        help='Leave a failed attachment run available for bounded native diagnosis')
     args = parser.parse_args()
     package, source = args.package.resolve(), args.server_source.resolve()
     if not all(path.is_relative_to(ROOT / 'runs') for path in (package, source)):
@@ -47,10 +49,10 @@ def main():
     with (ROOT / 'suite.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return exercise(package, source, binary, args.three_accounts or args.attachment_smoke,
-                        args.attachment_smoke)
+                        args.attachment_smoke, args.diagnose_seconds)
 
 
-def exercise(package, source, binary, three_accounts=False, attachment_smoke=False):
+def exercise(package, source, binary, three_accounts=False, attachment_smoke=False, diagnose_seconds=0):
     prepare()
     run = new_run()
     results = Results(run)
@@ -103,6 +105,16 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                 if error.returncode != 1:
                     results.record('CORDS-NATIVE-ATTACHMENT-DRIVER', 'error',
                                    f'Native procedure exit {error.returncode}')
+                elif diagnose_seconds:
+                    print(f'Native diagnosis window is open for up to {diagnose_seconds}s.', flush=True)
+                    # Keep credentials and windows on the private guest. The
+                    # operator signals completion by creating diagnosis-done.
+                    try:
+                        wait(lambda: subprocess.run(vm.ssh_argv('test -e ~/cords-desktop/diagnosis-done'),
+                                                    capture_output=True, check=False).returncode == 0,
+                             diagnose_seconds, 'native diagnosis')
+                    except RuntimeError:
+                        pass
             finally:
                 evidence = run / 'native-attachment'
                 evidence.mkdir(mode=0o700)
