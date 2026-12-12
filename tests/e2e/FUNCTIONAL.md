@@ -162,6 +162,9 @@ separate vaults on the disposable Ubuntu desktop.
 | `CORDS-NATIVE-ATTACHMENT-001` | Create three identities, claim the server, request admission and approve both requests using the packaged GUI. Require both member windows to connect. |
 | `CORDS-NATIVE-ATTACHMENT-002` | Create a public channel. Stage three synthetic files, remove one before handoff, and send the other two together. Both member vaults save each file through the Qt dialog. Compare the expected and saved hashes. |
 | `CORDS-NATIVE-ATTACHMENT-003` | Create the default MLS channel. Wait for both member devices to gain secure access. Send an attachment with the native composer, save it from both member vaults, and compare hashes. |
+| `CORDS-NATIVE-ATTACHMENT-004` | Enable the runner's `--attachment-delay` fixture option. Cancel an upload with visible progress, retry from its retained draft, then navigate to a control channel and send text while the retry is active. Require that the recipient observes the text and the attachment eventually appears in its original conversation. |
+| `CORDS-NATIVE-ATTACHMENT-005` | In the disposable Linux Qt fallback dialog, verify a Unicode basename containing spaces and compare byte count and SHA-256. Cancel a separate dialog and attempt to save into a run-owned unwritable directory. Require those paths to remain absent. |
+| `CORDS-NATIVE-ATTACHMENT-006` | With the fixture delay, cancel a download while progress is visible. Require the destination not to exist. Retry explicitly and compare the resulting file's byte count and SHA-256. |
 | `CORDS-DEF-ATTACH-NAV-001` | Start a transfer large enough to show progress. Attempt to open another channel and submit a separate message before the transfer completes. The expected behavior is continued transfer and independent navigation and messaging. |
 
 Use the runner's `--diagnose-seconds` option to preserve a failed synthetic

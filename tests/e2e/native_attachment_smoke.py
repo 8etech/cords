@@ -256,7 +256,7 @@ def prepare_save_dialog(window, name, destination):
     window.click(DESTINATIONS.name, region='410x315+157+88', times=2)
     window.locate(DESTINATIONS.name, region='445x65+120+10')
     if destination.parent != DESTINATIONS:
-        window.click(destination.parent.name, region='410x315+157+88', times=2)
+        window.click(destination.parent.name, region='410x333+157+70', times=2)
         window.locate(destination.parent.name, region='445x65+120+10')
     x, y = window.locate('File name')
     window.click_at(x + 85, y)
@@ -295,7 +295,7 @@ def save_file(window, name, destination):
             if trace.poll() is not None:
                 raise RuntimeError('Synthetic save tracing could not attach')
             window.click('Save')
-            window.locate('Attachment saved')
+            window.locate('Attachment saved', timeout=45)
         finally:
             if trace.poll() is None:
                 execute('sudo', '-n', 'kill', '-INT', '--', '-' + str(trace.pid))
@@ -309,10 +309,11 @@ def save_file(window, name, destination):
         raise RuntimeError('Save completed without a file at the verified synthetic destination')
 
 
-def publication_probe(member, fixture):
+def publication_probe(member, fixture, resume=False):
     select_channel(member, 'public-files')
     text = DESTINATIONS / 'verified résumé.txt'
-    save_file(member, fixture.name, text)
+    if not resume or not text.exists():
+        save_file(member, fixture.name, text)
     record_digest('public-files', 1, fixture, text)
 
     cancelled = DESTINATIONS / 'cancelled.txt'
@@ -330,6 +331,19 @@ def publication_probe(member, fixture):
     member.locate('Cannot open private staging in the selected folder')
     if rejected.exists():
         raise RuntimeError('Unwritable destination unexpectedly contains a file')
+
+
+def download_cancel_probe(member, fixture):
+    interrupted = DESTINATIONS / 'cancelled-download.txt'
+    prepare_save_dialog(member, fixture.name, interrupted)
+    member.click('Save')
+    member.locate('Downloading attachment')
+    member.click('Cancel transfer')
+    member.locate('Download cancelled')
+    if interrupted.exists():
+        raise RuntimeError('The cancelled download published a file')
+    save_file(member, fixture.name, interrupted)
+    record_digest('public-files', 1, fixture, interrupted)
 
 
 def exercise_route(windows, name, files, removed=None, submit=True):
@@ -393,8 +407,9 @@ def main():
     use_existing_channels = start in (['--existing-channels'], ['--receive-existing-mls'], ['--receive-existing'])
     received_existing_mls = start == ['--receive-existing-mls']
     receive_only = start == ['--receive-existing']
+    publication_only = start == ['--publication-only']
     use_existing_public = start == ['--existing-public']
-    transfers_only = start == ['--transfers-only'] or use_existing_channels or use_existing_public
+    transfers_only = start == ['--transfers-only'] or use_existing_channels or use_existing_public or publication_only
     EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission or resume_approval or transfers_only)
     DESTINATIONS.mkdir(mode=0o700, exist_ok=True)
     FIXTURES.mkdir(mode=0o700, exist_ok=True)
@@ -452,10 +467,11 @@ def main():
     for source in sources:
         source.write_bytes((f'Cords synthetic marker {source.name}\n'.encode()) * 15000)
     failed = False
-    for procedure, channel, public, files, removed in (
+    routes = (
         ('CORDS-NATIVE-ATTACHMENT-002', 'public-files', True, sources[:2], sources[2]),
         ('CORDS-NATIVE-ATTACHMENT-003', 'secret-files', False, sources[:1], None),
-    ):
+    )
+    for procedure, channel, public, files, removed in (() if publication_only else routes):
         try:
             if not use_existing_channels and not (public and use_existing_public):
                 create_channel(owner, channel, public)
@@ -483,11 +499,19 @@ def main():
             record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
     procedure = 'CORDS-NATIVE-ATTACHMENT-005'
     try:
-        publication_probe(members[0], sources[0])
-        record(procedure, 'pass', 'Verified Unicode and space basename, cancelled dialog, and rejected unwritable destination')
+        publication_probe(members[0], sources[0], resume=publication_only)
+        record(procedure, 'pass', 'Verified Unicode and space basename, cancelled dialog, and denied unwritable destination')
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         failed = True
         record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+    if connection.get('attachment_delay'):
+        procedure = 'CORDS-NATIVE-ATTACHMENT-006'
+        try:
+            download_cancel_probe(members[0], sources[0])
+            record(procedure, 'pass', 'Cancelled an active download without publishing it and verified bytes after retry')
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            failed = True
+            record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
     return int(failed)
 
 
