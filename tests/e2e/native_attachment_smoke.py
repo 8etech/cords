@@ -183,7 +183,20 @@ def create_channel(owner, name, public):
         owner.key('space')
     owner.key('Tab')
     owner.key('space')
-    owner.locate(name, '230x480+78+160')
+    time.sleep(1)
+
+
+def select_channel(window, name, administrator=False):
+    window.activate()
+    x, y = 155, 117
+    window.click_at(x, y)
+    window.key('ctrl+a')
+    window.enter(name)
+    time.sleep(0.3)
+    window.click_at(155, y + (92 if administrator else 69))
+    window.click_at(x, y)
+    window.key('ctrl+a')
+    window.key('BackSpace')
 
 
 def choose_file(window, name):
@@ -198,32 +211,32 @@ def save_file(window, name, destination):
     window.dialog('Save attachment')
     # Qt's Linux fallback dialog presents a filename field and uses the same
     # save contract as a platform dialog supplied by a desktop environment.
+    window.click('Home')
     x, y = window.locate('File name')
     window.click_at(x + 85, y)
     window.key('ctrl+a')
-    window.enter(str(destination))
+    window.enter(destination.name)
     window.click('Save')
     window.locate('Attachment saved')
 
 
-def exercise_route(windows, name, files, removed=None):
+def exercise_route(windows, name, files, removed=None, submit=True):
     owner, *members = windows
-    owner.activate()
-    owner.click(name, '230x480+78+160')
-    if removed:
-        choose_file(owner, removed.name)
-        owner.click('Remove', '730x240+325+500')
-        owner.locate('Attach files')
-    for source in files:
-        choose_file(owner, source.name)
     body = 'Packaged public transfer' if len(files) > 1 else 'Packaged encrypted transfer'
-    owner.click_at(550, owner.geometry(owner.main)[1] - 62)
-    owner.enter(body)
-    owner.key('Return')
-    owner.locate('Accepted by server', timeout=50)
+    if submit:
+        select_channel(owner, name, administrator=True)
+        if removed:
+            choose_file(owner, removed.name)
+            owner.click('Remove', '730x240+325+500')
+            owner.locate('Attach files')
+        for source in files:
+            choose_file(owner, source.name)
+        owner.click_at(550, owner.geometry(owner.main)[1] - 62)
+        owner.enter(body)
+        owner.key('Return')
+        owner.locate('Accepted by server', timeout=50)
     for number, member in enumerate(members, 1):
-        member.activate()
-        member.click(name, '230x480+78+160')
+        select_channel(member, name)
         member.locate(body, timeout=60)
         for source in files:
             destination = HOME / f'verified-{number}-{source.name}'
@@ -239,7 +252,11 @@ def main():
     start = sys.argv[1:]
     resume_admission = start == ['--resume-admission']
     resume_approval = start == ['--resume-approval']
-    transfers_only = start == ['--transfers-only']
+    use_existing_channels = start in (['--existing-channels'], ['--receive-existing-mls'], ['--receive-existing'])
+    received_existing_mls = start == ['--receive-existing-mls']
+    receive_only = start == ['--receive-existing']
+    use_existing_public = start == ['--existing-public']
+    transfers_only = start == ['--transfers-only'] or use_existing_channels or use_existing_public
     EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission or resume_approval or transfers_only)
     connection = json.load(sys.stdin)
     env = execute('bash', '-c', 'set -a; source "$HOME/cords-desktop/control.env"; env -0')
@@ -300,8 +317,10 @@ def main():
         ('CORDS-NATIVE-ATTACHMENT-003', 'secret-files', False, sources[:1], None),
     ):
         try:
-            create_channel(owner, channel, public)
-            exercise_route(windows, channel, files, removed)
+            if not use_existing_channels and not (public and use_existing_public):
+                create_channel(owner, channel, public)
+            exercise_route(windows, channel, files, removed,
+                           submit=not receive_only and (public or not received_existing_mls))
             record(procedure, 'pass', 'Both member vaults downloaded the submitted files with matching SHA-256')
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             failed = True
