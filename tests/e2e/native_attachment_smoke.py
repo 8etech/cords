@@ -247,7 +247,7 @@ def choose_file(window, name):
     window.locate(name, '730x240+325+500')
 
 
-def save_file(window, name, destination):
+def prepare_save_dialog(window, name, destination):
     window.click('Save ' + name)
     window.dialog('Save attachment')
     # Qt's Linux fallback dialog presents a filename field and uses the same
@@ -255,11 +255,30 @@ def save_file(window, name, destination):
     window.click('Home', region='125x46+20+82')
     window.click(DESTINATIONS.name, region='410x315+157+88', times=2)
     window.locate(DESTINATIONS.name, region='445x65+120+10')
+    if destination.parent != DESTINATIONS:
+        window.click(destination.parent.name, region='410x315+157+88', times=2)
+        window.locate(destination.parent.name, region='445x65+120+10')
     x, y = window.locate('File name')
     window.click_at(x + 85, y)
     window.key('ctrl+a')
-    window.enter(destination.name)
-    window.locate(destination.name)
+    def copy_for_dialog(text):
+        subprocess.run(['xclip', '-selection', 'clipboard', '-i', '-silent'],
+                       input=text.encode(), stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=5)
+
+    copy_for_dialog(destination.name)
+    window.key('ctrl+v')
+    window.key('ctrl+a')
+    copy_for_dialog('Unchanged')
+    window.key('ctrl+c')
+    time.sleep(0.15)
+    observed = execute('xclip', '-selection', 'clipboard', '-o').decode()
+    if observed != destination.name:
+        raise RuntimeError('Save dialog did not retain the exact synthetic basename')
+
+
+def save_file(window, name, destination):
+    prepare_save_dialog(window, name, destination)
     if destination.exists():
         raise RuntimeError('Synthetic destination already exists before saving')
     (EVIDENCE / (destination.name + '-selected.png')).write_bytes(window.capture())
@@ -288,6 +307,29 @@ def save_file(window, name, destination):
                         output.write(line + '\n')
     if not destination.is_file():
         raise RuntimeError('Save completed without a file at the verified synthetic destination')
+
+
+def publication_probe(member, fixture):
+    select_channel(member, 'public-files')
+    text = DESTINATIONS / 'verified résumé.txt'
+    save_file(member, fixture.name, text)
+    record_digest('public-files', 1, fixture, text)
+
+    cancelled = DESTINATIONS / 'cancelled.txt'
+    prepare_save_dialog(member, fixture.name, cancelled)
+    member.key('Escape')
+    time.sleep(0.3)
+    if cancelled.exists():
+        raise RuntimeError('Cancelling the save dialog published a file')
+
+    read_only = DESTINATIONS / 'ReadOnly'
+    read_only.mkdir(mode=0o500, exist_ok=True)
+    rejected = read_only / 'denied.txt'
+    prepare_save_dialog(member, fixture.name, rejected)
+    member.click('Save')
+    member.locate('Cannot open private staging in the selected folder')
+    if rejected.exists():
+        raise RuntimeError('Unwritable destination unexpectedly contains a file')
 
 
 def exercise_route(windows, name, files, removed=None, submit=True):
@@ -439,6 +481,13 @@ def main():
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             failed = True
             record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+    procedure = 'CORDS-NATIVE-ATTACHMENT-005'
+    try:
+        publication_probe(members[0], sources[0])
+        record(procedure, 'pass', 'Verified Unicode and space basename, cancelled dialog, and rejected unwritable destination')
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        failed = True
+        record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
     return int(failed)
 
 
