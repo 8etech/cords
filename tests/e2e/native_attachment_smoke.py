@@ -140,13 +140,15 @@ def create_identity(window, name):
     window.activate()
     window.locate('Which account are you using?')
     window.click('Add new')
-    window.locate('Create a local identity')
-    window.click('Local account nickname')
+    _, heading = window.locate('Create a local identity')
+    # The picker focuses the nickname field when it opens. Its placeholder may
+    # have a caret through the first word, so use the observed form heading.
+    window.click_at(540, heading + 44)
     window.enter(name)
     password = secrets.token_urlsafe(28)
-    window.click('New password', '400x36+340+309')
+    window.click_at(540, heading + 92)
     window.enter(password, confidential=True)
-    window.click('Confirm new password')
+    window.click_at(540, heading + 140)
     window.enter(password, confidential=True)
     window.click('Create account')
     window.locate('Choose a conversation', timeout=45)
@@ -157,7 +159,8 @@ def connect(window, origin):
     window.locate('Choose a conversation')
     window.click_at(36, 686)
     window.locate('Connect to a Cords server')
-    window.click('https://community.example:4848')
+    x, y = window.locate('Verify and request admission')
+    window.click_at(x, y - 48)
     window.enter(origin)
     window.click('Verify and request admission')
 
@@ -242,7 +245,7 @@ def main():
             create_identity(window, name)
         connect(owner, connection['origin'])
         owner.locate('Claim this server')
-        owner.click('One-time server claim code')
+        owner.click_at(470, 383)
         owner.enter(connection.pop('claim'), confidential=True)
         owner.click('Claim server', '475x390+300+205')
         owner.locate('Text channels')
@@ -282,6 +285,11 @@ def main():
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             failed = True
             record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+            # Account setup has completed and the scenario is using only
+            # synthetic chat and local filenames from this point on.
+            for number, window in enumerate(windows):
+                window.activate()
+                (EVIDENCE / f'{channel}-diagnostic-{number}.png').write_bytes(window.capture())
     return int(failed)
 
 
