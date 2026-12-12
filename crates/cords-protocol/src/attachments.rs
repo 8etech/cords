@@ -52,7 +52,7 @@ pub struct AttachmentReferenceV1 {
 
 /// Authenticated by the enclosing message. On an MLS route the entire
 /// descriptor is inside the MLS ciphertext.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentDescriptorV1 {
     pub format: u16,

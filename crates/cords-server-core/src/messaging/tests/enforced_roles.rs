@@ -2132,6 +2132,11 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
                 )
                 .await?;
             assert!(owner.flush().await.is_err());
+            assert_eq!(
+                owner.attachment_drafts(route_id).await?,
+                vec![(staged, descriptor.filename.clone())],
+                "rejection in another route must leave the actual draft alone"
+            );
             member.sync_route(other_route).await?;
             assert!(
                 !member
@@ -2218,6 +2223,57 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
                 .is_err()
         );
         std::fs::write(chunk_path, chunk)?;
+        if route == &public {
+            for _ in 0..9 {
+                let staged = member
+                    .stage_attachment(
+                        route_id,
+                        marker.len() as u64,
+                        "rejected.txt".into(),
+                        "text/plain".into(),
+                        marker.as_slice(),
+                    )
+                    .await?;
+                let attachment = member.resume_attachment(staged).await?;
+                deny_channel(&service, route, Permission::SendMessages).await?;
+                let failed = member
+                    .stage_send_with_attachments(route, "rejected attachment", vec![attachment])
+                    .await?;
+                let failure = member
+                    .flush()
+                    .await
+                    .expect_err("send override must reject the message");
+                assert_eq!(
+                    failure
+                        .downcast_ref::<ApiFailure>()
+                        .map(|e| e.status.as_u16()),
+                    Some(403)
+                );
+                assert!(member.staged_attachment_ids().await?.is_empty());
+                assert_eq!(
+                    member
+                        .history_window(route, None, 30)
+                        .await?
+                        .outgoing
+                        .get(&failed),
+                    Some(&cords_client_core::client::OutgoingState::Rejected)
+                );
+                sqlx::query("UPDATE channel_access_policy SET overrides='{}' WHERE channel_id=$1")
+                    .bind(route)
+                    .execute(service.0.store.pool())
+                    .await?;
+                let _ = member.cancel_attachment(staged).await;
+            }
+            drop(member);
+            member = Client::open(
+                &root.path().join("member"),
+                &migrations,
+                Some(b"synthetic member attachment vault"),
+                Some(&ca),
+            )
+            .await?;
+            assert!(member.staged_attachment_ids().await?.is_empty());
+        }
         deny_channel(&service, route, Permission::ReadMessages).await?;
         assert!(
             member

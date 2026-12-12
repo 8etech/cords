@@ -13,7 +13,214 @@ struct StagedAttachment {
     descriptor: AttachmentDescriptorV1,
 }
 
+struct AttachmentTransport {
+    http: reqwest::Client,
+    origin: String,
+    server: String,
+    token: Zeroizing<String>,
+}
+
+impl AttachmentTransport {
+    fn request(&self, method: reqwest::Method, suffix: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(
+                method,
+                format!("{}/api/v1/attachments{suffix}", self.origin),
+            )
+            .bearer_auth(self.token.as_str())
+    }
+
+    fn binding(&self, manifest: &AttachmentManifestV1) -> Result<AttachmentBinding> {
+        attachment_binding(&self.server, manifest)
+    }
+}
+
+/// Authenticated transfer limited to previously validated draft objects.
+pub struct PreparedAttachmentUpload {
+    transport: AttachmentTransport,
+    store: SqliteStore,
+    stages: Vec<StagedAttachment>,
+}
+
+/// Authenticated download bound to an attachment in one cached message.
+pub struct PreparedAttachmentDownload {
+    transport: AttachmentTransport,
+    route: Uuid,
+    descriptor: AttachmentDescriptorV1,
+}
+
+impl std::fmt::Debug for PreparedAttachmentUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedAttachmentUpload")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PreparedAttachmentDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedAttachmentDownload")
+            .finish_non_exhaustive()
+    }
+}
+
 impl Client {
+    async fn attachment_transport(&mut self) -> Result<AttachmentTransport> {
+        self.require_attachment_support()?;
+        self.ensure_session().await?;
+        let session = self.durable.session.as_ref().context("not authenticated")?;
+        Ok(AttachmentTransport {
+            http: self.http.clone(),
+            origin: self.durable.origin.clone(),
+            server: self.durable.server_id.clone(),
+            token: Zeroizing::new(session.token.clone()),
+        })
+    }
+
+    /// Prepare a bounded upload without lending mutable account or MLS state.
+    ///
+    /// # Errors
+    /// Fails if any object is absent, owned by an outgoing record, or outside the route.
+    pub async fn prepare_attachment_upload(
+        &mut self,
+        route: Uuid,
+        objects: &[Uuid],
+    ) -> Result<PreparedAttachmentUpload> {
+        ensure!(
+            !objects.is_empty() && objects.len() <= 8,
+            "Choose one to eight attachments"
+        );
+        let transport = self.attachment_transport().await?;
+        let mut stages = Vec::with_capacity(objects.len());
+        for (index, object) in objects.iter().enumerate() {
+            ensure!(!objects[..index].contains(object), "Repeated attachment ID");
+            let stage = self.read_attachment_stage(*object, true).await?;
+            ensure!(
+                stage.manifest.upload.route_id == route,
+                "Attachment belongs to another draft"
+            );
+            stages.push(stage);
+        }
+        Ok(PreparedAttachmentUpload {
+            transport,
+            store: self.store.clone(),
+            stages,
+        })
+    }
+
+    /// Resolve an authenticated descriptor without lending mutable vault state to the transfer.
+    ///
+    /// # Errors
+    /// Fails if the session is unavailable or the message does not contain the requested attachment.
+    pub async fn prepare_attachment_download(
+        &mut self,
+        route: &str,
+        message: &str,
+        object: Uuid,
+    ) -> Result<PreparedAttachmentDownload> {
+        let message = self.cached_message(route, message).await?;
+        let descriptor = message
+            .attachments
+            .into_iter()
+            .find(|file| file.object_id == object)
+            .context("Attachment is unavailable on this message")?;
+        Ok(PreparedAttachmentDownload {
+            transport: self.attachment_transport().await?,
+            route: route.parse()?,
+            descriptor,
+        })
+    }
+
+    pub(super) async fn update_attachment_stages(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        server: &str,
+        route: &str,
+        message: &Message,
+        terminal: bool,
+    ) -> Result<()> {
+        for descriptor in &message.attachments {
+            let object = descriptor.object_id.to_string();
+            let Some(sealed): Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT sealed_metadata FROM attachment_staging WHERE server_id=?1 AND object_id=?2",
+            )
+            .bind(server)
+            .bind(&object)
+            .fetch_optional(&mut **tx)
+            .await? else {
+                continue;
+            };
+            let stage: StagedAttachment = serde_json::from_slice(&protection::open(
+                &self.key,
+                format!(
+                    "{}/attachment-stage/{server}/{object}/v1",
+                    self.installation
+                )
+                .as_bytes(),
+                &sealed,
+            )?)?;
+            if stage.manifest.upload.route_id.to_string() != route
+                || stage.descriptor != *descriptor
+            {
+                continue;
+            }
+            let query = if terminal {
+                "DELETE FROM attachment_staging WHERE server_id=?1 AND object_id=?2 AND owned=1"
+            } else {
+                "UPDATE attachment_staging SET owned=1 WHERE server_id=?1 AND object_id=?2"
+            };
+            sqlx::query(query)
+                .bind(server)
+                .bind(object)
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Clean stages stranded by older clients, using authenticated vault state.
+    pub(super) async fn reclaim_rejected_attachment_stages(&self) -> Result<()> {
+        let mut rejected = self
+            .durable
+            .outgoing
+            .iter()
+            .filter_map(|(key, state)| (*state == OutgoingState::Rejected).then_some(key))
+            .peekable();
+        if rejected.peek().is_none() {
+            return Ok(());
+        }
+        let owned: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM attachment_staging WHERE owned=1")
+                .fetch_one(self.store.pool())
+                .await?;
+        if owned == 0 {
+            return Ok(());
+        }
+        let mut tx = self.store.pool().begin().await?;
+        for key in rejected {
+            let Some((server, rest)) = key.split_once('/') else {
+                continue;
+            };
+            let Some((route, id)) = rest.split_once('/') else {
+                continue;
+            };
+            let Some(sealed): Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT sealed FROM message_cache WHERE server_id=?1 AND route_id=?2 AND message_id=?3",
+            )
+            .bind(server)
+            .bind(route)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await? else {
+                continue;
+            };
+            let message = self.open_cached_message(server, route, id, &sealed)?;
+            self.update_attachment_stages(&mut tx, server, route, &message, true)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Whether the active server advertised attachment support in pinned discovery.
     #[must_use]
     pub fn supports_attachments(&self) -> bool {
@@ -266,12 +473,25 @@ impl Client {
         object: Uuid,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<AttachmentDescriptorV1> {
-        let id = object.to_string();
+        let stage = self.read_attachment_stage(object, false).await?;
+        let transport = self.attachment_transport().await?;
+        transport
+            .resume_stage(&self.store, stage, &mut progress)
+            .await
+    }
+
+    async fn read_attachment_stage(
+        &self,
+        object: Uuid,
+        draft_only: bool,
+    ) -> Result<StagedAttachment> {
         let sealed: Vec<u8> = sqlx::query_scalar(
-            "SELECT sealed_metadata FROM attachment_staging WHERE server_id=?1 AND object_id=?2",
+            "SELECT sealed_metadata FROM attachment_staging
+             WHERE server_id=?1 AND object_id=?2 AND (?3=0 OR owned=0)",
         )
         .bind(&self.durable.server_id)
-        .bind(&id)
+        .bind(object.to_string())
+        .bind(draft_only)
         .fetch_one(self.store.pool())
         .await?;
         let stage: StagedAttachment = serde_json::from_slice(&protection::open(
@@ -279,37 +499,11 @@ impl Client {
             self.staging_context(object).as_bytes(),
             &sealed,
         )?)?;
-        let manifest = self.reserve_attachment(&stage.manifest.upload).await?;
         ensure!(
-            manifest == stage.manifest && object == manifest.object_id,
+            stage.manifest.object_id == object,
             "attachment reservation changed"
         );
-        let layout = stage
-            .descriptor
-            .layout_for(manifest.upload.route_id, &manifest)
-            .context("invalid attachment stage")?;
-        let secrets = AttachmentSecrets {
-            key: Zeroizing::new(stage.descriptor.attachment_key),
-            stream_header: stage.descriptor.stream_header,
-        };
-        let mut verifier = AttachmentVerifier::new(
-            self.attachment_binding(&manifest)?,
-            layout,
-            &secrets,
-            stage.descriptor.ciphertext_hash,
-        );
-        progress(0, layout.chunk_count());
-        for index in 0..layout.chunk_count() {
-            let ciphertext: Vec<u8> = sqlx::query_scalar("SELECT ciphertext FROM attachment_staged_chunks WHERE server_id=?1 AND object_id=?2 AND chunk_index=?3")
-                .bind(&self.durable.server_id).bind(&id).bind(i64::try_from(index)?).fetch_one(self.store.pool()).await?;
-            verifier.open_next(&ciphertext)?;
-            self.submit_attachment_chunk(&manifest, index, ciphertext)
-                .await?;
-            progress(index + 1, layout.chunk_count());
-        }
-        verifier.finish()?;
-        self.seal_attachment(object).await?;
-        Ok(stage.descriptor)
+        Ok(stage)
     }
 
     /// Discard local staging. A remote reservation has its own expiry and cleanup.
@@ -351,53 +545,13 @@ impl Client {
         &mut self,
         route: Uuid,
         descriptor: &AttachmentDescriptorV1,
-        mut staging: impl Write,
-        mut progress: impl FnMut(u64, u64),
+        staging: impl Write,
+        progress: impl FnMut(u64, u64),
     ) -> Result<()> {
-        self.require_attachment_support()?;
-        self.ensure_session().await?;
-        let manifest: AttachmentManifestV1 = self
-            .get(&format!("/api/v1/attachments/{}", descriptor.object_id))
-            .await?;
-        let layout = descriptor
-            .layout_for(route, &manifest)
-            .context("attachment association mismatch")?;
-        let secrets = AttachmentSecrets {
-            key: Zeroizing::new(descriptor.attachment_key),
-            stream_header: descriptor.stream_header,
-        };
-        let mut verifier = AttachmentVerifier::new(
-            self.attachment_binding(&manifest)?,
-            layout,
-            &secrets,
-            descriptor.ciphertext_hash,
-        );
-        progress(0, layout.chunk_count());
-        for index in 0..layout.chunk_count() {
-            let expected = layout
-                .ciphertext_chunk_len(index)
-                .context("invalid chunk")?;
-            let mut response = self
-                .attachment_request(
-                    reqwest::Method::GET,
-                    &format!("/{}/{index}", manifest.object_id),
-                    None,
-                )
-                .await?;
-            let mut ciphertext = Vec::with_capacity(expected);
-            while let Some(part) = response.chunk().await? {
-                ensure!(
-                    part.len() <= expected - ciphertext.len(),
-                    "oversized attachment chunk"
-                );
-                ciphertext.extend_from_slice(&part);
-            }
-            staging.write_all(&verifier.open_next(&ciphertext)?)?;
-            progress(index + 1, layout.chunk_count());
-        }
-        verifier.finish()?;
-        staging.flush()?;
-        Ok(())
+        self.attachment_transport()
+            .await?
+            .download(route, descriptor, staging, progress)
+            .await
     }
 
     /// Read the protected descriptor from the active vault and verify the
@@ -439,18 +593,7 @@ impl Client {
     }
 
     fn attachment_binding(&self, manifest: &AttachmentManifestV1) -> Result<AttachmentBinding> {
-        ensure!(
-            manifest.upload.server_id == self.durable.server_id,
-            "attachment server binding mismatch"
-        );
-        Ok(AttachmentBinding {
-            server_id: decode(&self.durable.server_id)?
-                .try_into()
-                .ok()
-                .context("invalid server ID")?,
-            route_id: *manifest.upload.route_id.as_bytes(),
-            object_id: *manifest.object_id.as_bytes(),
-        })
+        attachment_binding(&self.durable.server_id, manifest)
     }
 
     async fn attachment_request(
@@ -475,5 +618,163 @@ impl Client {
                 .body(body);
         }
         Ok(request.send().await?.error_for_status()?)
+    }
+}
+
+fn attachment_binding(server: &str, manifest: &AttachmentManifestV1) -> Result<AttachmentBinding> {
+    ensure!(
+        manifest.upload.server_id == server,
+        "attachment server binding mismatch"
+    );
+    Ok(AttachmentBinding {
+        server_id: decode(server)?
+            .try_into()
+            .ok()
+            .context("invalid server ID")?,
+        route_id: *manifest.upload.route_id.as_bytes(),
+        object_id: *manifest.object_id.as_bytes(),
+    })
+}
+
+impl PreparedAttachmentDownload {
+    /// Verify the complete attachment into an unpublished local stream.
+    ///
+    /// # Errors
+    /// Fails if the session expires, access is lost, or the bytes cannot be verified.
+    pub async fn verify(self, staging: impl Write, progress: impl FnMut(u64, u64)) -> Result<()> {
+        self.transport
+            .download(self.route, &self.descriptor, staging, progress)
+            .await
+    }
+}
+
+impl PreparedAttachmentUpload {
+    /// Complete each upload and return the validated descriptors in draft order.
+    ///
+    /// # Errors
+    /// Fails if authorization changes or the encrypted staging cannot be verified.
+    pub async fn upload(
+        self,
+        mut progress: impl FnMut(usize, u64, u64),
+    ) -> Result<Vec<AttachmentDescriptorV1>> {
+        let mut attachments = Vec::with_capacity(self.stages.len());
+        for (index, stage) in self.stages.into_iter().enumerate() {
+            progress(index + 1, 0, 0);
+            attachments.push(
+                self.transport
+                    .resume_stage(&self.store, stage, &mut |done, total| {
+                        progress(index + 1, done, total);
+                    })
+                    .await?,
+            );
+        }
+        Ok(attachments)
+    }
+}
+
+impl AttachmentTransport {
+    async fn resume_stage(
+        &self,
+        store: &SqliteStore,
+        stage: StagedAttachment,
+        progress: &mut impl FnMut(u64, u64),
+    ) -> Result<AttachmentDescriptorV1> {
+        let manifest: AttachmentManifestV1 = Client::response(
+            self.request(reqwest::Method::POST, "")
+                .json(&stage.manifest.upload)
+                .send()
+                .await?,
+        )
+        .await?;
+        ensure!(manifest == stage.manifest, "attachment reservation changed");
+        let layout = stage
+            .descriptor
+            .layout_for(manifest.upload.route_id, &manifest)
+            .context("invalid attachment stage")?;
+        let secrets = AttachmentSecrets {
+            key: Zeroizing::new(stage.descriptor.attachment_key),
+            stream_header: stage.descriptor.stream_header,
+        };
+        let mut verifier = AttachmentVerifier::new(
+            self.binding(&manifest)?,
+            layout,
+            &secrets,
+            stage.descriptor.ciphertext_hash,
+        );
+        let id = manifest.object_id.to_string();
+        progress(0, layout.chunk_count());
+        for index in 0..layout.chunk_count() {
+            let ciphertext: Vec<u8> = sqlx::query_scalar("SELECT ciphertext FROM attachment_staged_chunks WHERE server_id=?1 AND object_id=?2 AND chunk_index=?3")
+                .bind(&self.server).bind(&id).bind(i64::try_from(index)?).fetch_one(store.pool()).await?;
+            verifier.open_next(&ciphertext)?;
+            self.request(reqwest::Method::PUT, &format!("/{id}/{index}"))
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(ciphertext)
+                .send()
+                .await?
+                .error_for_status()?;
+            progress(index + 1, layout.chunk_count());
+        }
+        verifier.finish()?;
+        self.request(reqwest::Method::POST, &format!("/{id}/finalize"))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(stage.descriptor)
+    }
+
+    async fn download(
+        &self,
+        route: Uuid,
+        descriptor: &AttachmentDescriptorV1,
+        mut staging: impl Write,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<()> {
+        let manifest: AttachmentManifestV1 = Client::response(
+            self.request(reqwest::Method::GET, &format!("/{}", descriptor.object_id))
+                .send()
+                .await?,
+        )
+        .await?;
+        let layout = descriptor
+            .layout_for(route, &manifest)
+            .context("attachment association mismatch")?;
+        let secrets = AttachmentSecrets {
+            key: Zeroizing::new(descriptor.attachment_key),
+            stream_header: descriptor.stream_header,
+        };
+        let mut verifier = AttachmentVerifier::new(
+            self.binding(&manifest)?,
+            layout,
+            &secrets,
+            descriptor.ciphertext_hash,
+        );
+        progress(0, layout.chunk_count());
+        for index in 0..layout.chunk_count() {
+            let expected = layout
+                .ciphertext_chunk_len(index)
+                .context("invalid chunk")?;
+            let mut response = self
+                .request(
+                    reqwest::Method::GET,
+                    &format!("/{}/{index}", manifest.object_id),
+                )
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut ciphertext = Vec::with_capacity(expected);
+            while let Some(part) = response.chunk().await? {
+                ensure!(
+                    part.len() <= expected - ciphertext.len(),
+                    "oversized attachment chunk"
+                );
+                ciphertext.extend_from_slice(&part);
+            }
+            staging.write_all(&verifier.open_next(&ciphertext)?)?;
+            progress(index + 1, layout.chunk_count());
+        }
+        verifier.finish()?;
+        staging.flush()?;
+        Ok(())
     }
 }

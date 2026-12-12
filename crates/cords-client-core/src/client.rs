@@ -612,6 +612,7 @@ impl Client {
             _lock: lock,
         };
         client.migrate_legacy_cache().await?;
+        client.reclaim_rejected_attachment_stages().await?;
         client.persist(&[], &[]).await?;
         Ok(client)
     }
@@ -985,18 +986,20 @@ impl Client {
             sqlx::query("INSERT INTO message_cache(server_id,route_id,message_id,sequence,sealed) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(server_id,route_id,message_id) DO UPDATE SET sequence=excluded.sequence,sealed=excluded.sealed")
                 .bind(&self.durable.server_id).bind(route).bind(&message.message_id).bind(i64::try_from(*sequence)?).bind(sealed).execute(&mut *tx).await?;
             if message.sender_device_id == self.identity.authorization.value.device_id {
-                let query = if *sequence == 0 {
-                    "UPDATE attachment_staging SET owned=1 WHERE server_id=?1 AND object_id=?2"
-                } else {
-                    "DELETE FROM attachment_staging WHERE server_id=?1 AND object_id=?2"
-                };
-                for descriptor in &message.attachments {
-                    sqlx::query(query)
-                        .bind(&self.durable.server_id)
-                        .bind(descriptor.object_id.to_string())
-                        .execute(&mut *tx)
-                        .await?;
-                }
+                let terminal = *sequence > 0
+                    || self
+                        .durable
+                        .outgoing
+                        .get(&self.outgoing_key(route, &message.message_id))
+                        == Some(&OutgoingState::Rejected);
+                self.update_attachment_stages(
+                    &mut tx,
+                    &self.durable.server_id,
+                    route,
+                    message,
+                    terminal,
+                )
+                .await?;
             }
         }
         for event in events {
@@ -1944,8 +1947,9 @@ impl Client {
                     .durable
                     .own_events
                     .get(&upload.event_id)
-                    .context("outgoing event is missing its local message")?;
-                let key = self.outgoing_key(&pending.route, message);
+                    .context("outgoing event is missing its local message")?
+                    .clone();
+                let key = self.outgoing_key(&pending.route, &message);
                 let first_attempt =
                     self.durable.outgoing.get(&key) == Some(&OutgoingState::Pending);
                 if first_attempt {
@@ -1956,7 +1960,7 @@ impl Client {
                         .insert(key.clone(), OutgoingState::Uncertain);
                     self.persist(&[], &[]).await?;
                 }
-                Some((upload, key, first_attempt))
+                Some((upload, key, message, first_attempt))
             } else {
                 None
             };
@@ -2005,11 +2009,15 @@ impl Client {
                         // A refusal stops replay. If a previous attempt had an
                         // unknown outcome, current access may prevent the relay
                         // from returning its earlier receipt.
-                        self.durable.pending = None;
-                        if let Some((_, key, true)) = application {
+                        if let Some((_, key, message_id, true)) = application {
+                            let message = self.cached_message(&pending.route, &message_id).await?;
+                            self.durable.pending = None;
                             self.durable.outgoing.insert(key, OutgoingState::Rejected);
+                            self.persist(&[(pending.route, 0, message)], &[]).await?;
+                        } else {
+                            self.durable.pending = None;
+                            self.persist(&[], &[]).await?;
                         }
-                        self.persist(&[], &[]).await?;
                     }
                     return Err(error);
                 }
@@ -2019,7 +2027,7 @@ impl Client {
             let mut followup = None;
             match pending.kind.as_str() {
                 "application" => {
-                    let (upload, _, _) = application.context("missing outgoing upload")?;
+                    let (upload, _, _, _) = application.context("missing outgoing upload")?;
                     let event = serde_json::from_value(value)?;
                     self.record_application_acceptance(&upload, &event, true)
                         .await?;
@@ -3757,6 +3765,44 @@ impl Client {
         crash_boundary("outbox_persisted", "application");
         Ok(message.message_id)
     }
+
+    /// Record a completed background upload in its original server scope.
+    ///
+    /// # Errors
+    /// Fails if the server is untracked, permission was lost, MLS changed, or durable recording failed.
+    pub async fn stage_uploaded_message(
+        &mut self,
+        server: &str,
+        route: &str,
+        body: &str,
+        attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
+    ) -> Result<()> {
+        if self.durable.server_id == server {
+            self.stage_send_with_attachments(route, body, attachments)
+                .await?;
+            return Ok(());
+        }
+        ensure!(
+            self.background_foreground.is_none(),
+            "server scope already active"
+        );
+        let target = self
+            .durable
+            .servers
+            .get(server)
+            .cloned()
+            .context("server not tracked")?;
+        let foreground = self.active_snapshot()?;
+        self.activate_snapshot(target)?;
+        self.background_foreground = Some(Box::new(foreground));
+        let result = self
+            .stage_send_with_attachments(route, body, attachments)
+            .await;
+        // The staged write retains foreground selection. Reload both snapshots
+        // before any other account command and after partial failures.
+        self.reload().await?;
+        result.map(|_| ())
+    }
     /// # Errors
     /// Returns an error on invalid trust or protocol state, unavailable transport, or failed authenticated storage. Reload durable state after a failed operation.
     pub async fn retry_last(&mut self) -> Result<RouteEvent> {
@@ -4176,6 +4222,16 @@ impl Client {
         .bind(message)
         .fetch_one(self.store.pool())
         .await?;
+        self.open_cached_message(server, route, message, &sealed)
+    }
+
+    fn open_cached_message(
+        &self,
+        server: &str,
+        route: &str,
+        message: &str,
+        sealed: &[u8],
+    ) -> Result<Message> {
         Ok(serde_json::from_slice(&protection::open(
             &self.key,
             format!(
@@ -4183,7 +4239,7 @@ impl Client {
                 self.installation, server
             )
             .as_bytes(),
-            &sealed,
+            sealed,
         )?)?)
     }
     /// # Errors

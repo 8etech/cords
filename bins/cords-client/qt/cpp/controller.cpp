@@ -83,8 +83,11 @@ void Controller::apply(const cords::Snapshot &s) {
         {"serverMuted", s.server_muted}, {"routeMuted", s.route_muted}, {"notificationStatus", m_notificationStatus}};
     m_state.insert("historyOlder", s.history_older);
     m_state.insert("recordedSubmission", QVariant::fromValue(s.recorded_submission));
+    m_state.insert("recordedAttachmentSubmission", QVariant::fromValue(s.recorded_attachment_submission));
     m_state.insert("supportsAttachments", s.supports_attachments);
     m_state.insert("transferId", s.transfer_id);
+    m_state.insert("transferRoute", qs(s.transfer_route));
+    m_state.insert("transferServer", qs(s.transfer_server));
     m_state.insert("transferKind", qs(s.transfer_kind));
     m_state.insert("transferFile", s.transfer_file);
     m_state.insert("transferFiles", s.transfer_files);

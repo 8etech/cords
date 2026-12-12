@@ -5,6 +5,7 @@ QtObject {
     property var entries: ({})
     property int revision: 0
     property var submission: null
+    property var attachmentSubmission: null
 
     function textFor(scope) {
         return entries[scope]?.text ?? "";
@@ -29,6 +30,26 @@ QtObject {
             return "";
         }
         submission = null;
+        if (entries[pending.scope]?.revision !== pending.revision)
+            return "";
+        delete entries[pending.scope];
+        return pending.scope;
+    }
+
+    function beginAttachment(scope, recorded) {
+        attachmentSubmission = { scope: scope, revision: entries[scope]?.revision, recorded: recorded };
+    }
+
+    function reconcileAttachment(recorded, busy, uploading) {
+        const pending = attachmentSubmission;
+        if (!pending)
+            return "";
+        if (recorded === pending.recorded) {
+            if (!busy && !uploading)
+                attachmentSubmission = null;
+            return "";
+        }
+        attachmentSubmission = null;
         if (entries[pending.scope]?.revision !== pending.revision)
             return "";
         delete entries[pending.scope];

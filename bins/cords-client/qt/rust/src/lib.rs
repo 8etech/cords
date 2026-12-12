@@ -242,6 +242,7 @@ pub mod ffi {
     struct Snapshot {
         completed: u64,
         recorded_submission: u64,
+        recorded_attachment_submission: u64,
         unlocked: bool,
         legacy: bool,
         account: String,
@@ -282,6 +283,8 @@ pub mod ffi {
         attachment_drafts: Vec<AttachmentRow>,
         supports_attachments: bool,
         transfer_id: u32,
+        transfer_route: String,
+        transfer_server: String,
         transfer_kind: String,
         transfer_file: u32,
         transfer_files: u32,

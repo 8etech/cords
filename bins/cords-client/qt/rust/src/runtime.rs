@@ -19,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use zeroize::Zeroizing;
 
 // Intentionally no Debug: commands may own transient passwords/bootstrap codes.
@@ -164,19 +164,34 @@ impl TransferSignal {
             self.wakeup.notified().await;
         }
     }
+
+    fn cancelled(&self, id: u32) -> bool {
+        self.cancelled.load(Ordering::Acquire) == id
+    }
 }
 
-fn publish_transfer(
-    output: &Mutex<Option<ffi::Snapshot>>,
-    view: &mut ffi::Snapshot,
+enum AttachmentCompletion {
+    Upload(AttachmentUpload),
+    Download {
+        account: String,
+        destination: PathBuf,
+        staging: tempfile::NamedTempFile,
+    },
+}
+
+struct AttachmentUpload {
+    scope: Scope,
+    route: String,
+    body: String,
+    attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TransferProgress {
+    id: u32,
+    file: u32,
     done: u64,
     total: u64,
-) {
-    view.transfer_done = done;
-    view.transfer_total = total;
-    if let Ok(mut slot) = output.lock() {
-        *slot = Some(view.clone());
-    }
 }
 
 pub(super) fn default_preferences() -> ffi::Preferences {
@@ -235,6 +250,7 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
     ffi::Snapshot {
         completed: 0,
         recorded_submission: 0,
+        recorded_attachment_submission: 0,
         unlocked: false,
         legacy: false,
         account: String::new(),
@@ -275,6 +291,8 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         attachment_drafts: Vec::new(),
         supports_attachments: false,
         transfer_id: 0,
+        transfer_route: String::new(),
+        transfer_server: String::new(),
         transfer_kind: String::new(),
         transfer_file: 0,
         transfer_files: 0,
@@ -327,6 +345,8 @@ pub(super) struct Worker {
     lock: Arc<LockSignal>,
     transfers: Arc<TransferSignal>,
     transfer_serial: u32,
+    transfer_progress: watch::Sender<TransferProgress>,
+    transfer_jobs: tokio::task::JoinSet<Result<AttachmentCompletion>>,
     environment: Arc<Environment>,
     alerts: Arc<Mutex<VecDeque<ffi::Alert>>>,
     classifier: Classifier,
@@ -372,6 +392,7 @@ impl Worker {
                 return;
             }
         };
+        let (transfer_progress, mut progress) = watch::channel(TransferProgress::default());
         let mut worker = Self {
             registry,
             client: None,
@@ -389,6 +410,8 @@ impl Worker {
             lock: lock.clone(),
             transfers,
             transfer_serial: 0,
+            transfer_progress,
+            transfer_jobs: tokio::task::JoinSet::new(),
             environment,
             alerts,
             classifier: Classifier::default(),
@@ -422,6 +445,24 @@ impl Worker {
                 biased;
                 () = lock.wait() => {
                     worker.priority_close(&lock, &mut input).await;
+                }
+                result = worker.transfer_jobs.join_next(), if !worker.transfer_jobs.is_empty() => {
+                    if let Some(result) = result {
+                        tokio::select! {
+                            biased;
+                            () = lock.wait() => worker.priority_close(&lock, &mut input).await,
+                            () = worker.finish_attachment_transfer(result) => {}
+                        }
+                    }
+                }
+                Ok(()) = progress.changed() => {
+                    let progress = *progress.borrow_and_update();
+                    if worker.view.transfer_id == progress.id {
+                        worker.view.transfer_file = progress.file;
+                        worker.view.transfer_done = progress.done;
+                        worker.view.transfer_total = progress.total;
+                        worker.publish();
+                    }
                 }
                 command = input.recv() => {
                     let Some(envelope) = command else { break };
@@ -505,7 +546,9 @@ impl Worker {
             self.priority_close(lock, input).await;
             return;
         };
-        self.view.transfer_id = 0;
+        if self.transfer_jobs.is_empty() {
+            self.view.transfer_id = 0;
+        }
         let result = match result {
             Ok(()) => self.save_navigation().await,
             Err(error) => Err(error),
@@ -529,6 +572,81 @@ impl Worker {
             self.view.error = format!("Refresh failed: {error:#}");
         }
         self.view.completed = self.view.completed.wrapping_add(1);
+        self.publish();
+    }
+
+    async fn finish_attachment_transfer(
+        &mut self,
+        result: Result<Result<AttachmentCompletion>, tokio::task::JoinError>,
+    ) {
+        let id = self.view.transfer_id;
+        let outcome = async {
+            let completion = result??;
+            ensure!(
+                !self.transfers.cancelled(id),
+                "Attachment transfer cancelled"
+            );
+            match completion {
+                AttachmentCompletion::Upload(upload) => {
+                    ensure!(
+                        self.view.account == upload.scope.account,
+                        "Attachment upload belongs to another account"
+                    );
+                    self.client
+                        .as_mut()
+                        .context("Account locked")?
+                        .stage_uploaded_message(
+                            &upload.scope.server,
+                            &upload.route,
+                            &upload.body,
+                            upload.attachments,
+                        )
+                        .await?;
+                    self.view.recorded_attachment_submission =
+                        self.view.recorded_attachment_submission.wrapping_add(1);
+                    self.view.notice = "Attachment message queued".into();
+                }
+                AttachmentCompletion::Download {
+                    account,
+                    destination,
+                    staging,
+                } => {
+                    ensure!(
+                        self.view.account == account
+                            && self.client.is_some()
+                            && !self.view.revoked
+                            && !self.view.burned,
+                        "Account cannot publish this download"
+                    );
+                    staging.persist_noclobber(&destination).map_err(|error| {
+                        if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                            anyhow::anyhow!("A file already exists at the selected destination")
+                        } else {
+                            anyhow::anyhow!(
+                                "Could not save the verified attachment: {}",
+                                error.error.kind()
+                            )
+                        }
+                    })?;
+                    self.view.notice = "Attachment saved".into();
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        self.view.transfer_id = 0;
+        if let Err(error) = outcome {
+            self.view.error = format!("{error:#}");
+            if let Some(client) = self.client.as_mut()
+                && let Err(reload) = client.reload().await
+            {
+                self.close(false).await;
+                self.view.error = format!("Storage recovery failed; account locked: {reload:#}");
+            }
+        }
+        if let Err(error) = self.refresh().await {
+            self.view.error = format!("Refresh failed: {error:#}");
+        }
         self.publish();
     }
 
@@ -849,6 +967,7 @@ impl Worker {
         Ok(())
     }
     async fn close(&mut self, sign_out: bool) {
+        self.transfer_jobs.shutdown().await;
         let mut failure = None;
         if let Some(mut client) = self.client.take() {
             if sign_out {
@@ -1207,6 +1326,12 @@ impl Worker {
             }
             Command::RemoveAttachment(route, object) => {
                 ensure!(
+                    self.transfer_jobs.is_empty()
+                        || self.view.transfer_route != route
+                        || self.view.transfer_server != self.view.server,
+                    "Cancel the upload before removing an attachment from this draft"
+                );
+                ensure!(
                     route == self.view.route,
                     "Channel changed before removing the attachment"
                 );
@@ -1230,46 +1355,48 @@ impl Worker {
                     route == self.view.route,
                     "Channel changed before send; review the current conversation"
                 );
-                if objects.is_empty() {
-                    client.stage_send(&route, &body).await?;
-                } else {
-                    let drafts = client.attachment_drafts(route.parse()?).await?;
+                if !objects.is_empty() {
+                    ensure!(
+                        self.transfer_jobs.is_empty(),
+                        "Another attachment transfer is active"
+                    );
                     let objects = objects
                         .iter()
                         .map(|object| object.parse())
                         .collect::<Result<Vec<_>, _>>()?;
-                    ensure!(
-                        objects.len() <= 8
-                            && objects
-                                .iter()
-                                .all(|object| drafts.iter().any(|draft| draft.0 == *object)),
-                        "An attachment is no longer in this draft"
-                    );
-                    self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
-                    let transfer_id = self.transfer_serial;
-                    self.view.transfer_id = transfer_id;
-                    self.view.transfer_kind = "Uploading attachments".into();
-                    self.view.transfer_files = u32::try_from(objects.len())?;
-                    let mut attachments = Vec::with_capacity(objects.len());
-                    for (index, object) in objects.into_iter().enumerate() {
-                        self.view.transfer_file = u32::try_from(index + 1)?;
-                        publish_transfer(&self.output, &mut self.view, 0, 0);
-                        let upload =
-                            client.resume_attachment_with_progress(object, |done, total| {
-                                publish_transfer(&self.output, &mut self.view, done, total);
-                            });
-                        attachments.push(tokio::select! {
-                            biased;
-                            () = self.transfers.wait(transfer_id) => anyhow::bail!("Upload cancelled. Send again to retry your attachment draft."),
-                            result = upload => result?,
-                        });
-                    }
-                    self.view.transfer_id = 0;
-                    publish_transfer(&self.output, &mut self.view, 0, 0);
-                    client
-                        .stage_send_with_attachments(&route, &body, attachments)
+                    let upload = client
+                        .prepare_attachment_upload(route.parse()?, &objects)
                         .await?;
+                    self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
+                    let id = self.transfer_serial;
+                    let scope = Scope {
+                        account: self.view.account.clone(),
+                        server: self.view.server.clone(),
+                    };
+                    self.view.transfer_id = id;
+                    self.view.transfer_kind = "Uploading attachments".into();
+                    self.view.transfer_route.clone_from(&route);
+                    self.view.transfer_server.clone_from(&scope.server);
+                    self.view.transfer_file = 1;
+                    self.view.transfer_files = u32::try_from(objects.len())?;
+                    self.view.transfer_done = 0;
+                    self.view.transfer_total = 0;
+                    let progress = self.transfer_progress.clone();
+                    let cancel = self.transfers.clone();
+                    self.transfer_jobs.spawn(async move {
+                        let upload = upload.upload(|file, done, total| {
+                            progress.send_replace(TransferProgress { id, file: file as u32, done, total });
+                        });
+                        let attachments = tokio::select! {
+                            biased;
+                            () = cancel.wait(id) => anyhow::bail!("Upload cancelled. Send again to retry your attachment draft."),
+                            result = upload => result?,
+                        };
+                        Ok(AttachmentCompletion::Upload(AttachmentUpload { scope, route, body, attachments }))
+                    });
+                    return Ok(());
                 }
+                client.stage_send(&route, &body).await?;
                 self.view.recorded_submission = self.view.recorded_submission.wrapping_add(1);
                 self.history_end = None;
                 self.history_limit = 100;
@@ -1286,60 +1413,54 @@ impl Worker {
             }
             Command::SaveAttachment(route, message, object, destination) => {
                 ensure!(
+                    self.transfer_jobs.is_empty(),
+                    "Another attachment transfer is active"
+                );
+                ensure!(
                     route == self.view.route,
                     "Channel changed before saving the attachment"
                 );
-                let destination = std::path::Path::new(&destination);
+                let destination = PathBuf::from(destination);
                 ensure!(
                     destination.is_absolute() && destination.file_name().is_some(),
                     "Choose a local destination file"
                 );
-                let directory = destination
-                    .parent()
-                    .context("Missing destination directory")?;
-                ensure!(
-                    !destination.try_exists()?,
-                    "A file already exists at the selected destination"
-                );
-                let mut private = tempfile::tempfile_in(directory)?;
+                let download = client
+                    .prepare_attachment_download(&route, &message, object.parse()?)
+                    .await?;
                 self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
-                let transfer_id = self.transfer_serial;
-                self.view.transfer_id = transfer_id;
+                let id = self.transfer_serial;
+                let account = self.view.account.clone();
+                self.view.transfer_id = id;
                 self.view.transfer_kind = "Downloading attachment".into();
+                self.view.transfer_route = route;
+                self.view.transfer_server.clone_from(&self.view.server);
                 self.view.transfer_file = 1;
                 self.view.transfer_files = 1;
-                publish_transfer(&self.output, &mut self.view, 0, 0);
-                let download = client.download_message_attachment_with_progress(
-                    &route,
-                    &message,
-                    object.parse()?,
-                    &mut private,
-                    |done, total| publish_transfer(&self.output, &mut self.view, done, total),
-                );
-                tokio::select! {
-                    biased;
-                    () = self.transfers.wait(transfer_id) => anyhow::bail!("Download cancelled. Choose Save to retry."),
-                    result = download => result?,
-                }
-                self.view.transfer_id = 0;
-                publish_transfer(&self.output, &mut self.view, 0, 0);
-                std::io::Seek::rewind(&mut private)?;
-                let mut staging = tempfile::Builder::new()
-                    .prefix(".cords-download-")
-                    .tempfile_in(directory)?;
-                std::io::copy(&mut private, staging.as_file_mut())?;
-                staging.as_file().sync_all()?;
-                staging.persist_noclobber(destination).map_err(|error| {
-                    if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                        anyhow::anyhow!("A file already exists at the selected destination")
-                    } else {
-                        anyhow::anyhow!(
-                            "Could not save the verified attachment: {}",
-                            error.error.kind()
-                        )
+                self.view.transfer_done = 0;
+                self.view.transfer_total = 0;
+                let progress = self.transfer_progress.clone();
+                let cancel = self.transfers.clone();
+                self.transfer_jobs.spawn(async move {
+                    let directory = destination.parent().context("Choose a destination directory")?;
+                    ensure!(!destination.try_exists()?, "A file already exists at the selected destination");
+                    let mut private = tempfile::tempfile_in(directory)
+                        .context("Cannot open private staging in the selected folder")?;
+                    let verification = download.verify(&mut private, |done, total| {
+                        progress.send_replace(TransferProgress { id, file: 1, done, total });
+                    });
+                    tokio::select! {
+                        biased;
+                        () = cancel.wait(id) => anyhow::bail!("Download cancelled. Choose Save to retry."),
+                        result = verification => result?,
                     }
-                })?;
-                self.view.notice = "Attachment saved".into();
+                    std::io::Seek::rewind(&mut private)?;
+                    let mut staging = tempfile::Builder::new().prefix(".cords-download-").tempfile_in(directory)
+                        .context("Cannot prepare publication in the selected folder")?;
+                    std::io::copy(&mut private, staging.as_file_mut())?;
+                    staging.as_file().sync_all()?;
+                    Ok(AttachmentCompletion::Download { account, destination, staging })
+                });
             }
             Command::Sync => {
                 let result = client.synchronize().await?;

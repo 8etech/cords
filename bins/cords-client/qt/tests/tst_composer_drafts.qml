@@ -42,4 +42,24 @@ TestCase {
         const unlockedAgain = createTemporaryObject(factory, this)
         compare(unlockedAgain.textFor("alpha/two"), "")
     }
+
+    function test_attachment_and_text_receipts_are_independent() {
+        drafts.edit("alpha/one", "with attachment")
+        drafts.beginAttachment("alpha/one", 0)
+        compare(drafts.reconcileAttachment(0, false, true), "")
+        drafts.edit("alpha/two", "unrelated text")
+        drafts.begin("alpha/two", 0)
+        compare(drafts.reconcile(1, true), "alpha/two")
+        compare(drafts.textFor("alpha/one"), "with attachment")
+        drafts.edit("alpha/one", "next draft")
+        compare(drafts.reconcileAttachment(1, false, false), "")
+        compare(drafts.textFor("alpha/one"), "next draft")
+
+        drafts.beginAttachment("alpha/one", 1)
+        compare(drafts.reconcileAttachment(1, false, false), "")
+        compare(drafts.textFor("alpha/one"), "next draft")
+        drafts.beginAttachment("alpha/one", 1)
+        compare(drafts.reconcileAttachment(2, false, false), "alpha/one")
+        compare(drafts.textFor("alpha/one"), "")
+    }
 }

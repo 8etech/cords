@@ -61,6 +61,9 @@ Item {
     readonly property bool wide: width >= 1120
     readonly property string route: desktop.state.route || ""
     readonly property var attachmentDrafts: desktop.state.attachmentDrafts || []
+    readonly property bool uploading: !!desktop.state.transferId && desktop.state.transferKind === "Uploading attachments"
+    readonly property bool uploadingThisDraft: uploading && desktop.state.transferServer === desktop.state.server
+        && desktop.state.transferRoute === route
     readonly property bool settingsOpen: showSettings || showAdmin
     FileDialog {
         id: chooseAttachmentFiles
@@ -128,7 +131,10 @@ Item {
         function onStateChanged() {
             shell.selectCurrentChannel();
             shell.restoreDraft();
-            if (drafts.reconcile(shell.desktop.state.recordedSubmission, shell.desktop.busy) === shell.editingScope)
+            const textScope = drafts.reconcile(shell.desktop.state.recordedSubmission, shell.desktop.busy);
+            const attachmentScope = drafts.reconcileAttachment(shell.desktop.state.recordedAttachmentSubmission,
+                                                              shell.desktop.busy, shell.uploading);
+            if (shell.editingScope && (textScope === shell.editingScope || attachmentScope === shell.editingScope))
                 composer.clear();
         }
         function onNotificationsRequested() {
@@ -893,7 +899,7 @@ Item {
                                 objectName: "removeAttachment"
                                 text: "Remove"
                                 help: "Remove " + attachmentDraft.modelData.name + " from this draft"
-                                enabled: !shell.desktop.busy
+                                enabled: !shell.desktop.busy && !shell.uploadingThisDraft
                                 onClicked: shell.desktop.removeAttachment(shell.route, attachmentDraft.modelData.id)
                             }
                         }
@@ -963,16 +969,19 @@ Item {
                                 text: "Send message"
                                 quiet: true
                                 Layout.alignment: Qt.AlignBottom
-                                enabled: composer.enabled && !!shell.desktop.state.connected && !shell.desktop.busy && (composer.text.trim().length > 0 || shell.attachmentDrafts.length > 0)
+                                enabled: composer.enabled && !!shell.desktop.state.connected && !shell.desktop.busy &&
+                                    (shell.attachmentDrafts.length > 0 ? !shell.desktop.state.transferId : composer.text.trim().length > 0)
                                 help: shell.composerRestriction || (!shell.desktop.state.connected ? "Reconnect to send this draft" : "Send message (Enter)")
                                 onClicked: {
                                     if (!enabled)
                                         return;
-                                    drafts.begin(shell.editingScope, shell.desktop.state.recordedSubmission);
-                                    if (shell.attachmentDrafts.length)
+                                    if (shell.attachmentDrafts.length) {
+                                        drafts.beginAttachment(shell.editingScope, shell.desktop.state.recordedAttachmentSubmission);
                                         shell.desktop.sendWithAttachments(shell.route, composer.text, shell.attachmentDrafts.map(file => file.id));
-                                    else
+                                    } else {
+                                        drafts.begin(shell.editingScope, shell.desktop.state.recordedSubmission);
                                         shell.desktop.sendMessage(shell.route, composer.text);
+                                    }
                                 }
                             }
                         }

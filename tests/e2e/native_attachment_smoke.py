@@ -17,6 +17,7 @@ HOME = Path.home()
 DESKTOP = HOME / 'cords-desktop'
 EVIDENCE = HOME / 'native-attachment'
 DESTINATIONS = HOME / 'Cordstest'
+FIXTURES = HOME / 'Cordsfixtures'
 
 
 def execute(*args, data=None):
@@ -205,6 +206,9 @@ def select_channel(window, name, administrator=False):
 def choose_file(window, name):
     window.click('Attach files')
     window.dialog('Choose attachments')
+    window.click('Home')
+    window.click(FIXTURES.name, times=2)
+    window.locate(FIXTURES.name)
     window.click(name, times=2)
     window.locate(name, '730x240+325+500')
 
@@ -240,7 +244,8 @@ def save_file(window, name, destination):
             window.click('Save')
             window.locate('Attachment saved')
         finally:
-            execute('sudo', '-n', 'kill', '-INT', '--', '-' + str(trace.pid))
+            if trace.poll() is None:
+                execute('sudo', '-n', 'kill', '-INT', '--', '-' + str(trace.pid))
             _, calls = trace.communicate(timeout=8)
             with trace_file.open('a', encoding='utf-8') as output:
                 output.write(f'Expected destination: {destination}\n')
@@ -290,6 +295,7 @@ def main():
     transfers_only = start == ['--transfers-only'] or use_existing_channels or use_existing_public
     EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission or resume_approval or transfers_only)
     DESTINATIONS.mkdir(mode=0o700, exist_ok=True)
+    FIXTURES.mkdir(mode=0o700, exist_ok=True)
     connection = json.load(sys.stdin)
     env = execute('bash', '-c', 'set -a; source "$HOME/cords-desktop/control.env"; env -0')
     values = dict(pair.split('=', 1) for pair in env.decode().split('\0') if '=' in pair)
@@ -340,7 +346,7 @@ def main():
             record(inapplicable, 'unavailable', 'Three-account native setup did not complete')
         return 1
 
-    sources = [HOME / name for name in ('fixture-cobalt.txt', 'fixture-amber.txt', 'fixture-removed.txt')]
+    sources = [FIXTURES / name for name in ('fixture-cobalt.txt', 'fixture-amber.txt', 'fixture-removed.txt')]
     for source in sources:
         source.write_bytes((f'Cords synthetic marker {source.name}\n'.encode()) * 15000)
     failed = False
