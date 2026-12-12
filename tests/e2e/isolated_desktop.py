@@ -86,6 +86,10 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
         results.record('CORDS-REMEDIATION-DESKTOP-SETUP', 'pass',
                        f'{3 if three_accounts else 2} packaged clients launched on private guest X11')
         if attachment_smoke:
+            with (run / 'native-environment.txt').open('w', encoding='utf-8') as environment:
+                vm.ssh('uname -srm; cat /etc/os-release; sha256sum ~/cords-package/bin/Cords; '
+                       'dpkg-query -W xvfb openbox xdotool tesseract-ocr imagemagick',
+                       stdout=environment, timeout=15)
             script = Path(__file__).with_name('native_attachment_smoke.py')
             command([*scp, script, f'testuser@{vm.ip}:{script.name}'], timeout=30)
             try:
@@ -108,6 +112,9 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                     for line in result_path.read_text().splitlines():
                         item = json.loads(line)
                         results.record(item['procedure'], item['state'], item['detail'])
+                else:
+                    results.record('CORDS-NATIVE-ATTACHMENT-DRIVER', 'error',
+                                   'The guest did not preserve any native procedure results')
                 vm.ssh('touch ~/cords-desktop/stop')
         desktop.wait(timeout=960)
         results.record('CORDS-REMEDIATION-DESKTOP-EXIT', 'pass' if desktop.returncode == 0 else 'error',

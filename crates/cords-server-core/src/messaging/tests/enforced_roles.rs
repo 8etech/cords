@@ -2104,7 +2104,11 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
             vec![(staged, descriptor.filename.clone())],
             "a staged draft survives reopening the vault"
         );
-        let sibling = if route == &public { &encrypted } else { &public };
+        let sibling = if route == &public {
+            &encrypted
+        } else {
+            &public
+        };
         assert!(owner.attachment_drafts(sibling.parse()?).await?.is_empty());
         assert_eq!(
             owner.resume_attachment(staged).await?.ciphertext_hash,
