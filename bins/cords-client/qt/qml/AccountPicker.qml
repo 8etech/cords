@@ -124,7 +124,7 @@ Pane {
                 Layout.preferredHeight: Math.max(28, picker.height * 0.10)
             }
             CordsLabel {
-                text: "Who's playing today?"
+                text: "Which account are you using?"
                 font.pixelSize: picker.width < 800 ? 28 : 34
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignHCenter
