@@ -35,6 +35,101 @@ impl AttachmentTransport {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reopening_reclaims_only_definitive_rejections_after_interrupted_cleanup() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+        let password = b"synthetic attachment reclamation vault";
+        let mut client = Client::open(directory.path(), &migrations, Some(password), None).await?;
+        client.durable.server_id = "synthetic-server".into();
+        let route = Uuid::now_v7();
+        let mut retained = Vec::new();
+        for state in [
+            OutgoingState::Rejected,
+            OutgoingState::Pending,
+            OutgoingState::Uncertain,
+        ] {
+            let object = Uuid::now_v7();
+            let descriptor = AttachmentDescriptorV1 {
+                format: ATTACHMENT_FORMAT_V1,
+                server_id: client.durable.server_id.clone(),
+                object_id: object,
+                ciphertext_len: 17,
+                ciphertext_hash: [0; 32],
+                plaintext_len: 0,
+                filename: "synthetic.txt".into(),
+                media_type: "text/plain".into(),
+                stream_header: [0; 16],
+                attachment_key: [0; 32],
+            };
+            let stage = StagedAttachment {
+                manifest: AttachmentManifestV1 {
+                    object_id: object,
+                    upload: AttachmentUploadV1 {
+                        format: ATTACHMENT_FORMAT_V1,
+                        server_id: client.durable.server_id.clone(),
+                        route_id: route,
+                        upload_id: Uuid::now_v7(),
+                        ciphertext_len: 17,
+                    },
+                },
+                descriptor: descriptor.clone(),
+            };
+            let sealed = protection::seal(
+                &client.key,
+                client.staging_context(object).as_bytes(),
+                &Zeroizing::new(serde_json::to_vec(&stage)?),
+            )?;
+            sqlx::query("INSERT INTO attachment_staging(server_id,object_id,sealed_metadata) VALUES (?1,?2,?3)")
+                .bind(&client.durable.server_id).bind(object.to_string()).bind(sealed)
+                .execute(client.store.pool()).await?;
+            let message = Message {
+                schema_version: 1,
+                message_id: id(),
+                sender_account_id: client.status().account_id,
+                sender_device_id: client.status().device_id,
+                client_timestamp: now()?,
+                event_kind: "message.create".into(),
+                body: "synthetic outgoing".into(),
+                attachments: vec![descriptor],
+            };
+            client
+                .persist(&[(route.to_string(), 0, message.clone())], &[])
+                .await?;
+            let key = client.outgoing_key(&route.to_string(), &message.message_id);
+            client.durable.outgoing.insert(key, state);
+            if state != OutgoingState::Rejected {
+                retained.push(object);
+            }
+        }
+        // The older transaction committed the rejected state without deleting
+        // the staging row. Simulate also interrupting the recovery transaction.
+        client.persist(&[], &[]).await?;
+        sqlx::query(
+            "CREATE TRIGGER interrupt_reclamation BEFORE DELETE ON attachment_staging
+                     BEGIN SELECT RAISE(ABORT,'injected reclamation failure'); END",
+        )
+        .execute(client.store.pool())
+        .await?;
+        assert!(client.reclaim_rejected_attachment_stages().await.is_err());
+        assert_eq!(client.staged_attachment_ids().await?.len(), 3);
+        sqlx::query("DROP TRIGGER interrupt_reclamation")
+            .execute(client.store.pool())
+            .await?;
+        client.shutdown().await;
+        let client = Client::open(directory.path(), &migrations, Some(password), None).await?;
+        assert_eq!(client.staged_attachment_ids().await?, retained);
+        assert!(client.attachment_drafts(route).await?.is_empty());
+        assert_eq!(client.history(&route.to_string()).await?.len(), 3);
+        Ok(())
+    }
+}
+
 /// Authenticated transfer limited to previously validated draft objects.
 pub struct PreparedAttachmentUpload {
     transport: AttachmentTransport,

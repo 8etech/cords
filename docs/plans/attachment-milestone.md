@@ -67,6 +67,24 @@ authorization and disclosure model.
   Release evidence must include server boundary, cryptographic and packaged
   native results. Track execution in the acceptance reports.
 
+### Local draft ownership
+
+| State | Required local behavior |
+|---|---|
+| Unsubmitted draft | Keep sealed ciphertext in the originating vault, server and channel until the user removes it or submits it. Removal discards the stage and requests reservation cancellation. An unreachable reservation expires at the server. |
+| Cancelled transfer before handoff | Keep the draft. A user retry checks current authorization and can replay the original immutable ciphertext. |
+| Pending or uncertain outgoing message | Keep stage ownership with the durable outgoing record. Reconcile the original envelope and idempotency key. A later refusal alone does not prove an earlier ambiguous attempt failed. |
+| Accepted | Reclaim the local stage when the relay receipt is recorded. Preserve the sealed transcript. |
+| Definitively rejected | Reclaim encrypted staging atomically with the rejection. Preserve the failed transcript. To try the content again, select the original file for a new submission under current policy and MLS state. |
+| Older vault reopening | Reclaim owned stages whose authenticated outgoing state is already definitively rejected. Preserve all unrelated drafts and ambiguous operations. |
+
+The desktop account lane remains the single owner of MLS and the outbox.
+An active attachment transport uses an authenticated snapshot of its
+originating server. A transfer finishing after navigation hands back a
+typed result to the account lane. Closing a vault cancels and drains that
+transfer before releasing the vault. The desktop admits one active upload
+or download per account worker.
+
 ## Channel lifecycle boundary
 
 Accepted ADR 0006 specifies immutable channel IDs and confidentiality, durable
