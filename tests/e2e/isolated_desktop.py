@@ -151,6 +151,9 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                 vm.stop_collect()
         finally:
             server.close()
+            if attachment_smoke:
+                for key in server.ca.parent.glob('*.key'):
+                    key.unlink()
     return 2 if any(case['state'] in ('error', 'fail') for case in results.cases) else 0
 
 

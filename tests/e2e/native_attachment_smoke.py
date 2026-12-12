@@ -239,7 +239,8 @@ def main():
     start = sys.argv[1:]
     resume_admission = start == ['--resume-admission']
     resume_approval = start == ['--resume-approval']
-    EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission or resume_approval)
+    transfers_only = start == ['--transfers-only']
+    EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission or resume_approval or transfers_only)
     connection = json.load(sys.stdin)
     env = execute('bash', '-c', 'set -a; source "$HOME/cords-desktop/control.env"; env -0')
     values = dict(pair.split('=', 1) for pair in env.decode().split('\0') if '=' in pair)
@@ -250,7 +251,7 @@ def main():
     procedure = 'CORDS-NATIVE-ATTACHMENT-001'
     try:
         owner.activate()
-        if not resume_approval:
+        if not resume_approval and not transfers_only:
             if resume_admission:
                 owner.key('Escape')
             else:
@@ -272,17 +273,18 @@ def main():
             owner.click_at(180, 68)
             owner.click('Server settings')
             owner.click('Requests', '205x535+0+96')
-        owner.locate('Membership requests')
-        for label in ('2 requests loaded', '1 request loaded'):
-            _, heading = owner.locate(label)
-            owner.click_at(296, heading + 90)
-        owner.click('Close', '215x70+860+30')
-        for member in members:
-            member.activate()
-            member.locate('Choose a conversation', timeout=55)
-        record(procedure, 'pass', 'Three independent vaults created and admitted through the packaged GUI')
-        owner.activate()
-        (EVIDENCE / 'owner-after-admission.png').write_bytes(owner.capture())
+        if not transfers_only:
+            owner.locate('Membership requests')
+            for label in ('2 requests loaded', '1 request loaded'):
+                _, heading = owner.locate(label)
+                owner.click_at(296, heading + 90)
+            owner.click('Close', '215x70+860+30')
+            for member in members:
+                member.activate()
+                member.locate('Choose a conversation', timeout=55)
+            record(procedure, 'pass', 'Three independent vaults created and admitted through the packaged GUI')
+            owner.activate()
+            (EVIDENCE / 'owner-after-admission.png').write_bytes(owner.capture())
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
         for inapplicable in ('CORDS-NATIVE-ATTACHMENT-002', 'CORDS-NATIVE-ATTACHMENT-003'):
@@ -309,6 +311,7 @@ def main():
             for number, window in enumerate(windows):
                 window.activate()
                 (EVIDENCE / f'{channel}-diagnostic-{number}.png').write_bytes(window.capture())
+                window.key('Escape')
     return int(failed)
 
 
