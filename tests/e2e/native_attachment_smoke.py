@@ -241,7 +241,7 @@ def enroll_mls_devices(windows, channel):
 def choose_file(window, name):
     window.click('Attach files')
     window.dialog('Choose attachments')
-    window.click('Home')
+    window.click('Home', region='125x46+20+82')
     window.click(FIXTURES.name, region='410x315+157+88', times=2)
     window.click(name, times=2)
     window.locate(name, '730x240+325+500')
@@ -252,7 +252,7 @@ def save_file(window, name, destination):
     window.dialog('Save attachment')
     # Qt's Linux fallback dialog presents a filename field and uses the same
     # save contract as a platform dialog supplied by a desktop environment.
-    window.click('Home')
+    window.click('Home', region='125x46+20+82')
     window.click(DESTINATIONS.name, region='410x315+157+88', times=2)
     window.locate(DESTINATIONS.name, region='445x65+120+10')
     x, y = window.locate('File name')
