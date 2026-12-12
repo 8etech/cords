@@ -60,10 +60,15 @@ bash tests/e2e/run-packaged-attachment.sh "$candidate_dir" "$source_revision" "$
 ```
 
 The runner uses one dedicated guest with a private X11 display and three
-separate account vaults, keeping the host's testing footprint bounded.
+separate account vaults. The guest uses 1,536 MiB of memory and one virtual
+CPU. The package build uses two build jobs. The native and wire runners
+take the suite lock so they do not provision concurrently.
 Synthetic credentials are sent through stdin after checking the expected
 process, active window and input focus. No vault or credential files are
 collected. The published screenshots are drawn from synthetic sessions.
+All four native run receipts confirm teardown. The retained text files
+were checked for private-key markers, raw claim codes, and database URLs
+with credentials.
 
 The packaged client rendered “Which account are you using?” both offscreen
 and in its X11 window. The Linux build passed all four Qt test groups.
@@ -83,6 +88,14 @@ Build and renderer receipts are under
 
 The server executable is byte-identical to the one used by the preceding
 authenticated gate. The updated native client requires its own evidence.
+
+The PostgreSQL/TLS run `cords-e2e-20261212-003728-8d9169` passed all 15
+procedures at the packaged source revision. Attachment procedure 005
+reopened the staging vault, checked route-scoped drafts, and verified that
+the durable outgoing record took ownership before relay submission. The
+test executable checksum, PostgreSQL image digest, result files and teardown
+receipt are under
+`/opt/agent/artifacts/cords/cords-e2e-20261212-003728-8d9169/`.
 
 The first X11 run, `cords-e2e-20261212-001547-cae441`, launched three
 packaged client processes and captured the account picker. The automation
@@ -105,7 +118,8 @@ attachment procedure remained blocked at setup in that run.
 
 Run `cords-e2e-20261212-002849-d1c27b` used Ubuntu 24.04.5 LTS in one
 disposable guest, with three packaged client processes, independent vaults,
-and a private X11 display. The launcher used test suite revision
+and a private X11 display. Qt used its fallback file dialog in this guest.
+The launcher used test suite revision
 `a7e10b46b9dcc12e3d48b10143e43c647434013f`. The diagnostic continuations
 reused the same guest and package. The directory under
 `/opt/agent/artifacts/cords/cords-e2e-20261212-002849-d1c27b/` preserves the
@@ -133,7 +147,7 @@ path in the synthetic fixture when investigating the discrepancy.
 | Scope | Verdict |
 |---|---|
 | Attachment protocol and cryptography | PASS for the exercised protocol and crypto cases |
-| Authenticated server-side transfer pipeline | PASS in the preceding exact server executable gate |
+| Authenticated server-side transfer pipeline | PASS in the exact-revision PostgreSQL/TLS retest and the preceding process-loss gate |
 | Mixed-version negotiation | PASS in the preceding executable compatibility matrix |
 | Cross-server isolation | PASS in independent HTTPS and PostgreSQL fixtures |
 | Attachment authorization | PASS for the exercised wire controls |
@@ -141,8 +155,30 @@ path in the synthetic fixture when investigating the discrepancy.
 | Native Qt attachment workflows | FAIL for the current workflow gate. Verified native upload and draft removal passed. Local retrieval and concurrent navigation remain open. |
 | Packaged Linux attachment acceptance | FAIL for the complete gate. The required byte-for-byte recipient evidence is missing. |
 | Linux outgoing lifecycle regression | NOT TESTED through the current packaged GUI. Prior component acceptance remains scoped to its reported revision. |
-| Linux channel authorization regression | PASS for the authenticated TLS procedures in the preceding gate. Packaged native checks for this candidate remain NOT TESTED. |
+| Linux channel authorization regression | PASS for the ten exact-revision authenticated TLS procedures. Packaged native checks for this candidate remain NOT TESTED. |
 | Overall production readiness | BLOCKED. Attachment checkpoint §13, the v0.5 roadmap gate, and independent Windows and macOS native acceptance remain open. |
 
 `CORDS-DEF-LAUNCHER-001` remains an independent historical issue. The
 recorded launcher runs here exited cleanly.
+
+## Coverage
+
+- **Implementation completeness.** Native selection, draft staging and
+  removal, durable handoff, per-chunk progress, upload and download
+  cancellation, retry and private staging are present. Concurrent
+  navigation and staging reclamation remain open. The save discrepancy
+  requires further investigation.
+- **Procedure coverage.** The executable smoke procedure covers ordinary
+  admission, channel creation, draft removal, multi-file send and byte
+  comparison in both channel modes. Authenticated procedures cover
+  negotiation, isolation, authorization, and quota. The native runbook
+  still needs automated fault injection around active transfers.
+- **Execution coverage.** Three setup runs and the fourth packaged run
+  exercised Linux X11 with synthetic accounts. The final run reached
+  public and MLS submission. The Qt groups, targeted Rust tests, and all
+  15 PostgreSQL/TLS procedures ran separately from packaged interaction.
+- **Verified requirements.** Package identity, the account picker, admission,
+  native staging, removal, recipient presentation for public attachments,
+  and both sender-side submissions have current evidence. The two recipient
+  byte comparisons, controlled cancellation, transfer recovery, and platform
+  gates stay open.
