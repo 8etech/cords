@@ -120,7 +120,7 @@ def record(procedure, state, detail):
 def create_identity(window, name):
     window.activate()
     window.locate('Which account are you using?')
-    window.click('Add identity')
+    window.click('Add new')
     window.locate('Create a local identity')
     window.click('Local account nickname')
     window.enter(name)
@@ -218,6 +218,9 @@ def main():
     owner, *members = windows
     procedure = 'CORDS-NATIVE-ATTACHMENT-001'
     try:
+        owner.activate()
+        owner.locate('Which account are you using?')
+        (EVIDENCE / 'account-picker.png').write_bytes(owner.capture())
         for window, name in zip(windows, ('Owner', 'Alpha', 'Bravo'), strict=True):
             create_identity(window, name)
         connect(owner, connection['origin'])

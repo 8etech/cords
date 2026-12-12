@@ -120,7 +120,7 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
             desktop.wait(timeout=15)
         try:
             if vm is not None:
-                if vm.ip:
+                if vm.ip and not attachment_smoke:
                     diagnostics = run / 'private-desktop-logs'
                     diagnostics.mkdir(exist_ok=True, mode=0o700)
                     scp = ['scp', *vm.ssh_argv('')[1:-2]]
