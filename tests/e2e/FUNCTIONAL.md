@@ -150,4 +150,24 @@ Preserve the suite receipts and the structured per-procedure verdict.
 Packaged interaction, independent network interruption and additional
 authorization cases have separate acceptance gates.
 
+### Packaged Linux attachment dialogs
+
+Build both archives from a single recorded source revision. The [packaged
+attachment runner](run-packaged-attachment.sh) verifies both SHA-256 sums,
+deploys the verified server binary, and opens three packaged clients with
+separate vaults on the disposable Ubuntu desktop.
+
+| ID | Procedure and expected result |
+|---|---|
+| `CORDS-NATIVE-ATTACHMENT-001` | Create three identities, claim the server, request admission and approve both requests using the packaged GUI. Require both member windows to connect. |
+| `CORDS-NATIVE-ATTACHMENT-002` | Create a public channel. Stage three synthetic files, remove one before handoff, and send the other two together. Both member vaults save each file through the Qt dialog. Compare the expected and saved hashes. |
+| `CORDS-NATIVE-ATTACHMENT-003` | Create the default MLS channel. Wait for both member devices to gain secure access. Send an attachment with the native composer, save it from both member vaults, and compare hashes. |
+| `CORDS-DEF-ATTACH-NAV-001` | Start a transfer large enough to show progress. Attempt to open another channel and submit a separate message before the transfer completes. The expected behavior is continued transfer and independent navigation and messaging. |
+
+Use the runner's `--diagnose-seconds` option to preserve a failed synthetic
+session briefly for interactive diagnosis. Smoke results cover only the
+listed native workflow and must be combined with the authenticated transfer,
+authorization, cancellation, restart and outgoing lifecycle procedures before
+assessing the complete attachment milestone.
+
 For `CORDS-FUNC-GUI-006`, open a saved role's Manage Members pane, switch to Channels, then return to Roles & permissions. The role catalog should reopen with the editor closed and without an invalid-role request. If the role has unsaved edits, canceling the discard prompt should keep the editor open.
