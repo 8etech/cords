@@ -160,6 +160,7 @@ def create_identity(window, name):
     window.click_at(540, heading + 92)
     window.key('Return')
     window.locate('Choose a conversation', timeout=45)
+    return password
 
 
 def connect(window, origin):
@@ -489,6 +490,68 @@ def filesystem_edge_cases(windows, fixture):
     return int(failed)
 
 
+def native_outgoing_rejection(windows, password):
+    owner, member, _ = windows
+    channel = 'outgoingcontrol'
+    marker = 'Rejected outgoing marker'
+    create_channel(owner, channel, True)
+    select_channel(owner, channel, administrator=True)
+    owner.click_at(180, 68)
+    owner.click('Server settings')
+    owner.click('Channels', '205x535+0+96')
+    owner.click('Load channel permissions')
+    owner.locate('Channel role overrides')
+    owner.click('$admin', '740x65+244+260')
+    owner.click('$default')
+    _, send_row = owner.locate('Send messages', '170x345+235+225')
+    owner.click_at(420, send_row)
+    owner.key('End')
+    owner.key('Return')
+    owner.click_at(352, send_row + 41)
+    time.sleep(2)
+
+    select_channel(member, channel)
+    member.click_at(550, member.geometry(member.main)[1] - 62)
+    member.enter(marker)
+    member.key('Return')
+    member.locate(marker)
+    member.locate('Send failed', timeout=30)
+    member.locate('Message #outgoingcontrol', '555x68+445+665')
+    (EVIDENCE / 'outgoing-rejected.png').write_bytes(member.capture())
+
+    owner.activate()
+    owner.click('Restore inheritance')
+    owner.key('Escape')
+    select_channel(member, channel)
+    member.click_at(550, member.geometry(member.main)[1] - 62)
+    member.enter('Ordinary send after permission restoration')
+    member.key('Return')
+    select_channel(owner, channel, administrator=True)
+    owner.locate('Ordinary send after permission restoration', timeout=35)
+
+    (DESKTOP / 'restart-member').touch()
+    member.activate()
+    member.key('Alt+F4')
+    deadline = time.monotonic() + 35
+    new_pid = member.pid
+    while time.monotonic() < deadline:
+        new_pid = execute('bash', '-c', 'source "$HOME/cords-desktop/control.env"; printf %s "$MEMBER_PID"').decode()
+        if new_pid != member.pid:
+            break
+        time.sleep(0.3)
+    if new_pid == member.pid:
+        raise RuntimeError('The packaged member process did not restart')
+    restarted = Window(new_pid)
+    restarted.locate('Which account are you using?')
+    restarted.click('Alpha')
+    restarted.locate('Log in')
+    restarted.enter(password, confidential=True)
+    restarted.key('Return')
+    restarted.locate(marker, timeout=50)
+    restarted.locate('Send failed')
+    (EVIDENCE / 'outgoing-rejected-after-restart.png').write_bytes(restarted.capture())
+
+
 def main():
     execute('systemd-detect-virt', '--quiet', '--vm')
     if not (DESKTOP / 'control.env').stat().st_uid == os.getuid():
@@ -512,6 +575,7 @@ def main():
         os.environ[name] = values[name]
     windows = [Window(values[name]) for name in ('OWNER_PID', 'MEMBER_PID', 'BRAVO_PID')]
     owner, *members = windows
+    passwords = {}
     procedure = 'CORDS-NATIVE-ATTACHMENT-001'
     try:
         owner.activate()
@@ -522,7 +586,7 @@ def main():
                 owner.locate('Which account are you using?')
                 (EVIDENCE / 'account-picker.png').write_bytes(owner.capture())
                 for window, name in zip(windows, ('Owner', 'Alpha', 'Bravo'), strict=True):
-                    create_identity(window, name)
+                    passwords[name] = create_identity(window, name)
             connect(owner, connection['origin'])
             owner.locate('Claim this server')
             owner.click('One-time server claim code')
@@ -559,7 +623,15 @@ def main():
     for source in sources:
         source.write_bytes((f'Cords synthetic marker {source.name}\n'.encode()) * 15000)
     if connection.get('save_edges'):
-        return filesystem_edge_cases(windows, sources[0])
+        failed = filesystem_edge_cases(windows, sources[0])
+        procedure = 'CORDS-NATIVE-OUTGOING-005'
+        try:
+            native_outgoing_rejection(windows, passwords['Alpha'])
+            record(procedure, 'pass', 'Verified rejected send, cleared composer, restoration, and failed row after packaged restart')
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            failed = True
+            record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+        return int(failed)
     failed = False
     routes = (
         ('CORDS-NATIVE-ATTACHMENT-002', 'public-files', True, sources[:2], sources[2]),

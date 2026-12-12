@@ -165,6 +165,10 @@ separate vaults on the disposable Ubuntu desktop.
 | `CORDS-NATIVE-ATTACHMENT-004` | Enable the runner's `--attachment-delay` fixture option. Cancel an upload with visible progress, retry from its retained draft, then navigate to a control channel and send text while the retry is active. Require that the recipient observes the text and the attachment eventually appears in its original conversation. |
 | `CORDS-NATIVE-ATTACHMENT-005` | In the disposable Linux Qt fallback dialog, verify a Unicode basename containing spaces and compare byte count and SHA-256. Cancel a separate dialog and attempt to save into a run-owned unwritable directory. Require those paths to remain absent. |
 | `CORDS-NATIVE-ATTACHMENT-006` | With the fixture delay, cancel a download while progress is visible. Require the destination not to exist. Retry explicitly and compare the resulting file's byte count and SHA-256. |
+| `CORDS-NATIVE-ATTACHMENT-007` | With `--save-edges`, select Home and Downloads independently. Verify both destination paths and both file digests. |
+| `CORDS-NATIVE-ATTACHMENT-008` | Select a run-owned pre-existing file. If Qt requests confirmation, confirm the attempt and require the application to refuse publication. Verify the original synthetic sentinel remains intact. |
+| `CORDS-NATIVE-ATTACHMENT-009` | Remove a run-owned empty destination directory after selecting it in the dialog. Require failure and no published file. |
+| `CORDS-NATIVE-ATTACHMENT-010` | Mount a 128 KiB temporary filesystem in the disposable guest and save a larger fixture there. Require an insufficient-space error and an absent destination. Unmount the filesystem before teardown. |
 | `CORDS-DEF-ATTACH-NAV-001` | Start a transfer large enough to show progress. Attempt to open another channel and submit a separate message before the transfer completes. The expected behavior is continued transfer and independent navigation and messaging. |
 
 Use the runner's `--diagnose-seconds` option to preserve a failed synthetic
