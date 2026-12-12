@@ -36,4 +36,34 @@ for receipt, files in (
     receipt.write_text(json.dumps(dict(source_revision=revision, test_suite_revision=suite_revision,
                                        artifacts=artifacts), indent=2) + '\n')
 RECEIPTS
-python3 "$suite/isolated_desktop.py" "$client" "$candidate/source" --server-binary "$binary" --attachment-smoke
+transcript=$(mktemp)
+trap 'rm -f -- "$transcript"' EXIT
+set +e
+python3 "$suite/isolated_desktop.py" "$client" "$candidate/source" --server-binary "$binary" --attachment-smoke |
+    tee "$transcript"
+status=${PIPESTATUS[0]}
+set -e
+run=$(sed -n 's,^RUN=\(/mnt/1tb-disk/cords-e2e/runs/cords-e2e-[a-z0-9-]*\)$,\1,p' "$transcript")
+if [[ -n "$run" && -d "$run" ]]; then
+    evidence="/opt/agent/artifacts/cords/${run##*/}"
+    install -d -m 700 "$evidence"
+    for file in results.json events.jsonl junit.xml native-environment.txt deployment.json; do
+        [[ ! -f "$run/$file" ]] || install -m 600 "$run/$file" "$evidence/$file"
+    done
+    for file in "$run"/cords-e2e-*-desktop.json; do
+        [[ ! -f "$file" ]] || install -m 600 "$file" "$evidence/guest.json"
+    done
+    if [[ -d "$run/native-attachment" ]]; then
+        install -d -m 700 "$evidence/native-attachment"
+        for file in "$run"/native-attachment/*; do
+            case "${file##*/}" in
+                *.png|native-results.jsonl|verified-downloads.jsonl)
+                    install -m 600 "$file" "$evidence/native-attachment/${file##*/}" ;;
+            esac
+        done
+    fi
+    install -m 600 "$candidate/source.tar.gz.sha256" "$evidence/source.tar.gz.sha256"
+    install -m 600 "$candidate/client/build-receipt.json" "$evidence/client-build-receipt.json"
+    install -m 600 "$candidate/build-receipt.json" "$evidence/server-build-receipt.json"
+fi
+exit "$status"
