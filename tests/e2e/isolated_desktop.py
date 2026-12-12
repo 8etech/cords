@@ -67,7 +67,7 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                'libx11-xcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 '
                'libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxkbcommon-x11-0 '
                'libegl1 libgl1 libopengl0 libwayland-client0 libwayland-egl1 libvulkan1'
-               + (' tesseract-ocr-eng' if attachment_smoke else ''), timeout=600)
+               + (' tesseract-ocr tesseract-ocr-eng' if attachment_smoke else ''), timeout=600)
         scp = ['scp', *vm.ssh_argv('')[1:-2]]
         for item, name in ((package, 'client.tar.gz'), (server.ca, 'cords-ca.crt'),
                            (Path(__file__).with_name('isolated-desktop.sh'), 'isolated-desktop.sh'),
@@ -92,9 +92,13 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                 command(vm.ssh_argv(f'python3 ~/{script.name}'),
                         input=json.dumps(dict(origin=server.origin, claim=server.claim_code())),
                         timeout=650, stdout=subprocess.DEVNULL)
-            except subprocess.SubprocessError:
+            except subprocess.TimeoutExpired:
                 results.record('CORDS-NATIVE-ATTACHMENT-DRIVER', 'error',
                                'Native procedure interrupted. See recorded results.')
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1:
+                    results.record('CORDS-NATIVE-ATTACHMENT-DRIVER', 'error',
+                                   f'Native procedure exit {error.returncode}')
             finally:
                 evidence = run / 'native-attachment'
                 evidence.mkdir(mode=0o700)

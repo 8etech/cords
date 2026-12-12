@@ -878,12 +878,13 @@ Item {
                     Repeater {
                         model: shell.attachmentDrafts
                         delegate: RowLayout {
+                            id: attachmentDraft
                             required property var modelData
                             Layout.fillWidth: true
                             Layout.leftMargin: 16
                             Layout.rightMargin: 16
                             CordsLabel {
-                                text: modelData.name
+                                text: attachmentDraft.modelData.name
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
@@ -891,9 +892,9 @@ Item {
                             CordsButton {
                                 objectName: "removeAttachment"
                                 text: "Remove"
-                                help: "Remove " + modelData.name + " from this draft"
+                                help: "Remove " + attachmentDraft.modelData.name + " from this draft"
                                 enabled: !shell.desktop.busy
-                                onClicked: shell.desktop.removeAttachment(shell.route, modelData.id)
+                                onClicked: shell.desktop.removeAttachment(shell.route, attachmentDraft.modelData.id)
                             }
                         }
                     }
