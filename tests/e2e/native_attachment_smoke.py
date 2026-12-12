@@ -1,0 +1,268 @@
+"""Exercise the packaged Cords client on a dedicated private X11 VM."""
+
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import time
+
+
+HOME = Path.home()
+DESKTOP = HOME / 'cords-desktop'
+EVIDENCE = HOME / 'native-attachment'
+
+
+def execute(*args, data=None):
+    return subprocess.run([str(arg) for arg in args], input=data, check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+
+def normalize(text):
+    return re.sub('[^a-z0-9]', '', text.lower())
+
+
+class Window:
+    def __init__(self, pid):
+        self.pid = pid
+        windows = self.xdo('search', '--onlyvisible', '--pid', pid).split()
+        self.main = max(windows, key=lambda window: self.geometry(window)[0])
+        self.activate()
+
+    def xdo(self, *args, data=None):
+        return execute('xdotool', *args, data=data).decode().strip()
+
+    def geometry(self, window):
+        geometry = dict(line.split('=', 1) for line in
+                        self.xdo('getwindowgeometry', '--shell', window).splitlines())
+        return int(geometry['WIDTH']), int(geometry['HEIGHT'])
+
+    def activate(self):
+        self.xdo('windowactivate', '--sync', self.main)
+
+    def active(self):
+        window = self.xdo('getactivewindow')
+        if self.xdo('getwindowpid', window) != self.pid:
+            raise RuntimeError('Active window does not belong to the expected packaged client')
+        return window
+
+    def capture(self):
+        return execute('import', '-window', self.active(), 'png:-')
+
+    def locate(self, label, region=None, timeout=20):
+        query = normalize(label)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            screenshot = self.capture()
+            crop = ('-crop', region, '+repage') if region else ()
+            processed = execute('convert', 'png:-', *crop, '-colorspace', 'gray',
+                                '-resize', '160%', 'png:-', data=screenshot)
+            tsv = execute('tesseract', 'stdin', 'stdout', '--psm', '11', 'tsv',
+                          data=processed).decode()
+            lines = {}
+            for word in csv.DictReader(io.StringIO(tsv), delimiter='\t'):
+                if word['level'] == '5' and normalize(word['text']):
+                    line = tuple(word[name] for name in ('block_num', 'par_num', 'line_num'))
+                    lines.setdefault(line, []).append(word)
+            for words in lines.values():
+                for start in range(len(words)):
+                    for end_word in range(start, len(words)):
+                        found = normalize(''.join(word['text'] for word in words[start:end_word + 1]))
+                        if found == query:
+                            first, last = words[start], words[end_word]
+                            x = (int(first['left']) + int(last['left']) + int(last['width'])) / 3.2
+                            y = (int(first['top']) + int(first['height']) / 2) / 1.6
+                            if region:
+                                _, left, top = region.split('+')
+                                x += int(left)
+                                y += int(top)
+                            return round(x), round(y)
+                        if not query.startswith(found):
+                            break
+            time.sleep(0.3)
+        raise RuntimeError('Visible control or message was not found: ' + label)
+
+    def point(self, x, y):
+        self.xdo('mousemove', '--window', self.active(), x, y)
+
+    def click(self, label, region=None, times=1):
+        self.point(*self.locate(label, region=region))
+        self.xdo('click', '--repeat', times, '1')
+
+    def click_at(self, x, y):
+        self.point(x, y)
+        self.xdo('click', '1')
+
+    def key(self, key):
+        self.active()
+        self.xdo('key', '--clearmodifiers', key)
+
+    def enter(self, value, confidential=False):
+        active = self.active()
+        data = value.encode('utf-8')
+        if confidential:
+            execute('bash', HOME / 'isolated-desktop-input.sh', DESKTOP, self.pid, active,
+                    data=data)
+        else:
+            self.xdo('type', '--clearmodifiers', '--file', '-', data=data)
+
+
+def record(procedure, state, detail):
+    with (EVIDENCE / 'native-results.jsonl').open('a', encoding='utf-8') as output:
+        output.write(json.dumps(dict(procedure=procedure, state=state, detail=detail)) + '\n')
+
+
+def create_identity(window, name):
+    window.activate()
+    window.locate('Which account are you using?')
+    window.click('Add identity')
+    window.locate('Create a local identity')
+    window.click('Local account nickname')
+    window.enter(name)
+    password = secrets.token_urlsafe(28)
+    window.click('New password', '400x36+340+309')
+    window.enter(password, confidential=True)
+    window.click('Confirm new password')
+    window.enter(password, confidential=True)
+    window.click('Create account')
+    window.locate('Choose a conversation', timeout=45)
+
+
+def connect(window, origin):
+    window.activate()
+    window.locate('Choose a conversation')
+    window.click_at(36, 686)
+    window.locate('Connect to a Cords server')
+    window.click('https://community.example:4848')
+    window.enter(origin)
+    window.click('Verify and request admission')
+
+
+def create_channel(owner, name, public):
+    owner.activate()
+    _, y = owner.locate('Text channels', '230x280+78+42')
+    owner.click_at(307, y)
+    owner.locate('Create channel')
+    owner.click('Channel name')
+    owner.enter(name)
+    if public:
+        owner.click('Public: messages readable by the server')
+    owner.click('Create', '480x335+300+203')
+    owner.locate(name, '230x480+78+160')
+
+
+def choose_file(window, name):
+    window.click('Attach files')
+    window.locate('Choose attachments')
+    window.click(name, times=2)
+    window.locate(name, '730x240+325+500')
+
+
+def save_file(window, name, destination):
+    window.click('Save ' + name)
+    window.locate('Save attachment')
+    # Qt's Linux fallback dialog presents a filename field and uses the same
+    # save contract as a platform dialog supplied by a desktop environment.
+    window.click('File name')
+    window.key('Tab')
+    window.key('ctrl+a')
+    window.enter(str(destination))
+    window.click('Save')
+    window.locate('Attachment saved')
+
+
+def exercise_route(windows, name, files, removed=None):
+    owner, *members = windows
+    owner.activate()
+    owner.click(name, '230x480+78+160')
+    if removed:
+        choose_file(owner, removed.name)
+        owner.click('Remove', '730x240+325+500')
+        owner.locate('Attach files')
+    for source in files:
+        choose_file(owner, source.name)
+    body = 'Packaged public transfer' if len(files) > 1 else 'Packaged encrypted transfer'
+    owner.click('Message')
+    owner.enter(body)
+    owner.key('Return')
+    owner.locate('Accepted by server', timeout=50)
+    for number, member in enumerate(members, 1):
+        member.activate()
+        member.click(name, '230x480+78+160')
+        member.locate(body, timeout=60)
+        for source in files:
+            destination = HOME / f'verified-{number}-{source.name}'
+            save_file(member, source.name, destination)
+            with source.open('rb') as expected, destination.open('rb') as observed:
+                if hashlib.file_digest(expected, 'sha256').digest() != hashlib.file_digest(observed, 'sha256').digest():
+                    raise RuntimeError('Downloaded bytes did not match the synthetic source')
+        (EVIDENCE / f'{name}-member-{number}.png').write_bytes(member.capture())
+
+
+def main():
+    execute('systemd-detect-virt', '--quiet', '--vm')
+    if not (DESKTOP / 'control.env').stat().st_uid == os.getuid():
+        raise RuntimeError('Private display metadata is not owned by the test user')
+    EVIDENCE.mkdir(mode=0o700)
+    connection = json.load(sys.stdin)
+    env = execute('bash', '-c', 'set -a; source "$HOME/cords-desktop/control.env"; env -0')
+    values = dict(pair.split('=', 1) for pair in env.decode().split('\0') if '=' in pair)
+    for name in ('DISPLAY', 'XAUTHORITY'):
+        os.environ[name] = values[name]
+    windows = [Window(values[name]) for name in ('OWNER_PID', 'MEMBER_PID', 'BRAVO_PID')]
+    owner, *members = windows
+    procedure = 'CORDS-NATIVE-ATTACHMENT-001'
+    try:
+        for window, name in zip(windows, ('Owner', 'Alpha', 'Bravo'), strict=True):
+            create_identity(window, name)
+        connect(owner, connection['origin'])
+        owner.locate('Claim this server')
+        owner.click('One-time server claim code')
+        owner.enter(connection.pop('claim'), confidential=True)
+        owner.click('Claim server', '475x390+300+205')
+        owner.locate('Text channels')
+        for member in members:
+            connect(member, connection['origin'])
+            member.locate('Waiting for administrator approval')
+        owner.activate()
+        owner.click_at(180, 68)
+        owner.click('Server settings')
+        owner.click('Requests', '205x535+0+96')
+        owner.locate('Membership requests')
+        owner.click('Approve', '500x375+242+245')
+        owner.click('Approve', '500x375+242+245')
+        owner.click('Close', '215x70+860+30')
+        for member in members:
+            member.activate()
+            member.locate('Choose a conversation', timeout=55)
+        record(procedure, 'pass', 'Three independent vaults created and admitted through the packaged GUI')
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+        return 1
+
+    sources = [HOME / name for name in ('fixture-cobalt.txt', 'fixture-amber.txt', 'fixture-removed.txt')]
+    for source in sources:
+        source.write_bytes((f'Cords synthetic marker {source.name}\n'.encode()) * 15000)
+    failed = False
+    for procedure, channel, public, files, removed in (
+        ('CORDS-NATIVE-ATTACHMENT-002', 'public-files', True, sources[:2], sources[2]),
+        ('CORDS-NATIVE-ATTACHMENT-003', 'secret-files', False, sources[:1], None),
+    ):
+        try:
+            create_channel(owner, channel, public)
+            exercise_route(windows, channel, files, removed)
+            record(procedure, 'pass', 'Both member vaults downloaded the submitted files with matching SHA-256')
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            failed = True
+            record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+    return int(failed)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    raise SystemExit(main())

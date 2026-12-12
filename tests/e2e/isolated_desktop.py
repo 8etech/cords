@@ -25,6 +25,8 @@ def main():
     parser.add_argument('server_source', type=Path)
     parser.add_argument('--server-binary', type=Path, help='Run-owned release binary listed in the server build receipt')
     parser.add_argument('--three-accounts', action='store_true', help='Launch a third packaged client with its own vault')
+    parser.add_argument('--attachment-smoke', action='store_true',
+                        help='Exercise packaged attachment dialogs on public and MLS channels')
     args = parser.parse_args()
     package, source = args.package.resolve(), args.server_source.resolve()
     if not all(path.is_relative_to(ROOT / 'runs') for path in (package, source)):
@@ -35,6 +37,8 @@ def main():
     if digest(package) != receipt['artifacts'][package.name]:
         parser.error('Client package does not match its build receipt')
     server_receipt = json.loads((source.parent / 'build-receipt.json').read_text())
+    if args.attachment_smoke and receipt['source_revision'] != server_receipt['source_revision']:
+        parser.error('Attachment acceptance requires packages from the same source revision')
     binary = args.server_binary.resolve() if args.server_binary else ROOT / 'cache/linux-target/release/cords-server'
     if args.server_binary and not binary.is_relative_to(source.parent):
         parser.error('Explicit server binary must stay in the verified server source run')
@@ -42,10 +46,11 @@ def main():
         parser.error('Cached server binary does not match the verified source run')
     with (ROOT / 'suite.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return exercise(package, source, binary, args.three_accounts)
+        return exercise(package, source, binary, args.three_accounts or args.attachment_smoke,
+                        args.attachment_smoke)
 
 
-def exercise(package, source, binary, three_accounts=False):
+def exercise(package, source, binary, three_accounts=False, attachment_smoke=False):
     prepare()
     run = new_run()
     results = Results(run)
@@ -61,7 +66,8 @@ def exercise(package, source, binary, three_accounts=False):
                '--no-install-recommends xvfb xauth openbox x11-utils xdotool imagemagick x11vnc '
                'libx11-xcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 '
                'libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxkbcommon-x11-0 '
-               'libegl1 libgl1 libopengl0 libwayland-client0 libwayland-egl1 libvulkan1', timeout=600)
+               'libegl1 libgl1 libopengl0 libwayland-client0 libwayland-egl1 libvulkan1'
+               + (' tesseract-ocr-eng' if attachment_smoke else ''), timeout=600)
         scp = ['scp', *vm.ssh_argv('')[1:-2]]
         for item, name in ((package, 'client.tar.gz'), (server.ca, 'cords-ca.crt'),
                            (Path(__file__).with_name('isolated-desktop.sh'), 'isolated-desktop.sh'),
@@ -79,6 +85,26 @@ def exercise(package, source, binary, three_accounts=False):
         (run / 'desktop-ready.json').write_text(json.dumps(dict(origin=server.origin, guest=vm.ip, package_sha256=package_hash)))
         results.record('CORDS-REMEDIATION-DESKTOP-SETUP', 'pass',
                        f'{3 if three_accounts else 2} packaged clients launched on private guest X11')
+        if attachment_smoke:
+            script = Path(__file__).with_name('native_attachment_smoke.py')
+            command([*scp, script, f'testuser@{vm.ip}:{script.name}'], timeout=30)
+            try:
+                command(vm.ssh_argv(f'python3 ~/{script.name}'),
+                        input=json.dumps(dict(origin=server.origin, claim=server.claim_code())),
+                        timeout=650, stdout=subprocess.DEVNULL)
+            except subprocess.SubprocessError:
+                results.record('CORDS-NATIVE-ATTACHMENT-DRIVER', 'error',
+                               'Native procedure interrupted. See recorded results.')
+            finally:
+                evidence = run / 'native-attachment'
+                evidence.mkdir(mode=0o700)
+                command([*scp, '-r', f'testuser@{vm.ip}:native-attachment/.', evidence], timeout=60)
+                result_path = evidence / 'native-results.jsonl'
+                if result_path.exists():
+                    for line in result_path.read_text().splitlines():
+                        item = json.loads(line)
+                        results.record(item['procedure'], item['state'], item['detail'])
+                vm.ssh('touch ~/cords-desktop/stop')
         desktop.wait(timeout=960)
         results.record('CORDS-REMEDIATION-DESKTOP-EXIT', 'pass' if desktop.returncode == 0 else 'error',
                        f'Desktop launcher exit {desktop.returncode}')
@@ -102,7 +128,7 @@ def exercise(package, source, binary, three_accounts=False):
                 vm.stop_collect()
         finally:
             server.close()
-    return 2 if any(case['state'] == 'error' for case in results.cases) else 0
+    return 2 if any(case['state'] in ('error', 'fail') for case in results.cases) else 0
 
 
 if __name__ == '__main__':

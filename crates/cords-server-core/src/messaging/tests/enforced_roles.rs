@@ -2100,6 +2100,13 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
         .await?;
         assert_eq!(owner.staged_attachment_ids().await?, vec![staged]);
         assert_eq!(
+            owner.attachment_drafts(route_id).await?,
+            vec![(staged, descriptor.filename.clone())],
+            "a staged draft survives reopening the vault"
+        );
+        let sibling = if route == &public { &encrypted } else { &public };
+        assert!(owner.attachment_drafts(sibling.parse()?).await?.is_empty());
+        assert_eq!(
             owner.resume_attachment(staged).await?.ciphertext_hash,
             descriptor.ciphertext_hash
         );
@@ -2163,6 +2170,11 @@ async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
         let sent = owner
             .stage_send_with_attachments(route, "file attached", vec![descriptor.clone()])
             .await?;
+        assert!(
+            owner.attachment_drafts(route_id).await?.is_empty(),
+            "a durable outgoing record takes ownership before the network submission"
+        );
+        assert_eq!(owner.staged_attachment_ids().await?, vec![staged]);
         let (delivery, cleanup) =
             tokio::join!(owner.flush(), super::super::attachments::collect(&service));
         cleanup?;
