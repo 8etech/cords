@@ -90,9 +90,10 @@ void Controller::apply(const cords::Snapshot &s) {
     m_state.insert("transferFiles", s.transfer_files);
     m_state.insert("transferDone", QVariant::fromValue(s.transfer_done));
     m_state.insert("transferTotal", QVariant::fromValue(s.transfer_total));
-    m_state.insert("attachmentDrafts", rows(s.attachment_drafts, [](const auto &file) -> QVariantMap {
-        return {{"id", qs(file.id)}, {"name", qs(file.name)}};
-    }));
+    QVariantList attachmentDrafts;
+    for (const auto &file : s.attachment_drafts)
+        attachmentDrafts.append(QVariantMap{{"id", qs(file.id)}, {"name", qs(file.name)}});
+    m_state.insert("attachmentDrafts", attachmentDrafts);
     m_state.insert("historyNewer", s.history_newer);
     m_state.insert("historyBrowsing", s.history_browsing);
     m_state.insert("historyLoaded", s.history_loaded);
