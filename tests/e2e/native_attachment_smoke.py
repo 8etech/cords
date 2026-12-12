@@ -162,11 +162,12 @@ def connect(window, origin):
     window.activate()
     window.locate('Choose a conversation')
     window.click_at(36, 686)
-    window.locate('Connect to a Cords server')
-    x, y = window.locate('Verify and request admission')
-    window.click_at(x, y - 48)
+    _, heading = window.locate('Connect to a Cords server')
+    window.click_at(460, heading + 174)
+    window.key('ctrl+a')
     window.enter(origin)
-    window.click('Verify and request admission')
+    window.key('Tab')
+    window.key('space')
 
 
 def create_channel(owner, name, public):
@@ -232,7 +233,8 @@ def main():
     execute('systemd-detect-virt', '--quiet', '--vm')
     if not (DESKTOP / 'control.env').stat().st_uid == os.getuid():
         raise RuntimeError('Private display metadata is not owned by the test user')
-    EVIDENCE.mkdir(mode=0o700)
+    resume_admission = sys.argv[1:] == ['--resume-admission']
+    EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission)
     connection = json.load(sys.stdin)
     env = execute('bash', '-c', 'set -a; source "$HOME/cords-desktop/control.env"; env -0')
     values = dict(pair.split('=', 1) for pair in env.decode().split('\0') if '=' in pair)
@@ -243,15 +245,19 @@ def main():
     procedure = 'CORDS-NATIVE-ATTACHMENT-001'
     try:
         owner.activate()
-        owner.locate('Which account are you using?')
-        (EVIDENCE / 'account-picker.png').write_bytes(owner.capture())
-        for window, name in zip(windows, ('Owner', 'Alpha', 'Bravo'), strict=True):
-            create_identity(window, name)
+        if resume_admission:
+            owner.key('Escape')
+        else:
+            owner.locate('Which account are you using?')
+            (EVIDENCE / 'account-picker.png').write_bytes(owner.capture())
+            for window, name in zip(windows, ('Owner', 'Alpha', 'Bravo'), strict=True):
+                create_identity(window, name)
         connect(owner, connection['origin'])
         owner.locate('Claim this server')
-        owner.click_at(470, 383)
+        owner.click('One-time server claim code')
         owner.enter(connection.pop('claim'), confidential=True)
-        owner.click('Claim server', '475x390+300+205')
+        owner.key('Tab')
+        owner.key('space')
         owner.locate('Text channels')
         for member in members:
             connect(member, connection['origin'])
