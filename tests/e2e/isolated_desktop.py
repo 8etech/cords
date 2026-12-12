@@ -29,6 +29,8 @@ def main():
                         help='Exercise packaged attachment dialogs on public and MLS channels')
     parser.add_argument('--diagnose-seconds', type=int, default=0, choices=range(0, 241), metavar='0..240',
                         help='Leave a failed attachment run available for bounded native diagnosis')
+    parser.add_argument('--attachment-delay', action='store_true',
+                        help='Delay fixture attachment requests and exercise background navigation')
     args = parser.parse_args()
     package, source = args.package.resolve(), args.server_source.resolve()
     if not all(path.is_relative_to(ROOT / 'runs') for path in (package, source)):
@@ -49,10 +51,11 @@ def main():
     with (ROOT / 'suite.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return exercise(package, source, binary, args.three_accounts or args.attachment_smoke,
-                        args.attachment_smoke, args.diagnose_seconds)
+                        args.attachment_smoke, args.diagnose_seconds, args.attachment_delay)
 
 
-def exercise(package, source, binary, three_accounts=False, attachment_smoke=False, diagnose_seconds=0):
+def exercise(package, source, binary, three_accounts=False, attachment_smoke=False,
+             diagnose_seconds=0, attachment_delay=False):
     prepare()
     run = new_run()
     results = Results(run)
@@ -61,6 +64,8 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
     vm = None
     desktop = None
     try:
+        if attachment_delay:
+            os.environ['CORDS_E2E_ATTACHMENT_DELAY_MS'] = '2400'
         server.start()
         vm = VM(run, 'desktop')
         vm.start()
@@ -69,7 +74,7 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                'libx11-xcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 '
                'libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxkbcommon-x11-0 '
                'libegl1 libgl1 libopengl0 libwayland-client0 libwayland-egl1 libvulkan1'
-               + (' tesseract-ocr tesseract-ocr-eng strace' if attachment_smoke else ''), timeout=600)
+               + (' tesseract-ocr tesseract-ocr-eng strace xclip' if attachment_smoke else ''), timeout=600)
         scp = ['scp', *vm.ssh_argv('')[1:-2]]
         for item, name in ((package, 'client.tar.gz'), (server.ca, 'cords-ca.crt'),
                            (Path(__file__).with_name('isolated-desktop.sh'), 'isolated-desktop.sh'),
@@ -96,7 +101,8 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
             command([*scp, script, f'testuser@{vm.ip}:{script.name}'], timeout=30)
             try:
                 command(vm.ssh_argv(f'python3 ~/{script.name}'),
-                        input=json.dumps(dict(origin=server.origin, claim=server.claim_code())),
+                        input=json.dumps(dict(origin=server.origin, claim=server.claim_code(),
+                                              attachment_delay=attachment_delay)),
                         timeout=650, stdout=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
                 results.record('CORDS-NATIVE-ATTACHMENT-DRIVER', 'error',

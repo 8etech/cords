@@ -16,8 +16,8 @@ import time
 HOME = Path.home()
 DESKTOP = HOME / 'cords-desktop'
 EVIDENCE = HOME / 'native-attachment'
-DESTINATIONS = HOME / 'Cordstest'
-FIXTURES = HOME / 'Cordsfixtures'
+DESTINATIONS = HOME / 'Destinations'
+FIXTURES = HOME / 'Fixtures'
 
 
 def execute(*args, data=None):
@@ -203,12 +203,46 @@ def select_channel(window, name, administrator=False):
     window.key('BackSpace')
 
 
+def enroll_mls_devices(windows, channel):
+    owner, *members = windows
+    devices = []
+    for member in members:
+        member.activate()
+        member.click_at(280, 721)
+        member.locate('Account settings')
+        member.click('Identity', '220x570+0+81')
+        x, y = member.locate('Publish fresh KeyPackage')
+        member.click_at(x, y - 49)
+        member.key('ctrl+a')
+        member.key('ctrl+c')
+        device = execute('xclip', '-selection', 'clipboard', '-o').decode().strip()
+        if not re.fullmatch('[A-Za-z0-9_-]{43}', device):
+            raise RuntimeError('The selected identity control did not yield a public device fingerprint')
+        devices.append(device)
+        member.click_at(x, y)
+        member.locate('KeyPackage published')
+        member.key('Escape')
+    select_channel(owner, channel, administrator=True)
+    owner.click_at(180, 68)
+    owner.click('Server settings')
+    owner.click('Channels', '205x535+0+96')
+    owner.locate('Channel lifecycle and encrypted roster')
+    x, y = owner.locate('Exact authorized device ID')
+    for device in devices:
+        owner.click_at(x, y)
+        owner.key('ctrl+a')
+        owner.enter(device)
+        owner.key('Tab')
+        owner.key('space')
+        time.sleep(3)
+    owner.key('Escape')
+
+
 def choose_file(window, name):
     window.click('Attach files')
     window.dialog('Choose attachments')
     window.click('Home')
-    window.click(FIXTURES.name, times=2)
-    window.locate(FIXTURES.name)
+    window.click(FIXTURES.name, region='410x315+157+88', times=2)
     window.click(name, times=2)
     window.locate(name, '730x240+325+500')
 
@@ -219,8 +253,8 @@ def save_file(window, name, destination):
     # Qt's Linux fallback dialog presents a filename field and uses the same
     # save contract as a platform dialog supplied by a desktop environment.
     window.click('Home')
-    window.click(DESTINATIONS.name, times=2)
-    window.locate(DESTINATIONS.name)
+    window.click(DESTINATIONS.name, region='410x315+157+88', times=2)
+    window.locate(DESTINATIONS.name, region='445x65+120+10')
     x, y = window.locate('File name')
     window.click_at(x + 85, y)
     window.key('ctrl+a')
@@ -279,6 +313,32 @@ def exercise_route(windows, name, files, removed=None, submit=True):
             save_file(member, source.name, destination)
             record_digest(name, number, source, destination)
         (EVIDENCE / f'{name}-member-{number}.png').write_bytes(member.capture())
+
+
+def scheduling_probe(windows, fixture):
+    owner, member, _ = windows
+    create_channel(owner, 'transfercontrol', True)
+    select_channel(owner, 'public-files', administrator=True)
+    choose_file(owner, fixture.name)
+    owner.click_at(550, owner.geometry(owner.main)[1] - 62)
+    owner.enter('Attachment upload with independent navigation')
+    owner.key('Return')
+    owner.locate('Uploading attachments')
+    owner.click('Cancel transfer')
+    owner.locate('Upload cancelled')
+    owner.locate(fixture.name, '730x240+325+500')
+    owner.click_at(550, owner.geometry(owner.main)[1] - 62)
+    owner.key('Return')
+    owner.locate('Uploading attachments')
+    select_channel(owner, 'transfercontrol', administrator=True)
+    owner.locate('Uploading attachments')
+    owner.click_at(550, owner.geometry(owner.main)[1] - 62)
+    owner.enter('Unrelated text during upload')
+    owner.key('Return')
+    select_channel(member, 'transfercontrol')
+    member.locate('Unrelated text during upload', timeout=40)
+    select_channel(owner, 'public-files', administrator=True)
+    owner.locate('Attachment upload with independent navigation', timeout=40)
 
 
 def main():
@@ -357,6 +417,8 @@ def main():
         try:
             if not use_existing_channels and not (public and use_existing_public):
                 create_channel(owner, channel, public)
+                if not public:
+                    enroll_mls_devices(windows, channel)
             exercise_route(windows, channel, files, removed,
                            submit=not receive_only and (public or not received_existing_mls))
             record(procedure, 'pass', 'Both member vaults downloaded the submitted files with matching SHA-256')
@@ -369,6 +431,14 @@ def main():
                 window.activate()
                 (EVIDENCE / f'{channel}-diagnostic-{number}.png').write_bytes(window.capture())
                 window.key('Escape')
+    if connection.get('attachment_delay'):
+        procedure = 'CORDS-NATIVE-ATTACHMENT-004'
+        try:
+            scheduling_probe(windows, sources[2])
+            record(procedure, 'pass', 'Cancelled and retried an upload, navigated while progress was visible, and verified unrelated text at a peer')
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            failed = True
+            record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
     return int(failed)
 
 

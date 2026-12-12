@@ -19,6 +19,9 @@ def serve(port, target, certificate, key):
     # The control files contain a route ID and fault mode, never HTTP data.
     fault = Path(certificate).parent / 'event-fault'
     faults_enabled = os.environ.get('CORDS_E2E_EVENT_FAULT') == '1'
+    attachment_delay = int(os.environ.get('CORDS_E2E_ATTACHMENT_DELAY_MS', '0'))
+    if not 0 <= attachment_delay <= 2500:
+        raise ValueError('Synthetic attachment delay must be between 0 and 2500 ms')
 
     def intercept(data):
         if not faults_enabled or not data.startswith(b'POST /api/v1/routes/'):
@@ -49,6 +52,10 @@ def serve(port, target, certificate, key):
                     try:
                         while data := source.recv(65536):
                             if upstream:
+                                if attachment_delay and re.match(
+                                    rb'(GET|PUT|POST) /api/v1/attachments(?:[/ ]|\?)', data
+                                ):
+                                    time.sleep(attachment_delay / 1000)
                                 mode = intercept(data)
                                 if mode == 'before':
                                     print('event fault: request not forwarded', flush=True)

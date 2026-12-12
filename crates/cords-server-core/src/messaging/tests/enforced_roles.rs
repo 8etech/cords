@@ -1958,7 +1958,7 @@ async fn enrollment_rechecks_target_policy_at_reservation_and_commit() -> Result
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and independent TLS/MLS clients"]
 async fn attachment_transfers_over_authenticated_tls() -> Result<()> {
-    use cords_client_core::client::Client;
+    use cords_client_core::client::{ApiFailure, Client};
     use cords_protocol::attachments::{ATTACHMENT_FORMAT_V1, AttachmentUploadV1};
     use std::sync::atomic::{AtomicBool, Ordering};
     use uuid::Uuid;
