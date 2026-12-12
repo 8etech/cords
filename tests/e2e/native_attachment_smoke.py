@@ -102,6 +102,14 @@ class Window:
         self.active()
         self.xdo('key', '--clearmodifiers', key)
 
+    def dialog(self, title):
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            if title in self.xdo('getwindowname', self.active()):
+                return
+            time.sleep(0.2)
+        self.locate(title)
+
     def enter(self, value, confidential=False):
         active = self.active()
         data = value.encode('utf-8')
@@ -158,18 +166,18 @@ def create_channel(owner, name, public):
 
 def choose_file(window, name):
     window.click('Attach files')
-    window.locate('Choose attachments')
+    window.dialog('Choose attachments')
     window.click(name, times=2)
     window.locate(name, '730x240+325+500')
 
 
 def save_file(window, name, destination):
     window.click('Save ' + name)
-    window.locate('Save attachment')
+    window.dialog('Save attachment')
     # Qt's Linux fallback dialog presents a filename field and uses the same
     # save contract as a platform dialog supplied by a desktop environment.
-    window.click('File name')
-    window.key('Tab')
+    x, y = window.locate('File name')
+    window.click_at(x + 85, y)
     window.key('ctrl+a')
     window.enter(str(destination))
     window.click('Save')
