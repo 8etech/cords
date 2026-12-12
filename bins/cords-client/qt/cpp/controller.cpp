@@ -83,6 +83,16 @@ void Controller::apply(const cords::Snapshot &s) {
         {"serverMuted", s.server_muted}, {"routeMuted", s.route_muted}, {"notificationStatus", m_notificationStatus}};
     m_state.insert("historyOlder", s.history_older);
     m_state.insert("recordedSubmission", QVariant::fromValue(s.recorded_submission));
+    m_state.insert("supportsAttachments", s.supports_attachments);
+    m_state.insert("transferId", s.transfer_id);
+    m_state.insert("transferKind", qs(s.transfer_kind));
+    m_state.insert("transferFile", s.transfer_file);
+    m_state.insert("transferFiles", s.transfer_files);
+    m_state.insert("transferDone", QVariant::fromValue(s.transfer_done));
+    m_state.insert("transferTotal", QVariant::fromValue(s.transfer_total));
+    m_state.insert("attachmentDrafts", rows(s.attachment_drafts, [](const auto &file) -> QVariantMap {
+        return {{"id", qs(file.id)}, {"name", qs(file.name)}};
+    }));
     m_state.insert("historyNewer", s.history_newer);
     m_state.insert("historyBrowsing", s.history_browsing);
     m_state.insert("historyLoaded", s.history_loaded);
@@ -208,6 +218,24 @@ void Controller::saveAttachment(QString channel, QString message, QString object
         m_desktop->save_attachment(rs(channel), rs(message), rs(object), rs(destination.toLocalFile()));
     });
 }
+void Controller::sendWithAttachments(QString channel, QString body, QStringList objects) {
+    submit([&] { m_desktop->send_with_attachments(rs(channel), rs(body), rustStrings(objects)); });
+}
+void Controller::stageAttachments(QString channel, QVariantList files) {
+    submit([&] {
+        QStringList paths;
+        for (const auto &entry : files) {
+            const auto file = entry.toUrl();
+            if (!file.isLocalFile()) throw std::runtime_error("Choose local attachment files");
+            paths.append(file.toLocalFile());
+        }
+        m_desktop->stage_attachments(rs(channel), rustStrings(paths));
+    });
+}
+void Controller::removeAttachment(QString channel, QString object) {
+    submit([&] { m_desktop->remove_attachment(rs(channel), rs(object)); });
+}
+void Controller::cancelTransfer(quint32 id) { m_desktop->cancel_transfer(id); }
 void Controller::saveAvatar(QString id, double x, double y, double zoom, QString shape) {
     submit([&] { m_desktop->save_avatar(rs(id), x, y, zoom, rs(shape)); });
 }

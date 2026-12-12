@@ -60,7 +60,18 @@ Item {
     }
     readonly property bool wide: width >= 1120
     readonly property string route: desktop.state.route || ""
+    readonly property var attachmentDrafts: desktop.state.attachmentDrafts || []
     readonly property bool settingsOpen: showSettings || showAdmin
+    FileDialog {
+        id: chooseAttachmentFiles
+        title: "Choose attachments"
+        fileMode: FileDialog.OpenFiles
+        property string contextScope: ""
+        onAccepted: {
+            if (contextScope === shell.draftScope)
+                shell.desktop.stageAttachments(shell.route, selectedFiles);
+        }
+    }
     FileDialog {
         id: saveAttachmentFile
         title: "Save attachment"
@@ -844,6 +855,48 @@ Item {
                             shell.desktop.acknowledgePublic(shell.route);
                         })
                     }
+                    RowLayout {
+                        visible: !!shell.desktop.state.transferId
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 16
+                        Layout.rightMargin: 16
+                        CordsLabel {
+                            objectName: "attachmentProgress"
+                            readonly property var transfer: shell.desktop.state
+                            text: (transfer.transferKind || "") +
+                                (transfer.transferFiles > 1 ? " · " + transfer.transferFile + " of " + transfer.transferFiles : "") +
+                                (transfer.transferTotal > 0 ? " · " + Math.floor(100 * transfer.transferDone / transfer.transferTotal) + "%" : "")
+                            Layout.fillWidth: true
+                            Accessible.role: Accessible.ProgressBar
+                        }
+                        CordsButton {
+                            objectName: "cancelAttachmentTransfer"
+                            text: "Cancel transfer"
+                            onClicked: shell.desktop.cancelTransfer(shell.desktop.state.transferId)
+                        }
+                    }
+                    Repeater {
+                        model: shell.attachmentDrafts
+                        delegate: RowLayout {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 16
+                            Layout.rightMargin: 16
+                            CordsLabel {
+                                text: modelData.name
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            CordsButton {
+                                objectName: "removeAttachment"
+                                text: "Remove"
+                                help: "Remove " + modelData.name + " from this draft"
+                                enabled: !shell.desktop.busy
+                                onClicked: shell.desktop.removeAttachment(shell.route, modelData.id)
+                            }
+                        }
+                    }
                     Rectangle {
                         objectName: "composerSurface"
                         Layout.fillWidth: true
@@ -858,6 +911,16 @@ Item {
                             anchors.fill: parent
                             anchors.margins: 6
                             spacing: 4
+                            CordsButton {
+                                objectName: "chooseAttachments"
+                                text: "Attach files"
+                                visible: !!shell.desktop.state.supportsAttachments && !!shell.route
+                                enabled: composer.enabled && !!shell.desktop.state.connected && !shell.desktop.busy && shell.attachmentDrafts.length < 8
+                                onClicked: {
+                                    chooseAttachmentFiles.contextScope = shell.draftScope;
+                                    chooseAttachmentFiles.open();
+                                }
+                            }
                             ScrollView {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
@@ -899,13 +962,16 @@ Item {
                                 text: "Send message"
                                 quiet: true
                                 Layout.alignment: Qt.AlignBottom
-                                enabled: composer.enabled && !!shell.desktop.state.connected && !shell.desktop.busy && composer.text.trim().length > 0
+                                enabled: composer.enabled && !!shell.desktop.state.connected && !shell.desktop.busy && (composer.text.trim().length > 0 || shell.attachmentDrafts.length > 0)
                                 help: shell.composerRestriction || (!shell.desktop.state.connected ? "Reconnect to send this draft" : "Send message (Enter)")
                                 onClicked: {
                                     if (!enabled)
                                         return;
                                     drafts.begin(shell.editingScope, shell.desktop.state.recordedSubmission);
-                                    shell.desktop.sendMessage(shell.route, composer.text);
+                                    if (shell.attachmentDrafts.length)
+                                        shell.desktop.sendWithAttachments(shell.route, composer.text, shell.attachmentDrafts.map(file => file.id));
+                                    else
+                                        shell.desktop.sendMessage(shell.route, composer.text);
                                 }
                             }
                         }

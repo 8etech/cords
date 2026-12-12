@@ -279,6 +279,14 @@ pub mod ffi {
         servers: Vec<ServerRow>,
         channels: Vec<ChannelRow>,
         messages: Vec<MessageRow>,
+        attachment_drafts: Vec<AttachmentRow>,
+        supports_attachments: bool,
+        transfer_id: u32,
+        transfer_kind: String,
+        transfer_file: u32,
+        transfer_files: u32,
+        transfer_done: u64,
+        transfer_total: u64,
         members: Vec<MemberRow>,
         people: Vec<PersonRow>,
         devices: Vec<DeviceRow>,
@@ -367,6 +375,15 @@ pub mod ffi {
         fn join_channel(self: &Desktop, channel: String) -> Result<()>;
         fn publish_keys(self: &Desktop) -> Result<()>;
         fn send_message(self: &Desktop, channel: String, body: String) -> Result<()>;
+        fn send_with_attachments(
+            self: &Desktop,
+            channel: String,
+            body: String,
+            objects: Vec<String>,
+        ) -> Result<()>;
+        fn stage_attachments(self: &Desktop, channel: String, paths: Vec<String>) -> Result<()>;
+        fn remove_attachment(self: &Desktop, channel: String, object: String) -> Result<()>;
+        fn cancel_transfer(self: &Desktop, id: u32);
         fn save_attachment(
             self: &Desktop,
             channel: String,
@@ -468,6 +485,7 @@ pub struct Desktop {
     activity: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     lock: Arc<LockSignal>,
+    transfers: Arc<runtime::TransferSignal>,
     environment: Arc<Environment>,
     alerts: Arc<Mutex<std::collections::VecDeque<ffi::Alert>>>,
     scope: Arc<Mutex<Scope>>,
@@ -494,6 +512,8 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
     let worker_scope = scope.clone();
     let lock = Arc::new(LockSignal::default());
     let worker_lock = lock.clone();
+    let transfers = Arc::new(runtime::TransferSignal::default());
+    let worker_transfers = transfers.clone();
     let environment = Arc::new(Environment::default());
     let worker_environment = environment.clone();
     let alerts = Arc::new(Mutex::new(std::collections::VecDeque::new()));
@@ -516,6 +536,7 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
                     worker_stopping,
                     worker_scope,
                     worker_lock,
+                    worker_transfers,
                     worker_environment,
                     worker_alerts,
                 )),
@@ -534,6 +555,7 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
         activity,
         stopping,
         lock,
+        transfers,
         environment,
         alerts,
         scope,
@@ -816,7 +838,31 @@ impl Desktop {
     /// # Errors
     /// Returns a worker submission or input validation error.
     pub fn send_message(&self, channel: String, body: String) -> Result<()> {
-        self.submit(Command::Send(channel, body))
+        self.send_with_attachments(channel, body, Vec::new())
+    }
+    /// # Errors
+    /// Returns an error if the worker cannot accept the submission.
+    pub fn send_with_attachments(
+        &self,
+        channel: String,
+        body: String,
+        objects: Vec<String>,
+    ) -> Result<()> {
+        self.submit(Command::Send(channel, body, objects))
+    }
+    /// # Errors
+    /// Returns an error if the worker cannot accept the selected files.
+    pub fn stage_attachments(&self, channel: String, paths: Vec<String>) -> Result<()> {
+        self.submit(Command::StageAttachments(channel, paths))
+    }
+    /// # Errors
+    /// Returns an error if the worker cannot accept the draft removal.
+    pub fn remove_attachment(&self, channel: String, object: String) -> Result<()> {
+        self.submit(Command::RemoveAttachment(channel, object))
+    }
+    /// Cancel only the upload or download represented by the presented ID.
+    pub fn cancel_transfer(&self, id: u32) {
+        self.transfers.cancel(id);
     }
     /// # Errors
     /// Returns an error if the worker cannot accept the operation.

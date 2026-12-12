@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -54,7 +54,9 @@ pub(super) enum Command {
     Acknowledge(String),
     Join(String),
     Publish,
-    Send(String, String),
+    Send(String, String, Vec<String>),
+    StageAttachments(String, Vec<String>),
+    RemoveAttachment(String, String),
     SaveAttachment(String, String, String, String),
     Sync,
     Directory(String),
@@ -143,6 +145,37 @@ impl LockSignal {
     }
     fn sign_out(&self) -> bool {
         self.request.load(Ordering::Acquire) & 2 != 0
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TransferSignal {
+    cancelled: AtomicU32,
+    wakeup: Notify,
+}
+impl TransferSignal {
+    pub(super) fn cancel(&self, id: u32) {
+        self.cancelled.store(id, Ordering::Release);
+        self.wakeup.notify_one();
+    }
+
+    async fn wait(&self, id: u32) {
+        while self.cancelled.load(Ordering::Acquire) != id {
+            self.wakeup.notified().await;
+        }
+    }
+}
+
+fn publish_transfer(
+    output: &Mutex<Option<ffi::Snapshot>>,
+    view: &mut ffi::Snapshot,
+    done: u64,
+    total: u64,
+) {
+    view.transfer_done = done;
+    view.transfer_total = total;
+    if let Ok(mut slot) = output.lock() {
+        *slot = Some(view.clone());
     }
 }
 
@@ -239,6 +272,14 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         servers: Vec::new(),
         channels: Vec::new(),
         messages: Vec::new(),
+        attachment_drafts: Vec::new(),
+        supports_attachments: false,
+        transfer_id: 0,
+        transfer_kind: String::new(),
+        transfer_file: 0,
+        transfer_files: 0,
+        transfer_done: 0,
+        transfer_total: 0,
         members: Vec::new(),
         people: Vec::new(),
         devices: Vec::new(),
@@ -284,6 +325,8 @@ pub(super) struct Worker {
     loaded_routes: BTreeMap<String, Vec<String>>,
     admission_checks: BTreeMap<String, Instant>,
     lock: Arc<LockSignal>,
+    transfers: Arc<TransferSignal>,
+    transfer_serial: u32,
     environment: Arc<Environment>,
     alerts: Arc<Mutex<VecDeque<ffi::Alert>>>,
     classifier: Classifier,
@@ -314,6 +357,7 @@ impl Worker {
         stopping: Arc<AtomicBool>,
         scope: Arc<Mutex<Scope>>,
         lock: Arc<LockSignal>,
+        transfers: Arc<TransferSignal>,
         environment: Arc<Environment>,
         alerts: Arc<Mutex<VecDeque<ffi::Alert>>>,
     ) {
@@ -343,6 +387,8 @@ impl Worker {
             loaded_routes: BTreeMap::new(),
             admission_checks: BTreeMap::new(),
             lock: lock.clone(),
+            transfers,
+            transfer_serial: 0,
             environment,
             alerts,
             classifier: Classifier::default(),
@@ -459,6 +505,7 @@ impl Worker {
             self.priority_close(lock, input).await;
             return;
         };
+        self.view.transfer_id = 0;
         let result = match result {
             Ok(()) => self.save_navigation().await,
             Err(error) => Err(error),
@@ -1125,12 +1172,104 @@ impl Worker {
                 client.publish_key_package().await?;
                 self.view.notice = "KeyPackage published".into();
             }
-            Command::Send(route, body) => {
+            Command::StageAttachments(route, paths) => {
+                ensure!(
+                    route == self.view.route,
+                    "Channel changed before adding attachments"
+                );
+                let route = route.parse()?;
+                ensure!(
+                    client.attachment_drafts(route).await?.len() + paths.len() <= 8,
+                    "Choose at most eight attachments"
+                );
+                for path in paths {
+                    let path = std::path::Path::new(&path);
+                    ensure!(path.is_absolute(), "Choose a local attachment file");
+                    let name = path
+                        .file_name()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .context("Invalid attachment filename")?
+                        .to_owned();
+                    ensure!(std::fs::metadata(path)?.is_file(), "Choose a regular file");
+                    let file = std::fs::File::open(path)?;
+                    let metadata = file.metadata()?;
+                    ensure!(metadata.is_file(), "Choose a regular file");
+                    client
+                        .stage_attachment(
+                            route,
+                            metadata.len(),
+                            name,
+                            "application/octet-stream".into(),
+                            file,
+                        )
+                        .await?;
+                }
+            }
+            Command::RemoveAttachment(route, object) => {
+                ensure!(
+                    route == self.view.route,
+                    "Channel changed before removing the attachment"
+                );
+                let object = object.parse()?;
+                ensure!(
+                    client
+                        .attachment_drafts(route.parse()?)
+                        .await?
+                        .iter()
+                        .any(|draft| draft.0 == object),
+                    "Attachment is no longer in this draft"
+                );
+                // Removing a local draft must also work offline. The server expires
+                // any unassociated reservation it cannot cancel immediately.
+                if client.cancel_attachment(object).await.is_err() {
+                    client.discard_attachment_staging(object).await?;
+                }
+            }
+            Command::Send(route, body, objects) => {
                 ensure!(
                     route == self.view.route,
                     "Channel changed before send; review the current conversation"
                 );
-                client.stage_send(&route, &body).await?;
+                if objects.is_empty() {
+                    client.stage_send(&route, &body).await?;
+                } else {
+                    let drafts = client.attachment_drafts(route.parse()?).await?;
+                    let objects = objects
+                        .iter()
+                        .map(|object| object.parse())
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ensure!(
+                        objects.len() <= 8
+                            && objects
+                                .iter()
+                                .all(|object| drafts.iter().any(|draft| draft.0 == *object)),
+                        "An attachment is no longer in this draft"
+                    );
+                    self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
+                    let transfer_id = self.transfer_serial;
+                    self.view.transfer_id = transfer_id;
+                    self.view.transfer_kind = "Uploading attachments".into();
+                    self.view.transfer_files = u32::try_from(objects.len())?;
+                    let mut attachments = Vec::with_capacity(objects.len());
+                    for (index, object) in objects.into_iter().enumerate() {
+                        self.view.transfer_file = u32::try_from(index + 1)?;
+                        publish_transfer(&self.output, &mut self.view, 0, 0);
+                        let upload =
+                            client.resume_attachment_with_progress(object, |done, total| {
+                                publish_transfer(&self.output, &mut self.view, done, total);
+                            });
+                        attachments.push(tokio::select! {
+                            biased;
+                            () = self.transfers.wait(transfer_id) => anyhow::bail!("Upload cancelled. Send again to retry your attachment draft."),
+                            result = upload => result?,
+                        });
+                    }
+                    self.view.transfer_id = 0;
+                    publish_transfer(&self.output, &mut self.view, 0, 0);
+                    client
+                        .stage_send_with_attachments(&route, &body, attachments)
+                        .await?;
+                }
                 self.view.recorded_submission = self.view.recorded_submission.wrapping_add(1);
                 self.history_end = None;
                 self.history_limit = 100;
@@ -1158,12 +1297,37 @@ impl Worker {
                 let directory = destination
                     .parent()
                     .context("Missing destination directory")?;
+                ensure!(
+                    !destination.try_exists()?,
+                    "A file already exists at the selected destination"
+                );
+                let mut private = tempfile::tempfile_in(directory)?;
+                self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
+                let transfer_id = self.transfer_serial;
+                self.view.transfer_id = transfer_id;
+                self.view.transfer_kind = "Downloading attachment".into();
+                self.view.transfer_file = 1;
+                self.view.transfer_files = 1;
+                publish_transfer(&self.output, &mut self.view, 0, 0);
+                let download = client.download_message_attachment_with_progress(
+                    &route,
+                    &message,
+                    object.parse()?,
+                    &mut private,
+                    |done, total| publish_transfer(&self.output, &mut self.view, done, total),
+                );
+                tokio::select! {
+                    biased;
+                    () = self.transfers.wait(transfer_id) => anyhow::bail!("Download cancelled. Choose Save to retry."),
+                    result = download => result?,
+                }
+                self.view.transfer_id = 0;
+                publish_transfer(&self.output, &mut self.view, 0, 0);
+                std::io::Seek::rewind(&mut private)?;
                 let mut staging = tempfile::Builder::new()
                     .prefix(".cords-download-")
                     .tempfile_in(directory)?;
-                client
-                    .download_message_attachment(&route, &message, object.parse()?, &mut staging)
-                    .await?;
+                std::io::copy(&mut private, staging.as_file_mut())?;
                 staging.as_file().sync_all()?;
                 staging.persist_noclobber(destination).map_err(|error| {
                     if error.error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -2333,6 +2497,21 @@ impl Worker {
 
     async fn refresh_messages(&mut self) -> Result<()> {
         let client = self.client.as_ref().context("Account locked")?;
+        self.view.supports_attachments = client.supports_attachments();
+        self.view.attachment_drafts.clear();
+        if self.view.supports_attachments
+            && let Ok(route) = self.view.route.parse()
+        {
+            self.view.attachment_drafts = client
+                .attachment_drafts(route)
+                .await?
+                .into_iter()
+                .map(|(id, name)| ffi::AttachmentRow {
+                    id: id.to_string(),
+                    name,
+                })
+                .collect();
+        }
         let scope = (
             self.view.account.clone(),
             self.view.server.clone(),

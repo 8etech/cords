@@ -65,6 +65,10 @@ public:
     Q_INVOKABLE void joinChannel(QString channel);
     Q_INVOKABLE void publishKeys();
     Q_INVOKABLE void sendMessage(QString channel, QString body);
+    Q_INVOKABLE void sendWithAttachments(QString channel, QString body, QStringList objects);
+    Q_INVOKABLE void stageAttachments(QString channel, QVariantList files);
+    Q_INVOKABLE void removeAttachment(QString channel, QString object);
+    Q_INVOKABLE void cancelTransfer(quint32 id);
     Q_INVOKABLE void saveAttachment(QString channel, QString message, QString object, QUrl destination);
     Q_INVOKABLE void synchronize();
     Q_INVOKABLE void loadDirectory(QString after = {});

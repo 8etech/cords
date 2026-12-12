@@ -147,7 +147,9 @@ impl Client {
         let server = &self.durable.server_id;
         let object = manifest.object_id.to_string();
         let mut tx = self.store.pool().begin().await?;
-        sqlx::query("INSERT INTO attachment_staging VALUES (?1,?2,x'')")
+        sqlx::query(
+            "INSERT INTO attachment_staging(server_id,object_id,sealed_metadata) VALUES (?1,?2,x'')",
+        )
             .bind(server)
             .bind(&object)
             .execute(&mut *tx)
@@ -219,11 +221,51 @@ impl Client {
             .collect()
     }
 
+    /// List unsubmitted attachments for the given route in the active server and vault.
+    ///
+    /// # Errors
+    /// Fails if local staging metadata cannot be read or authenticated.
+    pub async fn attachment_drafts(&self, route: Uuid) -> Result<Vec<(Uuid, String)>> {
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT object_id,sealed_metadata FROM attachment_staging
+             WHERE server_id=?1 AND owned=0 ORDER BY object_id",
+        )
+        .bind(&self.durable.server_id)
+        .fetch_all(self.store.pool())
+        .await?;
+        let mut drafts = Vec::new();
+        for (object, sealed) in rows {
+            let object = object.parse()?;
+            let stage: StagedAttachment = serde_json::from_slice(&protection::open(
+                &self.key,
+                self.staging_context(object).as_bytes(),
+                &sealed,
+            )?)?;
+            if stage.manifest.upload.route_id == route {
+                drafts.push((object, stage.descriptor.filename));
+            }
+        }
+        Ok(drafts)
+    }
+
     /// Resume an upload with byte-identical ciphertext and a fresh authorization check.
     ///
     /// # Errors
     /// Fails if the stage, reservation or ciphertext is invalid, expired, or denied.
     pub async fn resume_attachment(&mut self, object: Uuid) -> Result<AttachmentDescriptorV1> {
+        self.resume_attachment_with_progress(object, |_, _| {})
+            .await
+    }
+
+    /// Replay a staged object and report the number of submitted chunks.
+    ///
+    /// # Errors
+    /// Fails on invalid local state, denied access, or failed transfer.
+    pub async fn resume_attachment_with_progress(
+        &mut self,
+        object: Uuid,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<AttachmentDescriptorV1> {
         let id = object.to_string();
         let sealed: Vec<u8> = sqlx::query_scalar(
             "SELECT sealed_metadata FROM attachment_staging WHERE server_id=?1 AND object_id=?2",
@@ -256,12 +298,14 @@ impl Client {
             &secrets,
             stage.descriptor.ciphertext_hash,
         );
+        progress(0, layout.chunk_count());
         for index in 0..layout.chunk_count() {
             let ciphertext: Vec<u8> = sqlx::query_scalar("SELECT ciphertext FROM attachment_staged_chunks WHERE server_id=?1 AND object_id=?2 AND chunk_index=?3")
                 .bind(&self.durable.server_id).bind(&id).bind(i64::try_from(index)?).fetch_one(self.store.pool()).await?;
             verifier.open_next(&ciphertext)?;
             self.submit_attachment_chunk(&manifest, index, ciphertext)
                 .await?;
+            progress(index + 1, layout.chunk_count());
         }
         verifier.finish()?;
         self.seal_attachment(object).await?;
@@ -297,7 +341,18 @@ impl Client {
         &mut self,
         route: Uuid,
         descriptor: &AttachmentDescriptorV1,
+        staging: impl Write,
+    ) -> Result<()> {
+        self.download_attachment_with_progress(route, descriptor, staging, |_, _| {})
+            .await
+    }
+
+    async fn download_attachment_with_progress(
+        &mut self,
+        route: Uuid,
+        descriptor: &AttachmentDescriptorV1,
         mut staging: impl Write,
+        mut progress: impl FnMut(u64, u64),
     ) -> Result<()> {
         self.require_attachment_support()?;
         self.ensure_session().await?;
@@ -317,6 +372,7 @@ impl Client {
             &secrets,
             descriptor.ciphertext_hash,
         );
+        progress(0, layout.chunk_count());
         for index in 0..layout.chunk_count() {
             let expected = layout
                 .ciphertext_chunk_len(index)
@@ -337,6 +393,7 @@ impl Client {
                 ciphertext.extend_from_slice(&part);
             }
             staging.write_all(&verifier.open_next(&ciphertext)?)?;
+            progress(index + 1, layout.chunk_count());
         }
         verifier.finish()?;
         staging.flush()?;
@@ -355,13 +412,29 @@ impl Client {
         object: Uuid,
         staging: impl Write,
     ) -> Result<()> {
+        self.download_message_attachment_with_progress(route, message, object, staging, |_, _| {})
+            .await
+    }
+
+    /// Save verified content into private staging with per-chunk progress.
+    ///
+    /// # Errors
+    /// Fails on a missing message, invalid association, denial, or corrupt bytes.
+    pub async fn download_message_attachment_with_progress(
+        &mut self,
+        route: &str,
+        message: &str,
+        object: Uuid,
+        staging: impl Write,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<()> {
         let message = self.cached_message(route, message).await?;
         let descriptor = message
             .attachments
             .iter()
             .find(|file| file.object_id == object)
             .context("Attachment is unavailable on this message")?;
-        self.download_attachment(route.parse()?, descriptor, staging)
+        self.download_attachment_with_progress(route.parse()?, descriptor, staging, progress)
             .await
     }
 
