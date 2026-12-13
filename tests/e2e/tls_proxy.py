@@ -19,6 +19,7 @@ def serve(port, target, certificate, key):
     # The control files contain a route ID and fault mode, never HTTP data.
     fault = Path(certificate).parent / 'event-fault'
     faults_enabled = os.environ.get('CORDS_E2E_EVENT_FAULT') == '1'
+    attachment_audit = os.environ.get('CORDS_E2E_ATTACHMENT_AUDIT') == '1'
     attachment_delay = int(os.environ.get('CORDS_E2E_ATTACHMENT_DELAY_MS', '0'))
     if not 0 <= attachment_delay <= 2500:
         raise ValueError('Synthetic attachment delay must be between 0 and 2500 ms')
@@ -47,14 +48,18 @@ def serve(port, target, certificate, key):
             with client, socket.create_connection(('127.0.0.1', target), timeout=10) as backend:
                 backend.settimeout(None)
                 withhold_response = threading.Event()
+                attachment_operation = None
 
                 def copy(source, destination, upstream=False):
+                    nonlocal attachment_operation
                     try:
                         while data := source.recv(65536):
                             if upstream:
-                                if attachment_delay and re.match(
-                                    rb'(GET|PUT|POST) /api/v1/attachments(?:[/ ]|\?)', data
-                                ):
+                                attachment = re.match(rb'(GET|PUT|POST) /api/v1/attachments(?:[/ ]|\?)', data)
+                                if attachment_audit and attachment:
+                                    chunk = re.match(rb'(GET|PUT) /api/v1/attachments/[0-9a-f-]+/\d+ ', data)
+                                    attachment_operation = chunk[1].decode() if chunk else None
+                                if attachment_delay and attachment:
                                     time.sleep(attachment_delay / 1000)
                                 mode = intercept(data)
                                 if mode == 'before':
@@ -69,6 +74,11 @@ def serve(port, target, certificate, key):
                                 print(f'event fault: response withheld, HTTP status {code}', flush=True)
                                 time.sleep(3)
                                 return
+                            elif attachment_operation:
+                                status = re.match(rb'HTTP/1\.[01] (\d{3}) ', data)
+                                if status:
+                                    print(f'attachment fixture: {attachment_operation} {status[1].decode()}', flush=True)
+                                    attachment_operation = None
                             destination.sendall(data)
                     except (OSError, ssl.SSLError) as exc:
                         print('proxy stream closed:', type(exc).__name__, flush=True)

@@ -40,8 +40,10 @@ def main():
                            help='Exercise abrupt native exits and vault switching during active transfers')
     selection.add_argument('--native-recovery', action='store_true',
                            help='Exercise interrupted native outgoing sends and packaged server restart')
+    selection.add_argument('--transfer-revocation', action='store_true',
+                           help='Revoke Send and Read through native channel overrides during transfers')
     args = parser.parse_args()
-    if (args.transfer_lifecycle or args.crash_transfers or args.native_recovery) and not (
+    if (args.transfer_lifecycle or args.crash_transfers or args.native_recovery or args.transfer_revocation) and not (
             args.attachment_smoke and args.attachment_delay):
         parser.error('Native transfer lifecycle procedures need the attachment smoke and delay options')
     package, source = args.package.resolve(), args.server_source.resolve()
@@ -64,12 +66,12 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return exercise(package, source, binary, args.three_accounts or args.attachment_smoke,
                         args.attachment_smoke, args.diagnose_seconds, args.attachment_delay, args.save_edges,
-                        args.transfer_lifecycle, args.crash_transfers, args.native_recovery)
+                        args.transfer_lifecycle, args.crash_transfers, args.native_recovery, args.transfer_revocation)
 
 
 def exercise(package, source, binary, three_accounts=False, attachment_smoke=False,
              diagnose_seconds=0, attachment_delay=False, save_edges=False, transfer_lifecycle=False,
-             crash_transfers=False, native_recovery=False):
+             crash_transfers=False, native_recovery=False, transfer_revocation=False):
     prepare()
     run = new_run()
     results = Results(run)
@@ -81,8 +83,9 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
         if attachment_delay:
             os.environ['CORDS_E2E_ATTACHMENT_DELAY_MS'] = '2400'
         if native_recovery:
-            server.env['CORDS_E2E_EVENT_FAULT'] = '1'
             os.environ['CORDS_E2E_EVENT_FAULT'] = '1'
+        if transfer_revocation:
+            os.environ['CORDS_E2E_ATTACHMENT_AUDIT'] = '1'
         server.start()
         vm = VM(run, 'desktop')
         vm.start()
@@ -118,12 +121,15 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
             command([*scp, script, f'testuser@{vm.ip}:{script.name}'], timeout=30)
             configuration = dict(origin=server.origin, claim=server.claim_code(), attachment_delay=attachment_delay,
                                  save_edges=save_edges, transfer_lifecycle=transfer_lifecycle,
-                                 crash_transfers=crash_transfers, native_recovery=native_recovery)
+                                 crash_transfers=crash_transfers, native_recovery=native_recovery,
+                                 transfer_revocation=transfer_revocation)
             try:
-                if native_recovery:
+                if native_recovery or transfer_revocation:
                     from native_recovery_host import run_native_recovery
-                    procedure = script.with_name('native_attachment_recovery.py')
-                    command([*scp, procedure, f'testuser@{vm.ip}:{procedure.name}'], timeout=30)
+                    scripts = ['native_attachment_recovery.py']
+                    if transfer_revocation:
+                        scripts.append('native_attachment_revocation.py')
+                    command([*scp, *(script.with_name(name) for name in scripts), f'testuser@{vm.ip}:'], timeout=30)
                     run_native_recovery(vm, server, f'python3 ~/{script.name}', configuration)
                 else:
                     command(vm.ssh_argv(f'python3 ~/{script.name}'), input=json.dumps(configuration),

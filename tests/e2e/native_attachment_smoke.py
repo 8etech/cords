@@ -860,6 +860,9 @@ def main():
     if connection.get('native_recovery'):
         from native_attachment_recovery import exercise
         return exercise(sys.modules[__name__], windows, sources[0], passwords['Alpha'])
+    if connection.get('transfer_revocation'):
+        from native_attachment_revocation import exercise
+        return exercise(sys.modules[__name__], windows)
     if connection.get('save_edges'):
         failed = filesystem_edge_cases(windows, sources[0])
         procedure = 'CORDS-NATIVE-OUTGOING-005'
