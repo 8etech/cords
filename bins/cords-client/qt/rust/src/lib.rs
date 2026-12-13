@@ -4,6 +4,7 @@
 //! contain verified presentation data only. Short exchanges do not span I/O awaits.
 
 mod avatar;
+mod download_publication;
 mod media;
 mod runtime;
 mod startup;

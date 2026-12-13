@@ -21,9 +21,9 @@ def stop_at_publication():
     destination = Path(os.environ['CORDS_PUBLICATION_DESTINATION'])
     pid = gdb.selected_inferior().pid
     calls = {'create': 'openat', 'copy': 'write writev pwrite64 copy_file_range sendfile',
-             'before': 'renameat2', 'after': 'renameat2'}
+             'before': 'linkat renameat2', 'after': 'linkat renameat2'}
     syscall_names = {1: 'write', 18: 'pwrite64', 20: 'writev', 40: 'sendfile',
-                     257: 'openat', 316: 'renameat2', 326: 'copy_file_range'}
+                     257: 'openat', 265: 'linkat', 316: 'renameat2', 326: 'copy_file_range'}
     gdb.execute('catch syscall ' + calls[boundary], to_string=True)
     print('CORDS_GDB_READY', flush=True)
     while True:
@@ -42,9 +42,11 @@ def stop_at_publication():
             elif boundary == 'copy':
                 descriptor = register('rdx' if call == 'copy_file_range' else 'rdi')
                 target = Path(os.readlink(f'/proc/{pid}/fd/{descriptor}'))
-                relevant = entering and target.parent == destination.parent and target.name.startswith('.cords-download-')
+                relevant = entering and target.parent == destination.parent and target.name.startswith(('#', '.cords-download-'))
             else:
-                relevant = (entering == (boundary == 'before') and pathname('r10') == str(destination) and register('r8') == 1
+                expected_flags = 0x400 if call == 'linkat' else 1
+                relevant = (entering == (boundary == 'before') and pathname('r10') == str(destination)
+                            and register('r8') == expected_flags
                             and (boundary == 'before' or register('rax') == 0))
         except (OSError, gdb.error, UnicodeError):
             continue

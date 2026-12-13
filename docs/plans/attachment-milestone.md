@@ -91,6 +91,18 @@ reclamation after repeated definitive rejection. The report records which
 native filesystem and transfer lifecycle checks still gate acceptance.
 [Linux native attachment remediation](../reports/linux-native-attachment-remediation.md)
 
+The pinned Linux candidate also passed the separate-vault switch and forced
+upload and download exit procedures. Native outgoing interruption checks
+verified draft preservation and exactly one accepted event or attachment
+association, as applicable. Record publication, active permission changes,
+and packaged server-restart recovery separately before closing the Linux gate.
+
+On Linux filesystems that support anonymous file creation, verified downloads
+can be published directly from the open file with a no-clobber hard link. An
+exit before publication leaves no named file. The portable fallback retains
+the private verified-copy and no-clobber steps. An abrupt exit during that
+fallback can leave the private named file in the selected folder.
+
 ## Channel lifecycle boundary
 
 Accepted ADR 0006 specifies immutable channel IDs and confidentiality, durable

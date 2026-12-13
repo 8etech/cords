@@ -63,7 +63,7 @@ def typed_absolute_path(ui, member, source, channel):
     except RuntimeError:
         if prefixed.exists() or intended.exists():
             raise RuntimeError('A destination was published without the expected GUI confirmation')
-        member.locate('Cannot open private staging in the selected folder', timeout=5)
+        member.locate('Choose the destination folder', timeout=5)
         return 'The fallback rejected the typed absolute filename without publication'
     if prefixed.exists():
         ui.record_digest(channel, 1, source, prefixed)

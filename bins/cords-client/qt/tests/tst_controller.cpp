@@ -34,6 +34,18 @@ private slots:
         const auto qmlPath = QStringLiteral(CORDS_QML_DIR);
         qmlRegisterSingletonType(QUrl::fromLocalFile(qmlPath + "/Theme.qml"), "Cords", 1, 0, "Theme");
     }
+#ifdef Q_OS_LINUX
+    void ambiguousFallbackSavePathIsRejected() {
+        QTemporaryDir state;
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        controller.m_poll.stop();
+        controller.saveAttachment("channel", "message", "attachment",
+            QUrl::fromLocalFile(state.filePath("picker//home/testuser/intended.txt")));
+        QCOMPARE(controller.state().value("error").toString(),
+                 QStringLiteral("Choose the destination folder, then enter a file name"));
+        QVERIFY(!controller.busy());
+    }
+#endif
     void productionQmlHoverProfilesAndLayouts() {
         const auto qmlPath = QStringLiteral(CORDS_QML_DIR);
         QTemporaryDir state;

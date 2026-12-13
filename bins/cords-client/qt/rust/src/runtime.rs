@@ -1,4 +1,5 @@
 //! Single-owner orchestration over the existing Client, independent of Qt headers.
+use crate::download_publication::{DownloadPublication, private_file};
 use crate::ffi;
 use anyhow::{Context as _, Result, ensure};
 use cords_client_core::notifications::{self, Approved, Classifier};
@@ -175,7 +176,7 @@ enum AttachmentCompletion {
     Download {
         account: String,
         destination: PathBuf,
-        staging: tempfile::NamedTempFile,
+        staging: DownloadPublication,
     },
 }
 
@@ -618,13 +619,13 @@ impl Worker {
                             && !self.view.burned,
                         "Account cannot publish this download"
                     );
-                    staging.persist_noclobber(&destination).map_err(|error| {
-                        if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    staging.publish(&destination).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
                             anyhow::anyhow!("A file already exists at the selected destination")
                         } else {
                             anyhow::anyhow!(
                                 "Could not save the verified attachment: {}",
-                                error.error.kind()
+                                error.kind()
                             )
                         }
                     })?;
@@ -1444,7 +1445,7 @@ impl Worker {
                 self.transfer_jobs.spawn(async move {
                     let directory = destination.parent().context("Choose a destination directory")?;
                     ensure!(!destination.try_exists()?, "A file already exists at the selected destination");
-                    let mut private = tempfile::tempfile_in(directory)
+                    let (mut private, linkable) = private_file(directory)
                         .context("Cannot open private staging in the selected folder")?;
                     let verification = download.verify(&mut private, |done, total| {
                         progress.send_replace(TransferProgress { id, file: 1, done, total });
@@ -1454,11 +1455,7 @@ impl Worker {
                         () = cancel.wait(id) => anyhow::bail!("Download cancelled. Choose Save to retry."),
                         result = verification => result?,
                     }
-                    std::io::Seek::rewind(&mut private)?;
-                    let mut staging = tempfile::Builder::new().prefix(".cords-download-").tempfile_in(directory)
-                        .context("Cannot prepare publication in the selected folder")?;
-                    std::io::copy(&mut private, staging.as_file_mut())?;
-                    staging.as_file().sync_all()?;
+                    let staging = DownloadPublication::prepare(private, linkable, directory)?;
                     Ok(AttachmentCompletion::Download { account, destination, staging })
                 });
             }

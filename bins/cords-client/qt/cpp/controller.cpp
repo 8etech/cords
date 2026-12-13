@@ -219,7 +219,14 @@ void Controller::prepareAvatar(QUrl file) {
 void Controller::saveAttachment(QString channel, QString message, QString object, QUrl destination) {
     submit([&] {
         if (!destination.isLocalFile()) throw std::runtime_error("Choose a local destination file");
-        m_desktop->save_attachment(rs(channel), rs(message), rs(object), rs(destination.toLocalFile()));
+        const auto path = destination.toLocalFile();
+#ifdef Q_OS_LINUX
+        // Qt's fallback may prefix the current folder to a typed absolute
+        // filename. Refuse that ambiguous result before filesystem access.
+        if (path.contains(QStringLiteral("//")))
+            throw std::runtime_error("Choose the destination folder, then enter a file name");
+#endif
+        m_desktop->save_attachment(rs(channel), rs(message), rs(object), rs(path));
     });
 }
 void Controller::sendWithAttachments(QString channel, QString body, QStringList objects) {
