@@ -239,10 +239,18 @@ Docker applies `--restart unless-stopped` across daemon restarts. For Podman, co
 `podman-restart.service` or translate the containers into managed Quadlet units so they return after
 a reboot; verify this behavior with a planned host restart before inviting users.
 
-### 4. Put HTTPS in front
+### 4. Configure HTTPS
 
-Keep Cords on `127.0.0.1:4849` and use the host's existing TLS reverse proxy. A minimal Caddy site
-is:
+Cords serves HTTPS directly with a TLS 1.3 minimum. Keep its data volume to
+retain the generated `tls-identity.pem`, which contains the private key. Set
+`server.tls.certificate` and `server.tls.private_key` together to supply your
+own PEM files. To request extra DNS or IP SANs and an organization on initial
+generation, set `server.tls.subject_alt_names` and `server.tls.organization`.
+For an HTTPS reverse proxy, keep Cords bound to
+`127.0.0.1:4849` and configure the proxy to verify the upstream certificate.
+Set `server.tls.certificate_export` to a writable path if the proxy needs the
+public certificate for trust. Give the proxy access to the public export only.
+This example assumes the upstream certificate includes `localhost`:
 
 ```caddyfile
 cords.example.com {
@@ -250,12 +258,17 @@ cords.example.com {
         protocols tls1.3
     }
     header Strict-Transport-Security "max-age=31536000"
-    reverse_proxy 127.0.0.1:4849
+    reverse_proxy https://127.0.0.1:4849 {
+        transport http {
+            tls_server_name localhost
+            tls_trust_pool file /etc/caddy/cords-backend.pem
+        }
+    }
 }
 ```
 
 Caddy needs ports 80 and 443 for automatic public certificate issuance. If another proxy is used,
-require certificate validation, prefer TLS 1.3, disable SSL and TLS 1.0/1.1, and forward requests
+require certificate validation and TLS 1.3 or later on both hops, and forward requests
 without rewriting `/.well-known/cords/server` or `/api/v1`.
 
 Allow public ingress only to the reverse proxy. Keep host port 4849 bound to loopback and leave
@@ -362,7 +375,9 @@ sudo -u cords /opt/cords/current/cords-server \
 In another terminal:
 
 ```sh
-curl --fail --silent --show-error --output /dev/null http://127.0.0.1:4849/health/ready
+sudo -u cords /opt/cords/current/cords-server healthcheck \
+  --url https://localhost:4849/health/ready \
+  --ca /var/lib/cords/tls-certificate.pem
 ```
 
 Stop the foreground process after readiness succeeds.

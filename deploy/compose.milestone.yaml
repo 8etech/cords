@@ -24,6 +24,7 @@ services:
       CORDS_SERVER__PUBLIC_ORIGIN: https://192.168.86.54:5848
       CORDS_SERVER__NAME: Cords Encrypted Milestone
       CORDS_SERVER__DATA_DIR: /var/lib/cords
+      CORDS_SERVER__TLS__CERTIFICATE_EXPORT: /var/lib/cords-tls-public/backend.pem
       CORDS_DATABASE__URL: ${CORDS_DATABASE__URL:?required}
       CORDS_DATABASE__MIGRATIONS_DIR: /opt/cords/migrations/postgres
     depends_on:
@@ -31,6 +32,9 @@ services:
         condition: service_healthy
     volumes:
       - server-data:/var/lib/cords
+      - tls-public:/var/lib/cords-tls-public
+    healthcheck:
+      test: ["CMD", "cords-server", "healthcheck", "--ca", "/var/lib/cords-tls-public/backend.pem"]
     mem_limit: 1g
   caddy:
     image: caddy:2.10-alpine
@@ -42,8 +46,10 @@ services:
     volumes:
       - ./Caddyfile.milestone:/etc/caddy/Caddyfile:ro,Z
       - caddy-data:/data
+      - tls-public:/var/lib/cords-tls-public:ro
     mem_limit: 256m
 volumes:
   postgres-data:
   server-data:
   caddy-data:
+  tls-public:

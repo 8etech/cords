@@ -402,7 +402,9 @@ The response MUST be signed by the current server signing key. The signature cov
 
 ## 8.3 TLS and persistent server identity
 
-Clients MUST validate normal Web PKI TLS certificates. Cords server signing keys do not replace TLS.
+Clients MUST validate TLS certificates according to the origin's trust policy.
+Accepted ADR 0015 defines public CA, local CA, and explicit self-signed trust,
+including TLS rotation and its separation from Cords signing identity.
 
 The first accepted server signing key is pinned locally. A later key change requires one of:
 
@@ -824,7 +826,9 @@ HTTPS is used for:
 - Attachment upload and download.
 - Administrative operations.
 
-TLS 1.3 SHOULD be preferred. TLS 1.2 MAY be supported only when the deployment platform requires it and secure cipher configuration is maintained.
+Network-facing Cords application endpoints MUST serve TLS 1.3 or later,
+including through reverse proxies and on internal networks. Accepted ADR 0015
+defines the supported TLS deployment modes.
 
 ## 15.2 WebSocket
 

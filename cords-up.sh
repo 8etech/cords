@@ -11,9 +11,8 @@ readonly POSTGRES_CONTAINER="${INSTANCE}-postgres"
 readonly PUBLIC_ORIGIN="${CORDS_PUBLIC_ORIGIN:-https://cords.archuser.org}"
 readonly SERVER_NAME="${CORDS_SERVER_NAME:-Cords}"
 readonly JOIN_POLICY="${CORDS_JOIN_POLICY:-moderator_approval}"
-readonly PUBLISH="${CORDS_PUBLISH:-0.0.0.0:4849:4848}"  # Restrict production HTTP to the TLS proxy.
-[[ "$PUBLISH" =~ ^[0-9.]+:([0-9]+):4848$ ]] || { printf 'Use IPv4-address:port:4848 for CORDS_PUBLISH\n' >&2; exit 2; }
-readonly HEALTH_PORT="${BASH_REMATCH[1]}"
+readonly PUBLISH="${CORDS_PUBLISH:-0.0.0.0:4849:4848}"  # Restrict upstream access when using an HTTPS proxy.
+[[ "$PUBLISH" =~ ^[0-9.]+:[0-9]+:4848$ ]] || { printf 'Use IPv4-address:port:4848 for CORDS_PUBLISH\n' >&2; exit 2; }
 
 export CORDS_IMAGE_NAME="${CORDS_IMAGE_NAME:-$SERVER_CONTAINER}"
 export CORDS_IMAGE_TAG="${CORDS_IMAGE_TAG:-0.1.0}"
@@ -90,7 +89,7 @@ wait_for_postgres() {
 wait_for_cords() {
   local attempt
   for (( attempt=1; attempt<=60; attempt++ )); do
-    if curl --max-time 2 -fsS -o /dev/null "http://127.0.0.1:$HEALTH_PORT/health/ready" 2>/dev/null; then
+    if docker exec "$SERVER_CONTAINER" cords-server healthcheck --ca /var/lib/cords/tls-certificate.pem >/dev/null 2>&1; then
       return 0
     fi
     sleep 2

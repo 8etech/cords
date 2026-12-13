@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 4848 cords \
     && useradd --uid 4848 --gid 4848 --no-create-home --home-dir /var/lib/cords cords \
-    && install -d -o 4848 -g 4848 /var/lib/cords /opt/cords/migrations/postgres \
+    && install -d -o 4848 -g 4848 /var/lib/cords /var/lib/cords-tls-public /opt/cords/migrations/postgres \
     && rm -rf /usr/bin/apt* /usr/bin/dpkg* /usr/lib/apt /var/lib/dpkg
 COPY --from=builder /source/target/release/cords-server /usr/local/bin/cords-server
 COPY --from=builder --chmod=0755 /source/migrations/postgres /opt/cords/migrations/postgres
@@ -34,6 +34,6 @@ COPY assets/avatar-codec/licenses /opt/cords/licenses/avatar-codec
 USER 4848:4848
 VOLUME ["/var/lib/cords"]
 EXPOSE 4848
-HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 CMD ["cords-server", "healthcheck"]
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 CMD ["cords-server", "healthcheck", "--ca", "/var/lib/cords/tls-certificate.pem"]
 ENTRYPOINT ["cords-server"]
 CMD ["--config", "/opt/cords/server.toml", "serve", "--migrate"]

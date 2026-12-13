@@ -26,13 +26,17 @@ services:
       CORDS_SERVER__PUBLIC_ORIGIN: ${CORDS_SERVER__PUBLIC_ORIGIN:-https://localhost:4848}
       CORDS_SERVER__NAME: ${CORDS_SERVER__NAME:-Cords Development Server}
       CORDS_SERVER__DATA_DIR: /var/lib/cords
+      CORDS_SERVER__TLS__CERTIFICATE_EXPORT: /var/lib/cords-tls-public/backend.pem
       CORDS_DATABASE__URL: postgres://cords:cords-development-only@postgres:5432/cords
       CORDS_DATABASE__MIGRATIONS_DIR: /opt/cords/migrations/postgres
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "cords-server", "healthcheck", "--ca", "/var/lib/cords-tls-public/backend.pem"]
     volumes:
       - server-data:/var/lib/cords
+      - tls-public:/var/lib/cords-tls-public
     ports:
       - "127.0.0.1:4849:4848"
 
@@ -49,8 +53,10 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro,Z
       - caddy-data:/data
+      - tls-public:/var/lib/cords-tls-public:ro
 
 volumes:
   postgres-data:
   server-data:
+  tls-public:
   caddy-data:

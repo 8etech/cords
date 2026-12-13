@@ -11,10 +11,12 @@ import threading
 import time
 
 
-def serve(port, target, certificate, key):
+def serve(port, target, certificate, key, backend_ca):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(certificate, key)
+    backend_context = ssl.create_default_context(cafile=backend_ca)
+    backend_context.minimum_version = ssl.TLSVersion.TLSv1_3
     # An explicit opt-in keeps ordinary acceptance proxies byte-transparent.
     # The control files contain a route ID and fault mode, never HTTP data.
     fault = Path(certificate).parent / 'event-fault'
@@ -45,7 +47,8 @@ def serve(port, target, certificate, key):
             except ssl.SSLError as exc:
                 print('TLS rejection:', exc, flush=True)
                 return
-            with client, socket.create_connection(('127.0.0.1', target), timeout=10) as backend:
+            with client, socket.create_connection(('127.0.0.1', target), timeout=10) as transport, \
+                    backend_context.wrap_socket(transport, server_hostname='localhost') as backend:
                 backend.settimeout(None)
                 withhold_response = threading.Event()
                 attachment_operation = None
@@ -107,5 +110,6 @@ if __name__ == '__main__':
     p.add_argument('target', type=int)
     p.add_argument('certificate')
     p.add_argument('key')
+    p.add_argument('backend_ca')
     a = p.parse_args()
-    serve(a.port, a.target, a.certificate, a.key)
+    serve(a.port, a.target, a.certificate, a.key, a.backend_ca)

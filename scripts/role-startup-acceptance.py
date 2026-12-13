@@ -3,8 +3,8 @@
 
 Uses an explicitly labeled disposable PostgreSQL container and unique schemas.
 Database credentials stay in the inherited environment; private server logs and
-identity files stay outside the source tree. This checks the intended loopback
-HTTP backend, independently of the TLS/MLS acceptance transport.
+identity files stay outside the source tree. This checks the native loopback
+HTTPS endpoint independently of the proxy and MLS acceptance transport.
 """
 import argparse
 import hashlib
@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -54,7 +55,7 @@ def main():
         raise RuntimeError("Invalid owned schema")
     child = None
     checks = []
-    report = {"checks": checks, "transport": "loopback HTTP backend", "passed": False}
+    report = {"checks": checks, "transport": "native loopback HTTPS", "passed": False}
 
     def sql(statement):
         try:
@@ -85,7 +86,8 @@ def main():
     command = [str(binary), "--config", str(config), "--listen", f"127.0.0.1:{listen_port}",
                "--public-origin", f"https://localhost:{listen_port}", "--data-dir", str(work / "data"),
                "--migrations-dir", str(source / "migrations/postgres"), "serve"]
-    endpoint = f"http://127.0.0.1:{listen_port}/health/ready"
+    endpoint = f"https://localhost:{listen_port}/health/ready"
+    trust_file = work / "data" / "tls-certificate.pem"
 
     def stop():
         nonlocal child
@@ -113,7 +115,7 @@ def main():
             if code == 0:
                 raise RuntimeError("Invalid policy unexpectedly succeeded")
             try:
-                urllib.request.urlopen(endpoint, timeout=1).close()
+                socket.create_connection(("127.0.0.1", listen_port), timeout=1).close()
             except (OSError, urllib.error.URLError):
                 return
             raise RuntimeError("Invalid policy opened a listener")
@@ -122,7 +124,9 @@ def main():
             if child.poll() is not None:
                 raise RuntimeError("Server exited before readiness; inspect the private startup log")
             try:
-                with urllib.request.urlopen(endpoint, timeout=1) as response:
+                tls = ssl.create_default_context(cafile=str(trust_file))
+                tls.minimum_version = ssl.TLSVersion.TLSv1_3
+                with urllib.request.urlopen(endpoint, timeout=1, context=tls) as response:
                     if response.status == 204:
                         return
             except (OSError, urllib.error.URLError):

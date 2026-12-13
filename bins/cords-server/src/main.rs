@@ -10,6 +10,8 @@ use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+mod tls;
+
 #[derive(Debug, Parser)]
 #[command(name = "cords-server", version, about = "Cords messaging server")]
 struct Cli {
@@ -33,7 +35,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start the HTTP server.
+    /// Start the HTTPS server.
     Serve {
         /// Apply pending database migrations before serving.
         #[arg(long, conflicts_with = "require_current_schema")]
@@ -59,8 +61,11 @@ enum Command {
     },
     /// Check the local readiness endpoint and exit.
     Healthcheck {
-        #[arg(long, default_value = "http://127.0.0.1:4848/health/ready")]
+        #[arg(long, default_value = "https://localhost:4848/health/ready")]
         url: String,
+        /// Trust this PEM certificate or CA bundle for the readiness check.
+        #[arg(long)]
+        ca: Option<PathBuf>,
     },
 }
 
@@ -101,6 +106,8 @@ struct ServerSettings {
     public_origin: String,
     name: String,
     data_dir: PathBuf,
+    #[serde(default)]
+    tls: tls::Settings,
     #[serde(default)]
     join_policy: cords_server_core::messaging::JoinPolicy,
 }
@@ -193,8 +200,8 @@ async fn load_server_identity(
 #[allow(clippy::too_many_lines)] // Keep the administrative command dispatch visible together.
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Command::Healthcheck { url } = &cli.command {
-        return healthcheck(url).await;
+    if let Command::Healthcheck { url, ca } = &cli.command {
+        return healthcheck(url, ca.as_deref()).await;
     }
 
     init_tracing();
@@ -327,14 +334,20 @@ async fn main() -> Result<()> {
                     .with_store(store),
             )
             .merge(cords_server_core::messaging::router(service));
+            let origin = ServerOrigin::parse(&settings.server.public_origin)?.join("/")?;
+            let acceptor = tls::load(
+                &settings.server.data_dir,
+                origin.host_str().context("public origin has no host")?,
+                &settings.server.tls,
+            )?;
             let listener = TcpListener::bind(settings.server.listen)
                 .await
                 .with_context(|| format!("failed to bind {}", settings.server.listen))?;
             info!(listen = %settings.server.listen, public_origin = %settings.server.public_origin, "Cords server is ready");
-            axum::serve(listener, app)
+            axum::serve(tls::TlsListener::new(listener, acceptor), app)
                 .with_graceful_shutdown(shutdown_signal())
                 .await
-                .context("HTTP server failed")
+                .context("HTTPS server failed")
         }
         Command::Healthcheck { .. } => unreachable!("healthcheck returned before configuration"),
     }
@@ -350,9 +363,18 @@ fn init_tracing() {
         .init();
 }
 
-async fn healthcheck(url: &str) -> Result<()> {
-    let client = reqwest::Client::builder()
+async fn healthcheck(url: &str, ca: Option<&std::path::Path>) -> Result<()> {
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
+        .min_tls_version(reqwest::tls::Version::TLS_1_3)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(ca) = ca {
+        for certificate in rustls_certificates(ca)? {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    let client = builder
         .build()
         .context("failed to initialize healthcheck client")?;
     let response = client
@@ -364,6 +386,13 @@ async fn healthcheck(url: &str) -> Result<()> {
         bail!("readiness endpoint returned {}", response.status());
     }
     Ok(())
+}
+
+fn rustls_certificates(path: &std::path::Path) -> Result<Vec<reqwest::Certificate>> {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject as _};
+    CertificateDer::pem_file_iter(path)?
+        .map(|cert| Ok(reqwest::Certificate::from_der(cert?.as_ref())?))
+        .collect()
 }
 
 async fn shutdown_signal() {

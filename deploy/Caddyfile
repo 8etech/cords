@@ -1,5 +1,12 @@
 {$CORDS_PUBLIC_HOST:localhost}:4848 {
-    tls internal
-    reverse_proxy cords-server:4848
+    tls internal {
+        protocols tls1.3
+    }
+    reverse_proxy https://cords-server:4848 {
+        transport http {
+            tls_server_name localhost
+            tls_trust_pool file /var/lib/cords-tls-public/backend.pem
+        }
+    }
 }
 

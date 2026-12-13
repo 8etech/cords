@@ -328,7 +328,7 @@ class Scenarios:
         alternate = Deployment(alternate_run, self.source)
         try:
             alternate.start()
-            self.deployment.start_proxy(alternate.http_port)
+            self.deployment.start_proxy(alternate.http_port, alternate.backend_ca)
             wait(self.deployment.ready, 30, 'substitution TLS endpoint')
             denial = self.a.op('trust', origin=self.deployment.origin, denied=True)
             assert 'CORDS_SERVER_KEY_CHANGED' in denial, 'Substitution did not reach the native signing-key pin check: ' + denial

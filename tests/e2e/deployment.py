@@ -29,6 +29,7 @@ class Deployment:
             raise RuntimeError('port reservation collision; retry with a fresh run')
         self.origin = f'https://192.168.86.54:{self.port}'
         self.ca = self.run / 'tls/ca.crt'
+        self.backend_ca = self.run / 'tls/backend.crt'
         self.env = os.environ | dict(CORDS_INSTANCE=self.name, CORDS_CONF_DIR=str(self.run / 'config'),
                                      CORDS_IMAGE_NAME=self.name + '-server', CORDS_IMAGE_TAG='e2e',
                                      CORDS_PREBUILT_IMAGE=self.name + '-server:e2e',
@@ -73,6 +74,8 @@ ENTRYPOINT ["cords-server"]
         command(['docker', 'run', '--rm', self.env['CORDS_PREBUILT_IMAGE'], '--help'], stdout=subprocess.DEVNULL)
         self.created = True
         self.lifecycle('up')
+        self.backend_ca.write_text(output('docker', 'exec', self.name + '-server',
+                                          'cat', '/var/lib/cords/tls-certificate.pem') + '\n')
         self.start_proxy()
         self.context = ssl.create_default_context(cafile=str(self.ca))
         wait(self.ready, 90, 'TLS server readiness')
@@ -80,7 +83,7 @@ ENTRYPOINT ["cords-server"]
                       configuration=self.env['CORDS_CONF_DIR'], image=self.env['CORDS_PREBUILT_IMAGE'])
         (self.run / 'deployment.json').write_text(json.dumps(record, indent=2))
 
-    def start_proxy(self, target=None):
+    def start_proxy(self, target=None, backend_ca=None):
         """Replace only this deployment's test-owned proxy, retaining its valid TLS certificate."""
         if self.proxy:
             self.proxy.terminate()
@@ -89,7 +92,7 @@ ENTRYPOINT ["cords-server"]
         proxy_log = (self.run / 'tls-proxy.log').open('a')
         self.proxy = subprocess.Popen([sys.executable, str(Path(__file__).with_name('tls_proxy.py')), str(self.port),
                                        str(target or self.http_port), str(self.ca.parent / 'server.crt'),
-                                       str(self.ca.parent / 'server.key')],
+                                       str(self.ca.parent / 'server.key'), str(backend_ca or self.backend_ca)],
                                       stdout=proxy_log, stderr=subprocess.STDOUT)
         (self.run / 'proxy-process.json').write_text(json.dumps(dict(pid=self.proxy.pid, argv=self.proxy.args)))
         proxy_log.close()
