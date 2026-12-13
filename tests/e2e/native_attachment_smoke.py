@@ -10,6 +10,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -298,7 +299,7 @@ def prepare_save_dialog(window, name, destination):
         raise RuntimeError('Save dialog did not retain the exact synthetic basename')
 
 
-def save_file(window, name, destination):
+def save_file(window, name, destination, *, timeout=45):
     prepare_save_dialog(window, name, destination)
     if destination.exists():
         raise RuntimeError('Synthetic destination already exists before saving')
@@ -311,21 +312,33 @@ def save_file(window, name, destination):
          'trace=%file,fsync,fdatasync', '-p', window.pid],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
     ) as trace:
+        retained = []
+
+        def collect_trace():
+            for raw in trace.stderr:
+                line = raw.decode(errors='replace')
+                if str(DESTINATIONS) in line or '.cords-download-' in line or 'fsync(' in line:
+                    retained.append(line)
+
+        # A full pipe can pause the tracer and the GUI it is observing.
+        collector = threading.Thread(target=collect_trace, daemon=True)
+        collector.start()
         try:
             time.sleep(0.25)
             if trace.poll() is not None:
                 raise RuntimeError('Synthetic save tracing could not attach')
             window.click('Save')
-            window.locate('Attachment saved', timeout=45)
+            window.locate('Attachment saved', timeout=timeout)
         finally:
             if trace.poll() is None:
                 execute('sudo', '-n', 'kill', '-INT', '--', '-' + str(trace.pid))
-            _, calls = trace.communicate(timeout=8)
+            trace.wait(timeout=8)
+            collector.join(timeout=2)
+            if collector.is_alive():
+                raise RuntimeError('Synthetic save tracing did not stop')
             with trace_file.open('a', encoding='utf-8') as output:
                 output.write(f'Expected destination: {destination}\n')
-                for line in calls.decode(errors='replace').splitlines():
-                    if str(DESTINATIONS) in line or '.cords-download-' in line or 'fsync(' in line:
-                        output.write(line + '\n')
+                output.writelines(retained)
     if not destination.is_file():
         raise RuntimeError('Save completed without a file at the verified synthetic destination')
 
@@ -387,7 +400,7 @@ def exercise_route(windows, name, files, removed=None, submit=True):
         member.locate(body, timeout=60)
         for source in files:
             destination = DESTINATIONS / f'{name}-{number}-{source.name}'
-            save_file(member, source.name, destination)
+            save_file(member, source.name, destination, timeout=80)
             record_digest(name, number, source, destination)
         (EVIDENCE / f'{name}-member-{number}.png').write_bytes(member.capture())
 
