@@ -248,18 +248,32 @@ def choose_file(window, name):
     window.locate(name, '730x240+325+500')
 
 
+def fallback_home(window):
+    try:
+        window.point(*window.locate('Home', region='125x46+20+82', timeout=3))
+        window.xdo('click', '1')
+    except RuntimeError:
+        active = window.active()
+        if window.geometry(active) != (600, 508) or 'Save attachment' not in window.xdo('getwindowname', active):
+            raise
+        # The current Qt fallback uses white text on the selected shortcut.
+        # The fixed shortcut is used only on the verified fallback window.
+        window.click_at(80, 102)
+    window.locate(HOME.name, region='445x65+120+10')
+
+
 def prepare_save_dialog(window, name, destination):
     window.click('Save ' + name)
     window.dialog('Save attachment')
     # Qt's Linux fallback dialog presents a filename field and uses the same
     # save contract as a platform dialog supplied by a desktop environment.
-    window.click('Home', region='125x46+20+82')
     if destination.parent == HOME:
-        window.locate(HOME.name, region='445x65+120+10')
+        fallback_home(window)
     elif destination.parent == HOME / 'Downloads':
         window.click('Downloads', region='125x45+20+161')
         window.locate('Downloads', region='445x65+120+10')
     else:
+        fallback_home(window)
         window.click(DESTINATIONS.name, region='410x315+157+88', times=2)
         window.locate(DESTINATIONS.name, region='445x65+120+10')
         if destination.parent != DESTINATIONS:
@@ -544,7 +558,9 @@ def native_outgoing_rejection(windows, password):
     restarted = Window(new_pid)
     restarted.locate('Which account are you using?')
     restarted.click('Alpha')
-    restarted.locate('Log in')
+    restarted.locate('Remove selected account from this device')
+    _, back = restarted.locate('Back to identities')
+    restarted.click_at(540, back - 96)
     restarted.enter(password, confidential=True)
     restarted.key('Return')
     restarted.locate(marker, timeout=50)
