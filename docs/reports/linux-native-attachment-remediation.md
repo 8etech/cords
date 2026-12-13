@@ -259,3 +259,21 @@ cleanup receipt are under
 
 The historical launcher defect `CORDS-DEF-LAUNCHER-001` remains separately
 tracked. These candidate runs launched the packaged client on Linux.
+
+## Pinned-candidate follow-up
+
+These runs reused the application revision and package checksums above.
+
+| Suite revision | Run | Observed result |
+|---|---|---|
+| `11f69942f67b040cdbb0fc411e5d1f7c55dc6b78` | `cords-e2e-20261212-223431-42cbfb` | `014`–`016` passed. The packaged client exited with status 137 during upload and download. Restart preserved empty peer history for the interrupted upload and left no partial download. Explicit retries matched size and SHA-256. Switching to a separate local identity while downloading also left no destination. Reopening Alpha restored access to the original attachment and an explicit retry verified its bytes. |
+| `ba289f896ff792058143955ba1a95d07ba1df064` | `cords-e2e-20261212-224322-890bec` | `OUTGOING-006` and `007` passed controlled request and response interruption with draft preservation and exactly one event. `ATTACHMENT-017` and `018` passed actual packaged sender termination at sealed-before-forwarding and accepted-before-acknowledgement boundaries with one event and one association each. All three attachment receipts matched. `019` reached server readiness after restart and failed in the subsequent native procedure with `CalledProcessError`; full native restart recovery remains open. |
+| `e6fc52945146a15de0bea3a342c9abef2b5f04a0` | `cords-e2e-20261212-225435-854292` | `020` failed to locate the native save-permissions control. `022` could not return to the channel list. `021` and `023` were blocked by fixture setup. These attempts did not establish active-transfer authorization or cryptographic exclusion in the packaged client. |
+
+Each run's structured results, test artifacts and teardown receipt are
+under `/opt/agent/artifacts/cords/<run-id>/`. No application code was changed
+for this follow-up. Interrupted local publication and the nested-path Qt
+fallback check have committed procedures and remain NOT TESTED. Native
+attachment and outgoing release-gate closure remain withheld pending the
+outstanding scope and a consolidated verdict. Daybreak did not launch a
+scan because it denied access for the current workspace.
