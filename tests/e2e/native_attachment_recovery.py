@@ -86,7 +86,7 @@ def exercise(ui, windows, source, password):
                 destination = ui.DESTINATIONS / f'{route}.txt'
                 ui.save_file(peer, source.name, destination, timeout=80)
                 ui.record_digest(route, 2, source, destination)
-                if route == 'recovery-after':
+                if route == 'recovery-accepted':
                     attachment_ready = True
             ui.record(procedure, 'pass', 'Verified the relay interruption, one reconciled event, expected attachment association, and independent recipient observation')
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
@@ -100,7 +100,8 @@ def exercise(ui, windows, source, password):
         ui.record(procedure, 'unavailable', 'A verified accepted attachment was unavailable for the packaged restart procedure')
         return 1
     try:
-        ui.select_channel(peer, 'recovery-after')
+        route = 'recovery-accepted'
+        ui.select_channel(peer, route)
         destination = ui.DESTINATIONS / 'native-server-restart.txt'
         ui.prepare_save_dialog(peer, source.name, destination)
         peer.click('Save')
@@ -115,11 +116,12 @@ def exercise(ui, windows, source, password):
                 peer.locate(f'Save {source.name}')
         if not destination.exists():
             ui.save_file(peer, source.name, destination, timeout=80)
-        ui.record_digest('recovery-after', 2, source, destination)
-        ui.select_channel(owner, 'recovery-after', administrator=True)
+        ui.record_digest(route, 2, source, destination)
+        ui.select_channel(owner, route, administrator=True)
         submit_text(owner, 'Ordinary text after native server restart')
+        peer.activate()
         peer.locate('Ordinary text after native server restart', timeout=90)
-        settled = host('snapshot', route='recovery-after')
+        settled = host('snapshot', route=route)
         if (settled['events'], settled['associations']) != (2, 1):
             raise RuntimeError('Server restart changed the accepted attachment or duplicated an event')
         ui.record(procedure, 'pass', 'Restarted the server during a packaged download, verified the accepted file, and observed ordinary text with original association intact')

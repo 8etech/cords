@@ -19,7 +19,14 @@ def prepare_override(ui, owner, route, capability):
     owner.click_at(420, row)
     owner.key('End')
     owner.key('Return')
-    return owner.locate('Save channel permissions')
+    owner.locate('Deny', f'130x34+382+{row - 17}')
+    _, send_row = owner.locate('Send messages', '170x345+235+225')
+    return 352, send_row + 41
+
+
+def close_settings(owner):
+    owner.activate()
+    owner.click('Close', '215x70+860+30')
 
 
 def apply_override(owner, button):
@@ -29,7 +36,7 @@ def apply_override(owner, button):
 
 def wait_restore(owner):
     owner.click('Restore inheritance')
-    owner.key('Escape')
+    close_settings(owner)
 
 
 def record_failure(ui, procedure, error):
@@ -91,6 +98,7 @@ def exercise(ui, windows):
             failed = True
             record_failure(ui, upload, error)
             ui.record(download, 'unavailable', 'Restored transfer did not produce the attachment needed for the read boundary')
+            close_settings(owner)
             continue
 
         try:
@@ -109,8 +117,7 @@ def exercise(ui, windows):
             if destination.exists() or list(ui.DESTINATIONS.glob('.cords-download-*')):
                 raise RuntimeError('Revoked download left a destination or named publication file')
             (ui.EVIDENCE / f'{mode}-revoked-download.png').write_bytes(recipient.capture())
-            owner.activate()
-            owner.key('Escape')
+            close_settings(owner)
             ui.select_channel(owner, route, administrator=True)
             control = ui.DESTINATIONS / f'{mode}-authorized-recipient.txt'
             ui.save_file(owner, source.name, control, timeout=80)
