@@ -444,7 +444,7 @@ def filesystem_edge_cases(windows, fixture, *, cases=range(6, 11), resume=False)
         prepare_save_dialog(member, fixture.name, destination)
         member.click('Save')
         try:
-            member.locate('Overwrite file', timeout=5)
+            member.locate('Overwrite file', region='225x159+188+168', timeout=5)
         except RuntimeError:
             pass
         else:
@@ -453,10 +453,11 @@ def filesystem_edge_cases(windows, fixture, *, cases=range(6, 11), resume=False)
             active = member.active()
             if member.geometry(active) != (600, 508) or 'Save attachment' not in member.xdo('getwindowname', active):
                 raise RuntimeError('Unrecognized overwrite confirmation window')
-            member.click_at(250, 295)
+            member.click('Yes', region='100x49+199+270')
         member.locate('A file already exists at the selected destination', timeout=40)
         if destination.read_bytes() != sentinel:
             raise RuntimeError('Save changed the pre-existing file')
+        (EVIDENCE / 'existing-destination-refused.png').write_bytes(member.capture())
 
     def removed_folder():
         directory = DESTINATIONS / 'Vanished'
@@ -468,6 +469,7 @@ def filesystem_edge_cases(windows, fixture, *, cases=range(6, 11), resume=False)
         member.locate('Cannot open private staging in the selected folder')
         if destination.exists():
             raise RuntimeError('Save published a file in the disappeared folder')
+        (EVIDENCE / 'removed-destination-refused.png').write_bytes(member.capture())
 
     def full_filesystem():
         directory = DESTINATIONS / 'Small Disk'
