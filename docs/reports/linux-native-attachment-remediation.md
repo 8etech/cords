@@ -120,10 +120,11 @@ The server executable SHA-256 was
 `f7bb6c69635559f950285075e76564b1e8b18fee24965c231d24b4c7e945f301`.
 
 The native runner used one disposable Ubuntu 24.04.5 cloud-init desktop at
-a time, with three independent synthetic vaults in that guest and one
-disposable PostgreSQL 17 deployment. Delayed transfers used the fixture TLS proxy. The
-runner retained structured results incrementally and collected an allowlist
-of application-window screenshots, synthetic traces, and file receipts.
+a time, with 1.5 GiB RAM, one vCPU, three independent synthetic vaults,
+and one disposable PostgreSQL 17 deployment. Delayed transfers used the
+fixture TLS proxy. The runner retained structured results incrementally and
+collected an allowlist of application-window screenshots, synthetic traces,
+and file receipts.
 The shared host's suite lock serialized provisioning. Guest image hashes,
 package and framework identities, and dependency details are in the run
 receipts.
@@ -146,6 +147,26 @@ regression passed with an injected deletion failure, then reopened the
 vault, reclaimed the rejected stage, and retained the pending and
 uncertain stages. All four packaged Qt test groups passed, including
 separate composer receipts for ordinary and attachment submissions.
+
+`CORDS-FUNC-ATTACHMENT-007` passed on the same application revision in
+`cords-e2e-20261212-211135-c04635`. The rebuilt server executable matched
+the packaged server SHA-256. Three independent cloud-init guests used
+`cords-dev` with controlled exits at durable outbox persistence and after
+the relay response, in both public and MLS channels. Each of the four cases
+converged to one message and one attachment association in every client.
+Each client verified the attachment bytes before and after the server
+restart. The build receipt, structured results, and guest identities are
+under `/opt/agent/artifacts/cords/cords-e2e-20261212-211135-c04635/`.
+
+Both executable compatibility procedures passed with the same current
+revision and the verified pre-attachment `0bfb50b644767ab7659c5ddd432f88dbf99128eb`
+counterparts. `CORDS-FUNC-ATTACHMENT-011` preserved ordinary text through
+the older server and explicitly declined attachment staging.
+`CORDS-FUNC-ATTACHMENT-012` gave the older client an upgrade error at the
+first attachment event and preserved its text-only control channel. The
+current client verified the attached content. Binary receipts and teardown
+records are under `/opt/agent/artifacts/cords/cords-e2e-20261212-212358-12beaa/`
+and `/opt/agent/artifacts/cords/cords-e2e-20261212-212415-1f36f3/`.
 
 ## Extended filesystem and outgoing checks
 
@@ -193,19 +214,45 @@ the owner. The failed row remained after the packaged app exited cleanly,
 restarted, and unlocked Alpha's vault.
 
 An additional workstation run passed 70 Rust library tests across identity,
-protocol, crypto, client, server, and storage. The default invocation skipped
-72 tests that require explicit integration setup, including manual fixtures.
-The selected PostgreSQL/TLS procedures above have separate results.
+protocol, crypto, client, server, and storage. The `cords-dev` test also
+passed with the fault-injection feature enabled and verified attachment-key
+redaction. The default server library invocation skipped 72 tests that
+require explicit integration setup, including manual fixtures. The selected
+PostgreSQL/TLS procedures above have separate results. The workstation log
+and packaged Qt results are under
+`/opt/agent/artifacts/cords/cords-attachment-remediation-949210aebf82e7173f283143e36ee99a03276d02/`.
+
+## Active transfer lifecycle
+
+Run `cords-e2e-20261212-212605-3c608a` used the same packages with suite
+`e55266f218058b0f6c68a2eb4ed2f8a3a832ae10`. Run the packaged runner with
+`--attachment-delay --transfer-lifecycle` to reproduce these procedures.
+
+- `CORDS-NATIVE-ATTACHMENT-011` passed. The owner staged a second route's
+  file with upload progress still visible. The original attachment reached
+  its own channel and the second route retained its separate draft.
+- `CORDS-NATIVE-ATTACHMENT-012` and `013` passed with diagnostic retries.
+  Locking and cleanly closing during an active download left no destination
+  through unlock and restart. During the automatic retries, the syscall
+  tracing run timed out before the save notice. Those failures remain in
+  the results. The diagnostic suite `e3d7643667fd90268438d223439065ebbe17b31e`
+  drained trace output as it arrived and allowed more time. Both explicit
+  retries saved 2,380,000 bytes at the exact expected paths and matched the
+  source SHA-256 `ecd4d09850e83f684ddc5e79aad88d15c64214a8fcf0817e7298316f05810185`.
+
+The original results, diagnostic receipts, sanitized screenshots, and
+cleanup receipt are under
+`/opt/agent/artifacts/cords/cords-e2e-20261212-212605-3c608a/`.
 
 ## Acceptance verdicts
 
 | Scope | Verdict | Evidence and remaining gates |
 |---|---|---|
 | `CORDS-DEF-ATTACH-SAVE-001` | PASS for verified fallback publication | Exact destinations and full digests were verified for the original package and candidate. The prior success notice without an independently verified file remains inconclusive. Typed absolute filenames remain unsupported in this fallback dialog. |
-| `CORDS-DEF-ATTACH-NAV-001` | PASS for exercised scheduling | A delayed upload continued while the owner changed channels, composed and sent text, and a peer saw it. The attachment appeared on its originating route. Active download cancellation and explicit retry also passed. |
+| `CORDS-DEF-ATTACH-NAV-001` | PASS for exercised scheduling | A delayed upload continued while the owner changed channels, sent text that a peer saw, and staged a separate route's draft. The attachment appeared on its originating route. Active download cancellation, manual vault lock, clean app close, and explicit retry passed. |
 | Local staging lifecycle | PASS for authenticated and SQLite coverage | Nine definite refusals kept the failed transcripts and left capacity available. A failed deletion rolled back and reopen reclaimed only rejected owned stages. Native lock/unlock during stage ownership was NOT TESTED. |
 | Native attachment submission and retrieval | PASS for three-vault Linux X11 scope | Two public files and one MLS file were independently saved by both recipients. All six byte counts and SHA-256 digests matched. Draft removal, upload and download progress, and explicit retry passed. |
-| Complete packaged Linux attachment acceptance | BLOCKED | Active-transfer revocation, account lock and switch, forced termination, staging a second route during an active transfer, server restart in the packaged-client workflow, and interrupted local publication were NOT TESTED. The guest provided Qt's fallback chooser. Native OS chooser coverage remains BLOCKED. |
+| Complete packaged Linux attachment acceptance | BLOCKED | Active-transfer revocation, switching to a different vault while a transfer is active, forced GUI process termination, server restart in the packaged-client workflow, and interrupted local publication were NOT TESTED. The guest provided Qt's fallback chooser. Native OS chooser coverage remains BLOCKED. |
 | Complete packaged outgoing lifecycle | BLOCKED | Ordinary sends, concurrent upload and text, rejection, cleared composer, permission restoration and post-restart unlock passed. Native interrupted-send uncertainty, preservation of a newly entered draft during that fault, and exactly-once native reconciliation were NOT TESTED in this candidate. |
 | Channel authorization regression | PASS for authenticated PostgreSQL/TLS coverage | Ten procedures passed, including live subscriptions, stale-session denial, and role-driven MLS exclusion and enrollment. The separate attachment procedures covered known-ID retrieval and live Send revocation. |
 | Overall production readiness | BLOCKED | The complete Linux attachment and outgoing gates remain open. Windows and macOS native acceptance remain BLOCKED in this environment. |
