@@ -418,14 +418,15 @@ def scheduling_probe(windows, fixture):
     owner.locate('Attachment upload with independent navigation', timeout=40)
 
 
-def filesystem_edge_cases(windows, fixture):
+def filesystem_edge_cases(windows, fixture, *, cases=range(6, 11), resume=False):
     owner, member, _ = windows
-    create_channel(owner, 'saveedgecases', True)
-    select_channel(owner, 'saveedgecases', administrator=True)
-    choose_file(owner, fixture.name)
-    owner.click_at(550, owner.geometry(owner.main)[1] - 62)
-    owner.enter('Synthetic filesystem edge cases')
-    owner.key('Return')
+    if not resume:
+        create_channel(owner, 'saveedgecases', True)
+        select_channel(owner, 'saveedgecases', administrator=True)
+        choose_file(owner, fixture.name)
+        owner.click_at(550, owner.geometry(owner.main)[1] - 62)
+        owner.enter('Synthetic filesystem edge cases')
+        owner.key('Return')
     select_channel(member, 'saveedgecases')
     member.locate('Synthetic filesystem edge cases', timeout=45)
 
@@ -443,22 +444,23 @@ def filesystem_edge_cases(windows, fixture):
         prepare_save_dialog(member, fixture.name, destination)
         member.click('Save')
         try:
-            member.locate('A file already exists at the selected destination', timeout=5)
+            member.locate('Overwrite file', timeout=5)
         except RuntimeError:
-            for label in ('Replace', 'Yes'):
-                try:
-                    member.point(*member.locate(label, timeout=4))
-                    member.xdo('click', '1')
-                    break
-                except RuntimeError:
-                    continue
-            member.locate('A file already exists at the selected destination')
+            pass
+        else:
+            # This prompt is embedded inside the Qt fallback window. Confirm
+            # only within the recognized prompt, under the verified client PID.
+            active = member.active()
+            if member.geometry(active) != (600, 508) or 'Save attachment' not in member.xdo('getwindowname', active):
+                raise RuntimeError('Unrecognized overwrite confirmation window')
+            member.click_at(250, 295)
+        member.locate('A file already exists at the selected destination', timeout=40)
         if destination.read_bytes() != sentinel:
             raise RuntimeError('Save changed the pre-existing file')
 
     def removed_folder():
         directory = DESTINATIONS / 'Vanished'
-        directory.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700, exist_ok=True)
         destination = directory / 'missing.txt'
         prepare_save_dialog(member, fixture.name, destination)
         directory.rmdir()
@@ -469,7 +471,7 @@ def filesystem_edge_cases(windows, fixture):
 
     def full_filesystem():
         directory = DESTINATIONS / 'Small Disk'
-        directory.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700, exist_ok=True)
         execute('sudo', '-n', 'mount', '-t', 'tmpfs', '-o',
                 f'size=128K,uid={os.getuid()},gid={os.getgid()},mode=0700', 'tmpfs', directory)
         try:
@@ -486,6 +488,8 @@ def filesystem_edge_cases(windows, fixture):
     procedures = ((6, lambda: download_cancel_probe(member, fixture)), (7, standard_folders),
                   (8, no_overwrite), (9, removed_folder), (10, full_filesystem))
     for number, procedure in procedures:
+        if number not in cases:
+            continue
         case_id = f'CORDS-NATIVE-ATTACHMENT-{number:03d}'
         try:
             procedure()
@@ -499,8 +503,13 @@ def filesystem_edge_cases(windows, fixture):
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             failed = True
             record(case_id, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
-            (EVIDENCE / f'{case_id}.png').write_bytes(member.capture())
-            member.key('Escape')
+            screenshot = f'{case_id}-diagnostic.png' if resume else f'{case_id}.png'
+            (EVIDENCE / screenshot).write_bytes(member.capture())
+            for _ in range(2):
+                if member.active() == str(int(member.main)):
+                    break
+                member.key('Escape')
+                time.sleep(0.2)
     return int(failed)
 
 
