@@ -7,7 +7,9 @@ use cords_client_core::{
     accounts::{AccountRegistry, AccountSummary, assess_password},
     client::{Client, JoinIdentity},
     deployment::{
-        ConnectionTest, DeploymentSession, HostKeyReview, SshAuthentication, SshEndpoint,
+        ConnectionTest, DeploymentSession, HostInventory, HostKeyReview, SshAuthentication,
+        SshEndpoint,
+        docker::{self, DockerPlan},
     },
 };
 use cords_protocol::{
@@ -43,6 +45,8 @@ pub(super) enum Command {
     ConfirmDeploymentHost(String),
     VerifyDeploymentSudo(Zeroizing<String>),
     CloseDeploymentPreflight,
+    PrepareDockerDeployment(String, String, String),
+    ApplyDockerDeployment(String, Zeroizing<String>, Arc<AtomicBool>),
     SelectServer(String),
     Authenticate,
     Claim(Zeroizing<String>),
@@ -353,6 +357,8 @@ pub(super) struct Worker {
     join_preview: Option<(String, JoinIdentity)>,
     deployment_host_review: Option<(String, HostKeyReview)>,
     deployment_session: Option<DeploymentSession>,
+    deployment_inventory: Option<HostInventory>,
+    docker_plan: Option<DockerPlan>,
     view: ffi::Snapshot,
     output: Arc<Mutex<Option<ffi::Snapshot>>>,
     last_activity: Instant,
@@ -421,6 +427,8 @@ impl Worker {
             join_preview: None,
             deployment_host_review: None,
             deployment_session: None,
+            deployment_inventory: None,
+            docker_plan: None,
             view: empty_snapshot(),
             output,
             last_activity: Instant::now(),
@@ -1005,6 +1013,8 @@ impl Worker {
         let completed = self.view.completed;
         self.view = empty_snapshot();
         self.deployment_session = None;
+        self.deployment_inventory = None;
+        self.docker_plan = None;
         self.recoveries.clear();
         self.view.completed = completed;
         self.view.accounts = accounts;
@@ -1054,6 +1064,8 @@ impl Worker {
                     | Command::ConfirmDeploymentHost(..)
                     | Command::VerifyDeploymentSudo(..)
                     | Command::CloseDeploymentPreflight
+                    | Command::PrepareDockerDeployment(..)
+                    | Command::ApplyDockerDeployment(..)
                     | Command::SelectServer(..)
                     | Command::Preferences(..)
                     | Command::Password(..)
@@ -1143,6 +1155,8 @@ impl Worker {
             Command::TestDeployment(endpoint, authentication) => {
                 self.deployment_host_review = None;
                 self.deployment_session = None;
+                self.deployment_inventory = None;
+                self.docker_plan = None;
                 self.view.deployment = ffi::DeploymentPreflight::default();
                 match client
                     .test_deployment_connection(&endpoint, authentication)
@@ -1157,16 +1171,19 @@ impl Worker {
                         self.deployment_host_review = Some((self.view.account.clone(), review));
                     }
                     ConnectionTest::Authenticated(inventory, session) => {
-                        self.view.deployment.architecture = inventory.architecture;
-                        self.view.deployment.distribution = inventory.distribution;
-                        self.view.deployment.distribution_like = inventory.distribution_like;
-                        self.view.deployment.distribution_version = inventory.distribution_version;
+                        self.view.deployment.architecture = inventory.architecture.clone();
+                        self.view.deployment.distribution = inventory.distribution.clone();
+                        self.view.deployment.distribution_like =
+                            inventory.distribution_like.clone();
+                        self.view.deployment.distribution_version =
+                            inventory.distribution_version.clone();
                         self.view.deployment.root = inventory.root;
                         self.view.deployment.docker = inventory.docker;
                         self.view.deployment.compose = inventory.compose;
                         self.view.deployment.docker_access = inventory.docker_access;
                         self.view.deployment.passwordless_sudo = inventory.passwordless_sudo;
                         self.deployment_session = Some(session);
+                        self.deployment_inventory = Some(inventory);
                     }
                 }
             }
@@ -1196,7 +1213,56 @@ impl Worker {
             Command::CloseDeploymentPreflight => {
                 self.deployment_session = None;
                 self.deployment_host_review = None;
+                self.deployment_inventory = None;
+                self.docker_plan = None;
                 self.view.deployment = ffi::DeploymentPreflight::default();
+            }
+            Command::PrepareDockerDeployment(name, origin, image) => {
+                self.docker_plan = None;
+                self.view.deployment.plan_id.clear();
+                self.view.deployment.plan_summary.clear();
+                self.view.deployment.stage.clear();
+                self.view.deployment.finished = false;
+                let session = self
+                    .deployment_session
+                    .as_ref()
+                    .context("Test the SSH connection first")?;
+                let inventory = self
+                    .deployment_inventory
+                    .as_ref()
+                    .context("Host prerequisites are unavailable")?;
+                let plan = DockerPlan::new(session, inventory, &name, &origin, &image).await?;
+                self.view.deployment.plan_id = plan.id().into();
+                self.view.deployment.plan_summary = plan.summary();
+                self.view.deployment.plan_needs_password = plan.needs_password();
+                self.docker_plan = Some(plan);
+            }
+            Command::ApplyDockerDeployment(confirmation, password, cancellation) => {
+                let session = self
+                    .deployment_session
+                    .as_ref()
+                    .context("Test the SSH connection first")?;
+                let plan = self
+                    .docker_plan
+                    .as_ref()
+                    .context("Review the installation plan first")?;
+                let output = self.output.clone();
+                let view = &mut self.view;
+                let result = docker::apply(session, client, plan, &confirmation, &password, |stage| {
+                    ensure!(!cancellation.load(Ordering::Acquire), "Deployment stopped before the next operation. Retry uses the same project and keeps its data.");
+                    view.deployment.stage = stage.label().into();
+                    if let Ok(mut slot) = output.lock() { *slot = Some(view.clone()); }
+                    Ok(())
+                }).await;
+                if result.is_ok() {
+                    self.view.deployment.finished = true;
+                    self.view.deployment.stage = "Server created and opened".into();
+                    self.view.deployment.plan_id.clear();
+                    self.docker_plan = None;
+                    self.deployment_session = None;
+                    self.reset_server_views();
+                }
+                result?;
             }
             Command::InspectJoin(origin, file) => {
                 self.join_preview = None;

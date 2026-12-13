@@ -82,7 +82,9 @@ void Controller::apply(const cords::Snapshot &s) {
             {"distributionVersion", qs(s.deployment.distribution_version)}, {"root", s.deployment.root},
             {"docker", s.deployment.docker}, {"compose", s.deployment.compose},
             {"dockerAccess", s.deployment.docker_access}, {"passwordlessSudo", s.deployment.passwordless_sudo},
-            {"sudoVerified", s.deployment.sudo_verified}}},
+            {"sudoVerified", s.deployment.sudo_verified}, {"planId", qs(s.deployment.plan_id)},
+            {"planSummary", qs(s.deployment.plan_summary)}, {"planNeedsPassword", s.deployment.plan_needs_password},
+            {"stage", qs(s.deployment.stage)}, {"finished", s.deployment.finished}}},
         {"canCreate", s.can_create}, {"canApprove", s.can_approve}, {"requestsLoaded", s.requests_loaded}, {"canRoles", s.can_roles}, {"canCreateRoles", s.can_create_roles}, {"canAssign", s.can_assign},
         {"canAudit", s.can_audit}, {"revoked", s.revoked}, {"burned", s.burned}, {"revision", QVariant::fromValue(s.revision)},
         {"rolesActive", s.roles_active}, {"directoryAfter", qs(s.directory_after)}, {"auditAfter", QVariant::fromValue(s.audit_after)},
@@ -239,6 +241,15 @@ void Controller::inspectJoinCertificate(QString origin, QUrl certificate) {
 }
 void Controller::closeDeploymentPreflight() {
     submit([&] { m_desktop->close_deployment_preflight(); });
+}
+void Controller::prepareDockerDeployment(QString name, QString origin, QString image) {
+    submit([&] { m_desktop->prepare_docker_deployment(rs(name), rs(origin), rs(image)); });
+}
+void Controller::applyDockerDeployment(QString confirmation, QString password) {
+    submit([&] { m_desktop->apply_docker_deployment(rs(confirmation), rs(password)); });
+}
+void Controller::cancelDockerDeployment() {
+    m_desktop->cancel_docker_deployment();
 }
 void Controller::testDeployment(QString host, int port, QString username, int method, QUrl key, QString secret) {
     submit([&] {

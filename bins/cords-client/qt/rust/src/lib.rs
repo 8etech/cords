@@ -256,6 +256,11 @@ pub mod ffi {
         docker_access: bool,
         passwordless_sudo: bool,
         sudo_verified: bool,
+        plan_id: String,
+        plan_summary: String,
+        plan_needs_password: bool,
+        stage: String,
+        finished: bool,
     }
     #[derive(Clone, Debug)]
     struct Snapshot {
@@ -394,6 +399,18 @@ pub mod ffi {
         fn confirm_deployment_host(self: &Desktop, fingerprint: String) -> Result<()>;
         fn verify_deployment_sudo(self: &Desktop, password: String) -> Result<()>;
         fn close_deployment_preflight(self: &Desktop) -> Result<()>;
+        fn prepare_docker_deployment(
+            self: &Desktop,
+            name: String,
+            origin: String,
+            image: String,
+        ) -> Result<()>;
+        fn apply_docker_deployment(
+            self: &Desktop,
+            confirmation: String,
+            password: String,
+        ) -> Result<()>;
+        fn cancel_docker_deployment(self: &Desktop);
         fn select_server(self: &Desktop, server: String) -> Result<()>;
         fn authenticate(self: &Desktop) -> Result<()>;
         fn claim_ownership(self: &Desktop, code: String) -> Result<()>;
@@ -532,6 +549,7 @@ pub struct Desktop {
     stopping: Arc<AtomicBool>,
     lock: Arc<LockSignal>,
     transfers: Arc<runtime::TransferSignal>,
+    deployment_cancel: Arc<AtomicBool>,
     environment: Arc<Environment>,
     alerts: Arc<Mutex<std::collections::VecDeque<ffi::Alert>>>,
     scope: Arc<Mutex<Scope>>,
@@ -602,6 +620,7 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
         stopping,
         lock,
         transfers,
+        deployment_cancel: Arc::new(AtomicBool::new(false)),
         environment,
         alerts,
         scope,
@@ -823,6 +842,28 @@ impl Desktop {
 
     pub fn close_deployment_preflight(&self) -> Result<()> {
         self.submit(Command::CloseDeploymentPreflight)
+    }
+
+    pub fn prepare_docker_deployment(
+        &self,
+        name: String,
+        origin: String,
+        image: String,
+    ) -> Result<()> {
+        self.submit(Command::PrepareDockerDeployment(name, origin, image))
+    }
+
+    pub fn apply_docker_deployment(&self, confirmation: String, password: String) -> Result<()> {
+        self.deployment_cancel.store(false, Ordering::Release);
+        self.submit(Command::ApplyDockerDeployment(
+            confirmation,
+            Zeroizing::new(password),
+            self.deployment_cancel.clone(),
+        ))
+    }
+
+    pub fn cancel_docker_deployment(&self) {
+        self.deployment_cancel.store(true, Ordering::Release);
     }
     /// # Errors
     /// Returns a worker submission or input validation error.

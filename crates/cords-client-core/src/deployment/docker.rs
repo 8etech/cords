@@ -1,0 +1,600 @@
+//! Compose deployment using the repository's PostgreSQL and Cords OCI topology.
+use super::{DeploymentSession, HostInventory};
+use crate::client::Client;
+use anyhow::{Context as _, Result, bail, ensure};
+use cords_protocol::{ServerOrigin, messaging::encode};
+use russh::ChannelMsg;
+use serde_json::{Value, json};
+use std::{fmt, time::Duration};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const RELEASE_REPOSITORY: &str = "ghcr.io/firebadnofire/cords";
+const MANIFESTS: &str = "https://ghcr.io/v2/firebadnofire/cords/manifests";
+const RELEASE_KEY: &str = include_str!("../../../../.forgejo/release-keys/cosign.pub");
+const BOOTSTRAP_CODE_LENGTH: usize = 43;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_publishes_only_cords_and_keeps_both_data_volumes() -> Result<()> {
+        let compose = render_compose(
+            "image@sha256:digest",
+            "linux/arm64",
+            "https://host:4848",
+            "Price $5",
+            4848,
+            "fixture-secret",
+        )?;
+        let value: Value = serde_json::from_str(&compose)?;
+        let postgres = &value["services"]["postgres"];
+        let cords = &value["services"]["cords-server"];
+        assert!(postgres["ports"].is_null());
+        assert_eq!(cords["ports"][0], "4848:4848");
+        assert_eq!(cords["platform"], "linux/arm64");
+        assert_eq!(cords["environment"]["CORDS_SERVER__NAME"], "Price $$5");
+        assert_eq!(cords["volumes"][0], "server-data:/var/lib/cords");
+        assert_eq!(
+            postgres["volumes"][0],
+            "postgres-data:/var/lib/postgresql/data"
+        );
+        assert!(prerequisite_commands(Prerequisites::Existing).is_empty());
+        let compose_only = prerequisite_commands(Prerequisites::Debian {
+            engine: false,
+            compose: true,
+        })
+        .join("\n");
+        assert!(compose_only.contains("--no-remove"));
+        assert!(!compose_only.contains("docker.io") && !compose_only.contains("systemctl"));
+        Ok(())
+    }
+
+    #[test]
+    fn reads_bootstrap_fields_from_json_without_using_text_logs() -> Result<()> {
+        let logs = format!(
+            "server_id=untrusted\n{{\"fields\":{{\"message\":\"loaded persistent Cords server identity\",\"server_id\":\"expected\"}}}}\n{{\"fields\":{{\"claim_code\":\"{}\"}}}}\n",
+            "a".repeat(43),
+        );
+        let (server, secret) = bootstrap_from_logs(logs.as_bytes())?;
+        assert_eq!(server, "expected");
+        assert!(secret.is_some());
+        assert!(bootstrap_from_logs(b"untrusted").is_err());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prerequisites {
+    Existing,
+    Debian { engine: bool, compose: bool },
+    Ubuntu { engine: bool, compose: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Direct,
+    PasswordlessSudo,
+    Sudo,
+}
+
+pub struct DockerPlan {
+    id: String,
+    project: String,
+    target: (String, u16, String),
+    origin: ServerOrigin,
+    image: String,
+    platform: &'static str,
+    docker_endpoint: String,
+    server_name: String,
+    port: u16,
+    access: Access,
+    install: Prerequisites,
+    compose: Zeroizing<String>,
+}
+
+impl fmt::Debug for DockerPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DockerPlan")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DockerPlan {
+    /// Prepare a deployment for review. This operation changes no remote state.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported architecture, prerequisites or configuration.
+    pub async fn new(
+        session: &DeploymentSession,
+        inventory: &HostInventory,
+        name: &str,
+        origin: &str,
+        image: &str,
+    ) -> Result<Self> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 100 && !name.contains(char::is_control),
+            "Enter a server display name of 1 to 100 characters"
+        );
+        let origin = ServerOrigin::parse(origin).context("Enter a bare HTTPS server origin")?;
+        let url = origin.join("/")?;
+        let port = url.port_or_known_default().context("Missing HTTPS port")?;
+        let platform = match inventory.architecture.as_str() {
+            "x86_64" | "amd64" => "linux/amd64",
+            "aarch64" | "arm64" => "linux/arm64",
+            _ => bail!("Docker deployment requires an AMD64 or ARM64 Linux host"),
+        };
+        let install = match (inventory.docker, inventory.compose) {
+            (true, true) => Prerequisites::Existing,
+            (docker, compose) => match (
+                inventory.distribution.as_str(),
+                inventory.distribution_version.as_str(),
+            ) {
+                ("debian", "13") => Prerequisites::Debian {
+                    engine: !docker,
+                    compose: !compose,
+                },
+                ("ubuntu", "24.04") => Prerequisites::Ubuntu {
+                    engine: !docker,
+                    compose: !compose,
+                },
+                _ => bail!(
+                    "Install Docker Engine and Docker Compose v2 on this distribution, then test the connection again"
+                ),
+            },
+        };
+        let access = if inventory.root
+            || (inventory.docker_access && install == Prerequisites::Existing && port >= 1024)
+        {
+            Access::Direct
+        } else if inventory.passwordless_sudo {
+            Access::PasswordlessSudo
+        } else {
+            Access::Sudo
+        };
+        let image = resolve_image(image, platform).await?;
+        let id = Uuid::now_v7().simple().to_string();
+        let docker_endpoint = if access == Access::Direct {
+            inventory
+                .docker_endpoint
+                .clone()
+                .unwrap_or_else(|| "unix:///var/run/docker.sock".into())
+        } else {
+            "unix:///var/run/docker.sock".into()
+        };
+        let project = format!("cords-{id}");
+        let password = Zeroizing::new(encode(cords_crypto::protection::random_key().as_ref()));
+        let compose = render_compose(&image, platform, origin.as_str(), name, port, &password)?;
+        let (host, ssh_port, user) = session.target();
+        Ok(Self {
+            id,
+            project,
+            target: (host.into(), ssh_port, user.into()),
+            origin,
+            image,
+            platform,
+            docker_endpoint,
+            server_name: name.into(),
+            port,
+            access,
+            install,
+            compose,
+        })
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn needs_password(&self) -> bool {
+        self.access == Access::Sudo
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let (host, port, user) = &self.target;
+        let prerequisites = if self.install == Prerequisites::Existing {
+            "Use the existing Docker Engine and Compose."
+        } else {
+            "Refresh the OS package index and install the missing Docker or Compose packages. Start and enable Docker only if installing the engine."
+        };
+        format!(
+            "{} on {}\nSSH: {}@{}:{}\nImage: {} ({})\nHTTPS: port {} on all host interfaces\n{}\nVerify the image with Cosign and the Cords release key. Create project {} and private configuration under ~/.local/share/cords-deployments, with separate persistent Cords and PostgreSQL volumes.",
+            self.server_name,
+            self.origin,
+            user,
+            host,
+            port,
+            self.image,
+            self.platform,
+            self.port,
+            prerequisites,
+            self.project
+        )
+    }
+}
+
+async fn resolve_image(input: &str, platform: &str) -> Result<String> {
+    use std::fmt::Write as _;
+    let requested = input.trim();
+    let reference = if requested.is_empty() {
+        "latest".into()
+    } else {
+        let input = requested
+            .strip_prefix(RELEASE_REPOSITORY)
+            .and_then(|value| value.strip_prefix('@'))
+            .unwrap_or(requested);
+        let hex = input
+            .strip_prefix("sha256:")
+            .context("Enter an official Cords image SHA-256 digest")?;
+        ensure!(
+            hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "The Cords image digest must contain 64 hexadecimal digits"
+        );
+        format!("sha256:{}", hex.to_ascii_lowercase())
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let token: Value = http
+        .get("https://ghcr.io/token")
+        .query(&[
+            ("service", "ghcr.io"),
+            ("scope", "repository:firebadnofire/cords:pull"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let token = token["token"]
+        .as_str()
+        .context("The registry did not provide anonymous Cords image access")?;
+    let mut response = http.get(format!("{MANIFESTS}/{reference}"))
+        .header(reqwest::header::ACCEPT, "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json")
+        .bearer_auth(token).send().await?.error_for_status()
+        .context("The requested Cords container release is unavailable")?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= 1024 * 1024,
+            "The Cords release manifest exceeded 1 MiB"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let architecture = platform.trim_start_matches("linux/");
+    let manifest: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        manifest["manifests"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| {
+                entry["platform"]["os"] == "linux"
+                    && entry["platform"]["architecture"] == architecture
+            })),
+        "The official Cords release does not list an image for {platform}"
+    );
+    let mut resolved = String::from("sha256:");
+    for byte in cords_protocol::messaging::decode(&cords_protocol::messaging::hash(&bytes))? {
+        write!(resolved, "{byte:02x}")?;
+    }
+    ensure!(
+        reference == "latest" || resolved == reference,
+        "Registry manifest digest does not match the requested Cords release"
+    );
+    Ok(format!("{RELEASE_REPOSITORY}@{resolved}"))
+}
+
+fn render_compose(
+    image: &str,
+    platform: &str,
+    origin: &str,
+    name: &str,
+    port: u16,
+    password: &str,
+) -> Result<Zeroizing<String>> {
+    // JSON is a valid Compose document. Literal dollar signs in user input
+    // must survive Compose interpolation.
+    let name = name.replace('$', "$$");
+    let document = json!({
+        "services": {
+            "postgres": {
+                "image": "docker.io/library/postgres:17-bookworm", "platform": platform,
+                "restart": "unless-stopped",
+                "environment": { "POSTGRES_DB": "cords", "POSTGRES_USER": "cords", "POSTGRES_PASSWORD": password },
+                "volumes": ["postgres-data:/var/lib/postgresql/data"],
+                "healthcheck": { "test": ["CMD", "pg_isready", "-U", "cords", "-d", "cords"],
+                    "interval": "5s", "timeout": "3s", "retries": 20 },
+            },
+            "cords-server": {
+                "image": image, "platform": platform, "restart": "unless-stopped",
+                "command": ["--config", "/opt/cords/server.toml", "serve", "--migrate"],
+                "environment": {
+                    "CORDS_SERVER__NAME": name, "CORDS_SERVER__PUBLIC_ORIGIN": origin,
+                    "CORDS_DATABASE__URL": format!("postgres://cords:{password}@postgres:5432/cords"),
+                },
+                "depends_on": { "postgres": { "condition": "service_healthy" } },
+                "volumes": ["server-data:/var/lib/cords"], "ports": [format!("{port}:4848")],
+                "healthcheck": { "test": ["CMD", "cords-server", "healthcheck", "--ca",
+                    "/var/lib/cords/tls-certificate.pem"], "interval": "5s", "timeout": "4s", "retries": 24 },
+            }
+        },
+        "volumes": { "server-data": {}, "postgres-data": {} }
+    });
+    Ok(Zeroizing::new(serde_json::to_string(&document)?))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    VerifyImage,
+    Prerequisites,
+    WriteConfiguration,
+    StartServices,
+    VerifyReadiness,
+    EnrollOwner,
+}
+
+impl Stage {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VerifyImage => "Verifying the Cords release signature",
+            Self::Prerequisites => "Preparing Docker and Compose",
+            Self::WriteConfiguration => "Writing private deployment configuration",
+            Self::StartServices => "Starting PostgreSQL and Cords",
+            Self::VerifyReadiness => "Verifying HTTPS and Cords server identity",
+            Self::EnrollOwner => "Enrolling this account as server owner",
+        }
+    }
+}
+
+/// Apply the exact plan reviewed in the UI. Cancellation takes effect between stages.
+///
+/// # Errors
+/// Returns an error if confirmation, prerequisites, SSH execution or ownership enrollment fails.
+pub async fn apply(
+    session: &DeploymentSession,
+    client: &mut Client,
+    plan: &DockerPlan,
+    confirmation: &str,
+    sudo: &str,
+    mut stage: impl FnMut(Stage) -> Result<()>,
+) -> Result<()> {
+    let (host, port, user) = session.target();
+    ensure!(
+        confirmation == plan.id
+            && (host, port, user) == (&*plan.target.0, plan.target.1, &*plan.target.2),
+        "Review and confirm this installation first"
+    );
+    ensure!(
+        !plan.needs_password() || (!sudo.is_empty() && !sudo.contains(['\r', '\n', '\0'])),
+        "Enter your sudo password"
+    );
+    let directory = format!("$HOME/.local/share/cords-deployments/{}", plan.project);
+    let image = &plan.image;
+    stage(Stage::VerifyImage)?;
+    let verify =
+        format!("command -v cosign >/dev/null && cosign verify --key /dev/stdin '{image}'");
+    run(
+        session,
+        &verify,
+        RELEASE_KEY.as_bytes(),
+        "Install Cosign on the host and verify that the selected image is signed by Cords",
+    )
+    .await?;
+    stage(Stage::Prerequisites)?;
+    if plan.install != Prerequisites::Existing {
+        for command in prerequisite_commands(plan.install) {
+            privileged(
+                session,
+                plan.access,
+                sudo,
+                &command,
+                "Docker prerequisite installation failed; inspect the host package manager",
+            )
+            .await?;
+        }
+    }
+    let docker = format!("docker --host '{}'", plan.docker_endpoint);
+    privileged(
+        session,
+        plan.access,
+        sudo,
+        &format!("{docker} compose version >/dev/null && {docker} info >/dev/null"),
+        "Docker Compose or the Docker daemon is unavailable to the selected account",
+    )
+    .await?;
+    stage(Stage::WriteConfiguration)?;
+    let configure = format!(
+        r#"set -eu
+umask 077
+dir="{directory}"
+mkdir -p -- "$dir"
+tmp=$(mktemp "$dir/compose.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp"
+if ! ln -- "$tmp" "$dir/compose.json" 2>/dev/null; then cmp -s -- "$tmp" "$dir/compose.json"; fi"#
+    );
+    run(
+        session,
+        &configure,
+        plan.compose.as_bytes(),
+        "The deployment directory could not be written or contains a different configuration",
+    )
+    .await?;
+    stage(Stage::StartServices)?;
+    let compose = format!(
+        "{docker} compose --project-name '{}' --file \"{directory}/compose.json\"",
+        plan.project
+    );
+    privileged(
+        session,
+        plan.access,
+        sudo,
+        &format!("{compose} pull"),
+        "Docker could not pull the reviewed image for this architecture",
+    )
+    .await?;
+    privileged(session, plan.access, sudo, &format!(
+        "test \"$({docker} image inspect --format '{{{{ index .Config.Labels \"chat.cords.native-https\" }}}}' '{image}')\" = 'v1'"
+    ), "The selected signed release does not advertise native HTTPS support").await?;
+    privileged(session, plan.access, sudo, &format!("{compose} up -d --no-build --wait --wait-timeout 150"),
+        "Compose could not start the project. Check the selected host port, image availability, disk space, and Docker service state").await?;
+    stage(Stage::VerifyReadiness)?;
+    let certificate = privileged(
+        session,
+        plan.access,
+        sudo,
+        &format!("{compose} exec -T cords-server cat /var/lib/cords/tls-certificate.pem"),
+        "Could not retrieve the public deployment certificate over SSH",
+    )
+    .await?;
+    let logs = privileged(
+        session,
+        plan.access,
+        sudo,
+        &format!("{compose} logs --no-color --no-log-prefix --tail 200 cords-server"),
+        "Could not retrieve the deployed Cords server identity over SSH",
+    )
+    .await?;
+    let (server_id, code) = bootstrap_from_logs(&logs)?;
+    let preview = client
+        .inspect_join_with_pem(plan.origin.as_str(), Some(certificate.to_vec()))
+        .await
+        .context(
+            "The HTTPS origin is unreachable or does not present the SSH-verified certificate",
+        )?;
+    ensure!(
+        preview.server_id == server_id,
+        "The HTTPS endpoint Cords identity differs from the deployed instance"
+    );
+    stage(Stage::EnrollOwner)?;
+    client
+        .enroll_deployed_server(&preview, code.as_ref().map(|value| value.as_str()))
+        .await
+}
+
+fn prerequisite_commands(install: Prerequisites) -> Vec<String> {
+    let (engine, compose, plugin) = match install {
+        Prerequisites::Existing => return Vec::new(),
+        Prerequisites::Debian { engine, compose } => (engine, compose, "docker-compose"),
+        Prerequisites::Ubuntu { engine, compose } => (engine, compose, "docker-compose-v2"),
+    };
+    let mut commands = vec!["apt-get update".into()];
+    if engine {
+        commands.push(
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends docker.io"
+                .into(),
+        );
+    }
+    if compose {
+        commands.push(format!(
+            "if ! docker compose version >/dev/null 2>&1; then
+if apt-cache show docker-compose-plugin >/dev/null 2>&1; then
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends docker-compose-plugin
+else DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends {plugin}
+fi; fi"
+        ));
+    }
+    if engine {
+        commands.push("systemctl enable --now docker".into());
+    }
+    commands
+}
+
+fn bootstrap_from_logs(logs: &[u8]) -> Result<(String, Option<Zeroizing<String>>)> {
+    let mut identity = None;
+    let mut code = None;
+    for line in logs.split(|byte| *byte == b'\n') {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let fields = &record["fields"];
+        if matches!(
+            fields["message"].as_str(),
+            Some(
+                "loaded persistent Cords server identity"
+                    | "created a new persistent Cords server identity; verify that the data volume is durable"
+            )
+        ) {
+            identity = fields["server_id"].as_str().map(str::to_owned);
+        }
+        if let Some(value) = fields["claim_code"].as_str()
+            && value.len() == BOOTSTRAP_CODE_LENGTH
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            code = Some(Zeroizing::new(value.to_owned()));
+        }
+    }
+    Ok((
+        identity.context("No persistent Cords server identity was reported")?,
+        code,
+    ))
+}
+
+async fn privileged(
+    session: &DeploymentSession,
+    access: Access,
+    sudo: &str,
+    command: &str,
+    error: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if access == Access::Direct {
+        return run(session, command, &[], error).await;
+    }
+    // Expand the project path with the SSH user's HOME, independently of sudo.
+    let command = command.replace("$HOME", "${CORDS_DEPLOYMENT_HOME}");
+    let escaped = command.replace('\'', "'\"'\"'");
+    let flags = if access == Access::Sudo {
+        "-k -S -p ''"
+    } else {
+        "-n"
+    };
+    let command = format!("sudo {flags} -- env CORDS_DEPLOYMENT_HOME=\"$HOME\" sh -c '{escaped}'");
+    let input = Zeroizing::new(if access == Access::Sudo {
+        format!("{sudo}\n")
+    } else {
+        String::new()
+    });
+    run(session, &command, input.as_bytes(), error).await
+}
+
+async fn run(
+    session: &DeploymentSession,
+    command: &str,
+    input: &[u8],
+    error: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    tokio::time::timeout(Duration::from_secs(360), async {
+        let mut channel = session.0.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        if !input.is_empty() {
+            channel.data(input).await?;
+        }
+        channel.eof().await?;
+        let mut output = Zeroizing::new(Vec::new());
+        let mut status = None;
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Data { data } if output.len() + data.len() <= 512 * 1024 => {
+                    output.extend_from_slice(&data)
+                }
+                ChannelMsg::Data { .. } => bail!("Remote command output exceeded 512 KiB"),
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                _ => (),
+            }
+        }
+        ensure!(status == Some(0), "{error}");
+        Ok(output)
+    })
+    .await
+    .context("The remote operation timed out; review the existing deployment before retrying")?
+}

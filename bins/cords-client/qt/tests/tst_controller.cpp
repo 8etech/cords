@@ -70,6 +70,16 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(createButton, "click"));
         QTRY_VERIFY(create->property("opened").toBool());
         QVERIFY(capture("create-server"));
+        auto *install = create->findChild<QObject *>("confirmDockerInstallation");
+        QVERIFY(install && !install->property("visible").toBool());
+        controller.m_state.insert("deployment", QVariantMap{
+            {"planId", "fixture-plan"}, {"planSummary", "Fixture only. Create one isolated Compose project."},
+            {"planNeedsPassword", false}, {"finished", false}});
+        emit controller.stateChanged();
+        QVERIFY(create->setProperty("reviewRequested", true));
+        QTRY_VERIFY(install->property("visible").toBool());
+        QCOMPARE(install->property("text").toString(), QStringLiteral("Confirm and install on host"));
+        QVERIFY(capture("review-docker-installation"));
         QVERIFY(QMetaObject::invokeMethod(create, "close"));
         QVERIFY(QMetaObject::invokeMethod(add, "open"));
         QTRY_VERIFY(add->property("opened").toBool());

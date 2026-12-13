@@ -1,4 +1,5 @@
-//! Read-only deployment preflight shared by desktop and other frontends.
+//! Deployment operations shared by desktop and other frontends.
+pub mod docker;
 use anyhow::{Context as _, Result, ensure};
 use russh::{
     ChannelMsg, client,
@@ -97,7 +98,7 @@ pub enum ConnectionTest {
     Authenticated(HostInventory, DeploymentSession),
 }
 
-pub struct DeploymentSession(client::Handle<HostVerifier>);
+pub struct DeploymentSession(client::Handle<HostVerifier>, SshEndpoint);
 
 impl std::fmt::Debug for DeploymentSession {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -106,6 +107,10 @@ impl std::fmt::Debug for DeploymentSession {
 }
 
 impl DeploymentSession {
+    #[must_use]
+    pub fn target(&self) -> (&str, u16, &str) {
+        (&self.1.host, self.1.port, &self.1.user)
+    }
     /// Check sudo authentication with a no-op. Keep the password on SSH stdin.
     ///
     /// # Errors
@@ -150,12 +155,15 @@ pub struct HostInventory {
     pub compose: bool,
     pub docker_access: bool,
     pub passwordless_sudo: bool,
+    pub(crate) docker_endpoint: Option<String>,
 }
 
-const INVENTORY_COMMAND: &str = "set -e; uname -m; id -u; \
+const INVENTORY_COMMAND: &str = "set -e; uname -m; uid=$(id -u); printf '%s\n' \"$uid\"; \
     if command -v docker >/dev/null 2>&1; then echo yes; else echo no; fi; \
     if docker compose version >/dev/null 2>&1; then echo yes; else echo no; fi; \
-    if docker info >/dev/null 2>&1; then echo yes; else echo no; fi; \
+    if docker --host unix:///var/run/docker.sock info >/dev/null 2>&1; then echo system; \
+    elif docker --host \"unix:///run/user/$uid/docker.sock\" info >/dev/null 2>&1; then echo rootless; \
+    else echo none; fi; \
     if sudo -n -k -- true >/dev/null 2>&1; then echo yes; else echo no; fi; cat /etc/os-release";
 
 impl HostInventory {
@@ -166,13 +174,20 @@ impl HostInventory {
             .context("Missing remote architecture")?
             .to_owned();
         let uid: u32 = lines.next().context("Missing remote account ID")?.parse()?;
-        let mut flag = || match lines.next() {
+        let flag = |line| match line {
             Some("yes") => Ok(true),
             Some("no") => Ok(false),
             _ => anyhow::bail!("Invalid remote prerequisite result"),
         };
-        let (docker, compose, docker_access, passwordless_sudo) =
-            (flag()?, flag()?, flag()?, flag()?);
+        let docker = flag(lines.next())?;
+        let compose = flag(lines.next())?;
+        let docker_endpoint = match lines.next() {
+            Some("system") => Some("unix:///var/run/docker.sock".into()),
+            Some("rootless") => Some(format!("unix:///run/user/{uid}/docker.sock")),
+            Some("none") => None,
+            _ => anyhow::bail!("Invalid Docker socket inventory"),
+        };
+        let passwordless_sudo = flag(lines.next())?;
         let fields: std::collections::BTreeMap<_, _> =
             lines.filter_map(|line| line.split_once('=')).collect();
         let field = |name| {
@@ -194,7 +209,8 @@ impl HostInventory {
             root: uid == 0,
             docker,
             compose,
-            docker_access,
+            docker_access: docker_endpoint.is_some(),
+            docker_endpoint,
             passwordless_sudo,
         })
     }
@@ -228,7 +244,9 @@ pub(crate) async fn test_connection(
         observed: observed.clone(),
     };
     let config = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(15)),
+        inactivity_timeout: Some(Duration::from_secs(45)),
+        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_max: 3,
         ..Default::default()
     };
     let connection = tokio::time::timeout(
@@ -312,7 +330,7 @@ pub(crate) async fn test_connection(
     let text = String::from_utf8(output).context("Host inventory is not UTF-8")?;
     Ok(ConnectionTest::Authenticated(
         HostInventory::parse(&text)?,
-        DeploymentSession(session),
+        DeploymentSession(session, endpoint.clone()),
     ))
 }
 
@@ -479,7 +497,7 @@ mod tests {
             session.channel_success(channel)?;
             session.data(
                 channel,
-                b"aarch64\n1000\nyes\nno\nno\nno\nID=debian\nVERSION_ID=13\n".to_vec(),
+                b"aarch64\n1000\nyes\nno\nnone\nno\nID=debian\nVERSION_ID=13\n".to_vec(),
             )?;
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;

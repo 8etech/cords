@@ -290,6 +290,32 @@ after reconnecting. An independently trusted terminating proxy has its own
 certificate lifecycle. Its upstream trust store must also be updated when changing
 the backend certificate.
 
+### Desktop deployment over SSH
+
+Use **Add Server → Create a Server** in the desktop client. Test the SSH
+connection, verify any new SSH host fingerprint, and enter the public HTTPS
+origin. The desktop resolves the official release to an immutable image digest
+for the detected Linux architecture. A digest override must also refer to the
+official release repository. The host must already have Cosign to verify the
+release signature with the bundled public key. The selected release must
+advertise native HTTPS support.
+
+The review shows the SSH target, image digest, HTTPS port, prerequisite changes,
+project name, and persistent storage before you confirm. The installer uses a
+local Docker socket on the SSH host. Missing Docker or Compose packages can be
+installed on Debian 13 and Ubuntu 24.04 from configured repositories. Other
+Linux distributions require working Docker Engine and Compose v2 before
+installation. The current wizard configures direct HTTPS. Use the operator
+reverse-proxy procedure above for other topologies.
+
+The application owns one Compose project, two named data volumes, and private
+configuration under `~/.local/share/cords-deployments/<project>`. If deployment
+stops, retry from the same review to retain the project and its volumes. If the
+application has closed, inspect the existing project with
+`docker compose -p <project> -f <directory>/compose.json ps` using the same
+Docker access mode. Starting a new review creates a separate project. Keep
+existing data volumes and configuration until recovery is complete.
+
 ## Path B: unpacked tarball without a container
 
 The tarball contains `cords-server`, `migrations/postgres/`, `server.toml.example`, `README.md` and

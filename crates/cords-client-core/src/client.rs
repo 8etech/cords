@@ -65,6 +65,8 @@ fn transport_connect_error(error: &anyhow::Error) -> bool {
 #[derive(Default, Serialize, Deserialize)]
 struct Durable {
     #[serde(default)]
+    deployment_enrollments: std::collections::BTreeSet<String>,
+    #[serde(default)]
     tls_rotation_pins: BTreeMap<String, TlsRotationPin>,
     #[serde(default)]
     deployment_ssh_hosts: BTreeMap<String, String>,
@@ -956,6 +958,12 @@ impl Client {
             .durable
             .servers
             .values()
+            .filter(|server| {
+                !self
+                    .durable
+                    .deployment_enrollments
+                    .contains(&server.server_id)
+            })
             .map(|s| ServerListing {
                 name: self.server_name(&s.server_id),
                 admission_state: s.admission_state.clone(),
@@ -1737,6 +1745,56 @@ impl Client {
     /// Returns an error if verification fails or either identity changes.
     pub async fn trust_inspected(&mut self, preview: &JoinIdentity) -> Result<Status> {
         self.trust_identity(&preview.origin, Some(preview)).await
+    }
+
+    pub(crate) async fn enroll_deployed_server(
+        &mut self,
+        preview: &JoinIdentity,
+        code: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            self.background_foreground.is_none(),
+            "Another server operation is active"
+        );
+        let foreground = self.active_snapshot()?;
+        if !self.durable.servers.contains_key(&preview.server_id) {
+            self.durable
+                .deployment_enrollments
+                .insert(preview.server_id.clone());
+        }
+        self.background_foreground = Some(Box::new(foreground));
+        let result = async {
+            self.trust_inspected(preview).await?;
+            if self.durable.ownership_state == "UNCLAIMED" {
+                let code =
+                    code.context("Server bootstrap code is unavailable; inspect its private logs")?;
+                self.claim_ownership(code).await?;
+            } else {
+                ensure!(
+                    preview.owner_account_id.as_deref() == Some(self.status().account_id.as_str()),
+                    "The server is already owned by a different account"
+                );
+                let status = self.request_admission().await?;
+                ensure!(
+                    status.admission_state == "active",
+                    "The owner is not active on the deployed server"
+                );
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        let foreground = self
+            .background_foreground
+            .take()
+            .context("Deployment foreground was lost")?;
+        if let Err(error) = result {
+            self.activate_snapshot(*foreground)?;
+            return Err(error);
+        }
+        self.durable
+            .deployment_enrollments
+            .remove(&preview.server_id);
+        self.persist(&[], &[]).await
     }
 
     /// # Errors

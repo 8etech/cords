@@ -1075,11 +1075,20 @@ Item {
         title: "Create a Server"
         property url keyFile: ""
         property bool requested: false
+        property bool reviewRequested: false
+        property bool cancelRequested: false
         readonly property var preflight: shell.desktop.state.deployment || ({})
         readonly property bool hasResult: requested && !shell.desktop.busy
-        onAboutToShow: requested = false
+        readonly property bool reviewing: reviewRequested && (!!preflight.planId || !!preflight.finished)
+        closePolicy: shell.desktop.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
+        onAboutToShow: {
+            requested = false;
+            reviewRequested = false;
+            cancelRequested = false;
+        }
         onClosed: {
             sshSecret.clear();
+            installSudoPassword.clear();
             if (!shell.desktop.busy)
                 shell.desktop.closeDeploymentPreflight();
         }
@@ -1103,6 +1112,9 @@ Item {
                 id: createForm
                 width: createScroll.availableWidth
                 spacing: 10
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: !createServer.reviewing
                 CordsField {
                     id: serverDisplayName
                     Layout.fillWidth: true
@@ -1228,6 +1240,31 @@ Item {
                     text: "Verify sudo access"
                     onClicked: deploymentSudo.open()
                 }
+                CordsField {
+                    id: deploymentOrigin
+                    Layout.fillWidth: true
+                    visible: createServer.hasResult && !!createServer.preflight.architecture
+                    placeholderText: "Public HTTPS origin, including port if needed"
+                    help: "Example: https://cords.example.com:4848"
+                }
+                CordsField {
+                    id: deploymentImage
+                    Layout.fillWidth: true
+                    visible: deploymentOrigin.visible
+                    placeholderText: "Official Cords image digest (optional)"
+                    help: "Leave blank to use the latest official release. The host must have Cosign available."
+                }
+                CordsButton {
+                    visible: deploymentOrigin.visible
+                    enabled: !shell.desktop.busy && serverDisplayName.text.trim().length > 0
+                             && deploymentOrigin.text.trim().length > 0
+                    text: "Review installation"
+                    primary: true
+                    onClicked: {
+                        createServer.reviewRequested = true;
+                        shell.desktop.prepareDockerDeployment(serverDisplayName.text, deploymentOrigin.text, deploymentImage.text);
+                    }
+                }
                 CordsCheck { id: showDeploymentAdvanced; text: "Advanced" }
                 ColumnLayout {
                     Layout.fillWidth: true
@@ -1239,7 +1276,64 @@ Item {
                         text: "Native installation is unavailable in this build."
                     }
                 }
-                CordsButton { text: "Close"; onClicked: createServer.close() }
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: createServer.reviewing
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        text: createServer.preflight.planSummary || ""
+                    }
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        visible: text.length > 0
+                        text: createServer.preflight.stage || ""
+                    }
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        visible: createServer.cancelRequested && shell.desktop.busy
+                        text: "Stopping after the current operation."
+                    }
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        visible: !shell.desktop.busy && text.length > 0
+                        text: shell.desktop.state.error || ""
+                    }
+                    CordsField {
+                        id: installSudoPassword
+                        Layout.fillWidth: true
+                        visible: !!createServer.preflight.planNeedsPassword && !createServer.preflight.finished && !shell.desktop.busy
+                        placeholderText: "Sudo password for installation"
+                        echoMode: TextInput.Password
+                        inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                    }
+                    CordsButton {
+                        visible: !!createServer.preflight.planId && !shell.desktop.busy
+                        enabled: !createServer.preflight.planNeedsPassword || installSudoPassword.text.length > 0
+                        objectName: "confirmDockerInstallation"
+                        text: createServer.preflight.stage ? "Confirm and retry this installation" : "Confirm and install on host"
+                        primary: true
+                        onClicked: {
+                            createServer.cancelRequested = false;
+                            shell.desktop.applyDockerDeployment(createServer.preflight.planId, installSudoPassword.text);
+                            installSudoPassword.clear();
+                        }
+                    }
+                    CordsButton {
+                        text: "Stop after current operation"
+                        visible: shell.desktop.busy && !!createServer.preflight.planId
+                        enabled: !createServer.cancelRequested
+                        onClicked: {
+                            createServer.cancelRequested = true;
+                            shell.desktop.cancelDockerDeployment();
+                        }
+                    }
+                }
+                CordsButton {
+                    visible: !shell.desktop.busy
+                    text: createServer.preflight.finished ? "Done" : "Close"
+                    onClicked: createServer.close()
+                }
             }
         }
     }
