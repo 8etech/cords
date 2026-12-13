@@ -3,7 +3,7 @@
 import subprocess
 import time
 
-from native_attachment_recovery import host
+from native_attachment_recovery import host, submit_text, verify_draft
 
 
 def prepare_override(ui, owner, route, capability):
@@ -19,14 +19,17 @@ def prepare_override(ui, owner, route, capability):
     owner.click_at(420, row)
     owner.key('End')
     owner.key('Return')
-    owner.locate('Deny', f'130x34+382+{row - 17}')
     _, send_row = owner.locate('Send messages', '170x345+235+225')
     return 352, send_row + 41
 
 
 def close_settings(owner):
     owner.activate()
-    owner.click('Close', '215x70+860+30')
+    try:
+        owner.point(*owner.locate('Close', '215x70+860+30', timeout=3))
+        owner.xdo('click', '1')
+    except RuntimeError:
+        owner.locate('Text channels', '230x280+78+42')
 
 
 def apply_override(owner, button):
@@ -47,6 +50,8 @@ def exercise(ui, windows):
     owner, sender, recipient = windows
     source = ui.FIXTURES / 'revocation-fixture.txt'
     source.write_bytes(b'Synthetic active revocation content\n' * 82000)
+    control_route = 'transfer-control'
+    ui.create_channel(owner, control_route, True)
     failed = False
     for mode, number in (('public', 20), ('mls', 22)):
         route = 'transfer-revocation-' + mode
@@ -67,6 +72,9 @@ def exercise(ui, windows):
             continue
 
         try:
+            draft = f'Independent control draft for {mode}'
+            ui.select_channel(sender, control_route)
+            submit_text(sender, draft, send=False)
             apply = prepare_override(ui, owner, route, 'Send messages')
             ui.select_channel(sender, route)
             host('watch-attachments')
@@ -81,6 +89,11 @@ def exercise(ui, windows):
             denied = host('snapshot', route=route)
             if (denied['events'], denied['associations']) != (initial['events'], initial['associations']):
                 raise RuntimeError('Revoked upload produced an event or association')
+            ui.select_channel(sender, control_route)
+            verify_draft(ui, sender, draft)
+            sender.key('Return')
+            ui.select_channel(recipient, control_route)
+            recipient.locate(draft, timeout=30)
             owner.activate()
             wait_restore(owner)
             ui.select_channel(sender, route)
@@ -97,9 +110,16 @@ def exercise(ui, windows):
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             failed = True
             record_failure(ui, upload, error)
-            ui.record(download, 'unavailable', 'Restored transfer did not produce the attachment needed for the read boundary')
-            close_settings(owner)
-            continue
+            try:
+                close_settings(owner)
+                ui.select_channel(owner, route, administrator=True)
+                ui.submit_attachment(owner, source, accepted)
+                ui.select_channel(recipient, route)
+                recipient.locate(accepted, timeout=100)
+                restored = host('snapshot', route=route)
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                ui.record(download, 'unavailable', 'An independent owner attachment did not become available for Read revocation')
+                continue
 
         try:
             apply = prepare_override(ui, owner, route, 'Read messages')
