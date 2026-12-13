@@ -1,5 +1,10 @@
 # Linux native attachment acceptance
 
+This report records the original candidate. The follow-up records the traced
+save investigation for `CORDS-DEF-ATTACH-SAVE-001` and the packaged navigation
+regression for `CORDS-DEF-ATTACH-NAV-001`.
+[Linux native attachment remediation](linux-native-attachment-remediation.md)
+
 The candidate is `c5637d53cdde0cc6dc7ffc49f51141c4e3db7c01`. The
 [authenticated boundary report](linux-attachment-boundaries.md) records
 the gate that preceded native integration.

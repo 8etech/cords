@@ -48,3 +48,167 @@ boundary shared by Qt and Rust without adding persistent application logs.
 
 The [attachment milestone](../plans/attachment-milestone.md#local-draft-ownership)
 describes cancellation, retry, rejection, and abandonment.
+
+## Candidate and reproduction
+
+Both archives were built from `949210aebf82e7173f283143e36ee99a03276d02`
+using Rust 1.97.1 and Qt 6.10.3. The first native and authenticated runs used
+suite `e81f0cf15c362c320d198b9d542b40a46093ce40`. The extended filesystem
+runs identify their suite snapshots below. Subsequent changes were limited
+to tests and documentation.
+
+| Archive | SHA-256 |
+|---|---|
+| `cords-client-linux-x86_64-0.1.0.tar.gz` | `54596f2f86e6b7ff0f73a7fa1920c373068e4fe3dfe438cdff76db79839ef91f` |
+| `cords-server-linux-x86_64-0.1.0.tar.gz` | `cd46bac063a889bf8925381691187aa3cd3f718636f3caed6e129d92c1d826d0` |
+
+On the dedicated host, build the two archives with the repository's
+Linux package scripts and retain the checked source archive. From the
+test suite snapshot, run the packaged procedure with the disposable
+deployment and optional bounded transfer delay.
+
+```bash
+bash tests/e2e/run-packaged-attachment.sh "$candidate_dir" "$source_revision" "$suite_revision" --attachment-delay
+python3 tests/e2e/functional_server.py "$verified_test_source"
+```
+
+The harness admits three independent vaults in one private Ubuntu X11
+guest, checks the installed executable, and collects test results before
+discarding the guest. The TLS proxy delay applies only to the synthetic
+deployment. Artifacts identify Qt fallback dialog evidence separately
+from any platform-provided dialog.
+
+## Native execution
+
+The candidate launched in run `cords-e2e-20261212-172907-0d96a3`.
+The owner claimed the server and approved Alpha and Bravo from the GUI.
+The owner used the native roster controls to enroll each member device
+before sending on the MLS channel.
+
+- `CORDS-NATIVE-ATTACHMENT-002` passed. The owner removed a third file from
+  the draft and sent the remaining two. Both recipients independently saved
+  both files. All four saved files matched their expected size and SHA-256.
+- `CORDS-NATIVE-ATTACHMENT-003` passed. Both recipients saved the MLS
+  attachment. Each saved file matched the 630,000-byte source and its
+  SHA-256.
+- `CORDS-NATIVE-ATTACHMENT-004` passed. With delayed attachment HTTP,
+  the owner observed progress, cancelled, and retried using the preserved
+  draft. The owner switched channels while upload progress was visible
+  and sent unrelated text that a peer independently observed. The
+  attachment appeared back in its original channel.
+
+The separate `verified-downloads.jsonl` records the expected and observed
+size and digest by recipient and channel.
+
+`CORDS-NATIVE-ATTACHMENT-005` has failed automation records. The timed
+probe missed the success notice for a Unicode basename and later failed
+to find the unwritable-folder entry. Before teardown, interactive
+verification found `verified résumé.txt` at the exact selected path and
+matched its 630,000 bytes and SHA-256. A cancelled dialog left its target
+absent. Selecting the 0500 directory through the dialog returned
+`Permission denied` and left the target absent. A separate attempt to
+exercise transfer cancellation reached the diagnosis window's teardown
+deadline before producing a result.
+
+All seven size-and-digest receipts, the sanitized progress screenshots,
+and the explicit guest, container, volume, image, and TLS-key cleanup
+receipt are under
+`/opt/agent/artifacts/cords/cords-e2e-20261212-172907-0d96a3/`.
+The packaged client executable SHA-256 was
+`391889dd856a6aab0f273f540a5bb67ca757dfc500bbeb08eff7da59bad073dc`.
+The server executable SHA-256 was
+`f7bb6c69635559f950285075e76564b1e8b18fee24965c231d24b4c7e945f301`.
+
+The native runner used one disposable Ubuntu 24.04.5 cloud-init desktop at
+a time, with three independent synthetic vaults in that guest and one
+disposable PostgreSQL 17 deployment. Delayed transfers used the fixture TLS proxy. The
+runner retained structured results incrementally and collected an allowlist
+of application-window screenshots, synthetic traces, and file receipts.
+The shared host's suite lock serialized provisioning. Guest image hashes,
+package and framework identities, and dependency details are in the run
+receipts.
+
+## Authenticated and local regressions
+
+All 15 PostgreSQL/TLS procedures passed in
+`cords-e2e-20261212-174200-aa94fd`. Procedure 005 repeated nine
+definitively rejected attachment submissions, confirmed that the failed
+transcript remained visible, reused the staging allowance, and reopened
+the vault with no rejected stages. It also checked that a rejected
+cross-channel association did not take ownership of the original draft.
+The ten channel authorization procedures passed. The isolated test
+binary, source and dependency identities, structured verdicts, and
+teardown evidence are under
+`/opt/agent/artifacts/cords/cords-e2e-20261212-174200-aa94fd/`.
+
+The targeted local Rust libraries passed 71 tests. A separate SQLite
+regression passed with an injected deletion failure, then reopened the
+vault, reclaimed the rejected stage, and retained the pending and
+uncertain stages. All four packaged Qt test groups passed, including
+separate composer receipts for ordinary and attachment submissions.
+
+## Extended filesystem and outgoing checks
+
+Run `cords-e2e-20261212-175029-ab173c` used the same package and suite
+`54be5e96f3e5426b9a084c4aa6028228cb4d0494`. It passed download
+cancellation during active transfer and verified the saved retry by
+size and SHA-256. It also published and verified a file in Home. The
+automation could not find the highlighted Home shortcut on later
+dialog visits. The Downloads, overwrite, disappeared-directory and
+capacity procedures therefore did not exercise their expected
+application boundary in this run.
+
+In the same guest, the native permission editor denied Send for
+`$default`. Alpha's transcript displayed the failed row and the
+composer cleared. The owner restored inheritance and independently saw
+the fresh ordinary send. The member process restarted. The driver then
+missed the login control and did not verify the failed row after unlock.
+The rejected-row screenshot and original failure records are under
+`/opt/agent/artifacts/cords/cords-e2e-20261212-175029-ab173c/`.
+
+Run `cords-e2e-20261212-210020-2dd79d` used the same archives and native
+suite `676167625b9ed231f8aa0ebd72074713de783018`. It repeated admission
+and download cancellation. Both Home and Downloads receipts match the
+630,000-byte source by size and SHA-256. A 128 KiB disposable filesystem
+returned an insufficient-space error and had no published target.
+
+The runner initially missed the fallback dialog's nested overwrite
+confirmation. That open dialog also blocked the next procedure. Both
+original failures remain in the evidence. During the preserved diagnostic
+window, the `be0ad7311e8857ac4c951f37aa5fc6023fede59b` probe verified that
+the application refused the confirmed existing-file destination and the
+synthetic sentinel was intact. The confirmation click was assisted. A
+separate probe removed the selected folder while its dialog was open and
+verified the application reported the missing staging directory with no
+published file. A final diagnostic using suite
+`14bf99c5e44e135368d2035b5ada9c100968b8af` narrowed OCR to the confirmation
+pane. Both cases then passed without assistance. The screenshots, digest
+receipts, original failures, and diagnostic passes are under
+`/opt/agent/artifacts/cords/cords-e2e-20261212-210020-2dd79d/`.
+
+`CORDS-NATIVE-OUTGOING-005` passed on this run. It used the native
+permission editor, observed the failed row and cleared composer as Alpha,
+restored inherited Send, and independently observed the second message as
+the owner. The failed row remained after the packaged app exited cleanly,
+restarted, and unlocked Alpha's vault.
+
+An additional workstation run passed 70 Rust library tests across identity,
+protocol, crypto, client, server, and storage. The default invocation skipped
+72 tests that require explicit integration setup, including manual fixtures.
+The selected PostgreSQL/TLS procedures above have separate results.
+
+## Acceptance verdicts
+
+| Scope | Verdict | Evidence and remaining gates |
+|---|---|---|
+| `CORDS-DEF-ATTACH-SAVE-001` | PASS for verified fallback publication | Exact destinations and full digests were verified for the original package and candidate. The prior success notice without an independently verified file remains inconclusive. Typed absolute filenames remain unsupported in this fallback dialog. |
+| `CORDS-DEF-ATTACH-NAV-001` | PASS for exercised scheduling | A delayed upload continued while the owner changed channels, composed and sent text, and a peer saw it. The attachment appeared on its originating route. Active download cancellation and explicit retry also passed. |
+| Local staging lifecycle | PASS for authenticated and SQLite coverage | Nine definite refusals kept the failed transcripts and left capacity available. A failed deletion rolled back and reopen reclaimed only rejected owned stages. Native lock/unlock during stage ownership was NOT TESTED. |
+| Native attachment submission and retrieval | PASS for three-vault Linux X11 scope | Two public files and one MLS file were independently saved by both recipients. All six byte counts and SHA-256 digests matched. Draft removal, upload and download progress, and explicit retry passed. |
+| Complete packaged Linux attachment acceptance | BLOCKED | Active-transfer revocation, account lock and switch, forced termination, staging a second route during an active transfer, server restart in the packaged-client workflow, and interrupted local publication were NOT TESTED. The guest provided Qt's fallback chooser. Native OS chooser coverage remains BLOCKED. |
+| Complete packaged outgoing lifecycle | BLOCKED | Ordinary sends, concurrent upload and text, rejection, cleared composer, permission restoration and post-restart unlock passed. Native interrupted-send uncertainty, preservation of a newly entered draft during that fault, and exactly-once native reconciliation were NOT TESTED in this candidate. |
+| Channel authorization regression | PASS for authenticated PostgreSQL/TLS coverage | Ten procedures passed, including live subscriptions, stale-session denial, and role-driven MLS exclusion and enrollment. The separate attachment procedures covered known-ID retrieval and live Send revocation. |
+| Overall production readiness | BLOCKED | The complete Linux attachment and outgoing gates remain open. Windows and macOS native acceptance remain BLOCKED in this environment. |
+
+The historical launcher defect `CORDS-DEF-LAUNCHER-001` remains separately
+tracked. These candidate runs launched the packaged client on Linux.

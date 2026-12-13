@@ -169,6 +169,7 @@ separate vaults on the disposable Ubuntu desktop.
 | `CORDS-NATIVE-ATTACHMENT-008` | Select a run-owned pre-existing file. If Qt requests confirmation, confirm the attempt and require the application to refuse publication. Verify the original synthetic sentinel remains intact. |
 | `CORDS-NATIVE-ATTACHMENT-009` | Remove a run-owned empty destination directory after selecting it in the dialog. Require failure and no published file. |
 | `CORDS-NATIVE-ATTACHMENT-010` | Mount a 128 KiB temporary filesystem in the disposable guest and save a larger fixture there. Require an insufficient-space error and an absent destination. Unmount the filesystem before teardown. |
+| `CORDS-NATIVE-OUTGOING-005` | With `--save-edges`, deny Send for `$default` in a dedicated public channel. Require a failed message row and cleared composer. Restore inherited Send and verify a second message from the owner account. Restart the member process, unlock its vault, and require the original failed row to remain visible. |
 | `CORDS-DEF-ATTACH-NAV-001` | Start a transfer large enough to show progress. Attempt to open another channel and submit a separate message before the transfer completes. The expected behavior is continued transfer and independent navigation and messaging. |
 
 Use the runner's `--diagnose-seconds` option to preserve a failed synthetic

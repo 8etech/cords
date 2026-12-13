@@ -85,6 +85,12 @@ typed result to the account lane. Closing a vault cancels and drains that
 transfer before releasing the vault. The desktop admits one active upload
 or download per account worker.
 
+The fixed-revision Linux run verified public and MLS retrieval by two
+independent recipients, background upload with unrelated messaging, and
+reclamation after repeated definitive rejection. The report records which
+native filesystem and transfer lifecycle checks still gate acceptance.
+[Linux native attachment remediation](../reports/linux-native-attachment-remediation.md)
+
 ## Channel lifecycle boundary
 
 Accepted ADR 0006 specifies immutable channel IDs and confidentiality, durable
