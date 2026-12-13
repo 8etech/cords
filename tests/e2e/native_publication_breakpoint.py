@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-import re
 import signal
 
 import gdb
@@ -23,27 +22,29 @@ def stop_at_publication():
     pid = gdb.selected_inferior().pid
     calls = {'create': 'openat', 'copy': 'write writev pwrite64 copy_file_range sendfile',
              'before': 'renameat2', 'after': 'renameat2'}
+    syscall_names = {1: 'write', 18: 'pwrite64', 20: 'writev', 40: 'sendfile',
+                     257: 'openat', 316: 'renameat2', 326: 'copy_file_range'}
     gdb.execute('catch syscall ' + calls[boundary], to_string=True)
     print('CORDS_GDB_READY', flush=True)
     while True:
-        stopped = gdb.execute('continue', to_string=True)
-        match = re.search(r"(call to|returned from) syscall ['\"]?([a-z0-9_]+)['\"]?", stopped)
-        if not match:
-            if not gdb.selected_inferior().pid:
-                raise RuntimeError('Packaged process exited before the requested syscall boundary')
-            continue
-        phase, call = match.groups()
+        gdb.execute('continue', to_string=True)
+        if not gdb.selected_inferior().pid:
+            raise RuntimeError('Packaged process exited before the requested syscall boundary')
         try:
+            call = syscall_names.get(register('orig_rax'))
+            if call not in calls[boundary].split():
+                continue
+            # Linux x86-64 reports -ENOSYS in RAX at ptrace syscall entry.
+            entering = register('rax') == -38
             if boundary == 'create':
                 flags = register('rdx')
-                relevant = phase == 'call to' and flags & os.O_TMPFILE == os.O_TMPFILE and pathname('rsi') == str(destination.parent)
+                relevant = entering and flags & os.O_TMPFILE == os.O_TMPFILE and pathname('rsi') == str(destination.parent)
             elif boundary == 'copy':
                 descriptor = register('rdx' if call == 'copy_file_range' else 'rdi')
                 target = Path(os.readlink(f'/proc/{pid}/fd/{descriptor}'))
-                relevant = phase == 'call to' and target.parent == destination.parent and target.name.startswith('.cords-download-')
+                relevant = entering and target.parent == destination.parent and target.name.startswith('.cords-download-')
             else:
-                wanted = 'call to' if boundary == 'before' else 'returned from'
-                relevant = (phase == wanted and pathname('r10') == str(destination) and register('r8') == 1
+                relevant = (entering == (boundary == 'before') and pathname('r10') == str(destination) and register('r8') == 1
                             and (boundary == 'before' or register('rax') == 0))
         except (OSError, gdb.error, UnicodeError):
             continue
