@@ -689,6 +689,7 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/join/request", post(join_challenge))
         .route("/api/v1/auth/challenge", post(auth_challenge))
         .route("/api/v1/ownership", get(ownership_state))
+        .route("/api/v1/join-identity", get(join_identity))
         .route("/api/v1/ownership/challenge", post(ownership_challenge))
         .route("/api/v1/ownership/claim", post(claim_ownership))
         .route("/api/v1/devices/revoke", post(lifecycle::revoke))
@@ -953,6 +954,25 @@ async fn ownership_state(State(s): State<Service>) -> Result<Json<Signed<Ownersh
         },
         generation,
     })?))
+}
+
+async fn join_identity(
+    State(s): State<Service>,
+) -> Result<Json<Signed<cords_protocol::server_profile::JoinIdentityClaims>>> {
+    let (description, owner_account_id) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT p.description, o.account_id FROM server_profile p \
+         LEFT JOIN server_ownership o ON o.singleton=p.singleton WHERE p.singleton=TRUE",
+    )
+    .fetch_one(s.0.store.pool())
+    .await?;
+    Ok(Json(s.sign(
+        cords_protocol::server_profile::JoinIdentityClaims {
+            version: 1,
+            server_id: s.0.identity.server_id(),
+            description,
+            owner_account_id,
+        },
+    )?))
 }
 
 #[derive(Serialize)]

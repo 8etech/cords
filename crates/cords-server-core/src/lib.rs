@@ -275,6 +275,7 @@ fn server_features() -> Vec<String> {
         cords_protocol::profiles::FEATURE,
         cords_protocol::profiles::ADMISSION_FEATURE,
         cords_protocol::server_profile::FEATURE,
+        cords_protocol::server_profile::JOIN_IDENTITY_FEATURE,
     ]
     .into_iter()
     .map(str::to_owned)

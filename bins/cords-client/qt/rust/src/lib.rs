@@ -239,6 +239,24 @@ pub mod ffi {
         body: String,
         label: String,
     }
+    #[derive(Clone, Debug, Default)]
+    struct DeploymentPreflight {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint: String,
+        previous: String,
+        architecture: String,
+        distribution: String,
+        distribution_like: String,
+        distribution_version: String,
+        root: bool,
+        docker: bool,
+        compose: bool,
+        docker_access: bool,
+        passwordless_sudo: bool,
+        sudo_verified: bool,
+    }
     #[derive(Clone, Debug)]
     struct Snapshot {
         completed: u64,
@@ -256,6 +274,15 @@ pub mod ffi {
         route: String,
         error: String,
         notice: String,
+        join_origin: String,
+        join_name: String,
+        join_server_id: String,
+        join_ownership: String,
+        join_description: String,
+        join_owner: String,
+        join_tls_key: String,
+        join_certificate_trust: String,
+        deployment: DeploymentPreflight,
         connected: bool,
         can_create: bool,
         can_approve: bool,
@@ -352,6 +379,21 @@ pub mod ffi {
         ) -> Result<()>;
         fn activity(self: &Desktop);
         fn trust_server(self: &Desktop, origin: String) -> Result<()>;
+        fn inspect_join(self: &Desktop, origin: String) -> Result<()>;
+        fn inspect_join_certificate(self: &Desktop, origin: String, file: String) -> Result<()>;
+        fn confirm_join(self: &Desktop, origin: String) -> Result<()>;
+        fn test_deployment(
+            self: &Desktop,
+            host: String,
+            port: u16,
+            user: String,
+            method: u8,
+            file: String,
+            secret: String,
+        ) -> Result<()>;
+        fn confirm_deployment_host(self: &Desktop, fingerprint: String) -> Result<()>;
+        fn verify_deployment_sudo(self: &Desktop, password: String) -> Result<()>;
+        fn close_deployment_preflight(self: &Desktop) -> Result<()>;
         fn select_server(self: &Desktop, server: String) -> Result<()>;
         fn authenticate(self: &Desktop) -> Result<()>;
         fn claim_ownership(self: &Desktop, code: String) -> Result<()>;
@@ -733,6 +775,54 @@ impl Desktop {
     /// Returns a worker submission or input validation error.
     pub fn trust_server(&self, origin: String) -> Result<()> {
         self.submit(Command::Trust(origin))
+    }
+
+    pub fn inspect_join(&self, origin: String) -> Result<()> {
+        self.submit(Command::InspectJoin(origin, None))
+    }
+
+    pub fn inspect_join_certificate(&self, origin: String, file: String) -> Result<()> {
+        self.submit(Command::InspectJoin(origin, Some(PathBuf::from(file))))
+    }
+
+    pub fn confirm_join(&self, origin: String) -> Result<()> {
+        self.submit(Command::ConfirmJoin(origin))
+    }
+
+    pub fn test_deployment(
+        &self,
+        host: String,
+        port: u16,
+        user: String,
+        method: u8,
+        file: String,
+        secret: String,
+    ) -> Result<()> {
+        use cords_client_core::deployment::{SshAuthentication, SshEndpoint};
+        let secret = Zeroizing::new(secret);
+        let endpoint = SshEndpoint::new(&host, port, &user)?;
+        let authentication = match method {
+            0 => SshAuthentication::Key {
+                path: PathBuf::from(file),
+                passphrase: secret,
+            },
+            1 => SshAuthentication::Password(secret),
+            2 => SshAuthentication::Agent,
+            _ => anyhow::bail!("Choose an SSH authentication method"),
+        };
+        self.submit(Command::TestDeployment(endpoint, authentication))
+    }
+
+    pub fn confirm_deployment_host(&self, fingerprint: String) -> Result<()> {
+        self.submit(Command::ConfirmDeploymentHost(fingerprint))
+    }
+
+    pub fn verify_deployment_sudo(&self, password: String) -> Result<()> {
+        self.submit(Command::VerifyDeploymentSudo(Zeroizing::new(password)))
+    }
+
+    pub fn close_deployment_preflight(&self) -> Result<()> {
+        self.submit(Command::CloseDeploymentPreflight)
     }
     /// # Errors
     /// Returns a worker submission or input validation error.

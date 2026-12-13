@@ -5,7 +5,10 @@ use anyhow::{Context as _, Result, ensure};
 use cords_client_core::notifications::{self, Approved, Classifier};
 use cords_client_core::{
     accounts::{AccountRegistry, AccountSummary, assess_password},
-    client::Client,
+    client::{Client, JoinIdentity},
+    deployment::{
+        ConnectionTest, DeploymentSession, HostKeyReview, SshAuthentication, SshEndpoint,
+    },
 };
 use cords_protocol::{
     messaging::ConfidentialityMode,
@@ -34,6 +37,12 @@ pub(super) enum Command {
     RemoveAccount(String, Zeroizing<String>),
     Password(String, Zeroizing<String>, Zeroizing<String>, bool),
     Trust(String),
+    InspectJoin(String, Option<PathBuf>),
+    ConfirmJoin(String),
+    TestDeployment(SshEndpoint, SshAuthentication),
+    ConfirmDeploymentHost(String),
+    VerifyDeploymentSudo(Zeroizing<String>),
+    CloseDeploymentPreflight,
     SelectServer(String),
     Authenticate,
     Claim(Zeroizing<String>),
@@ -264,6 +273,15 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         route: String::new(),
         error: String::new(),
         notice: String::new(),
+        join_origin: String::new(),
+        join_name: String::new(),
+        join_server_id: String::new(),
+        join_ownership: String::new(),
+        join_description: String::new(),
+        join_owner: String::new(),
+        join_tls_key: String::new(),
+        join_certificate_trust: String::new(),
+        deployment: ffi::DeploymentPreflight::default(),
         connected: false,
         can_create: false,
         can_approve: false,
@@ -332,6 +350,9 @@ struct DirectoryRefresh {
 pub(super) struct Worker {
     registry: AccountRegistry,
     client: Option<Client>,
+    join_preview: Option<(String, JoinIdentity)>,
+    deployment_host_review: Option<(String, HostKeyReview)>,
+    deployment_session: Option<DeploymentSession>,
     view: ffi::Snapshot,
     output: Arc<Mutex<Option<ffi::Snapshot>>>,
     last_activity: Instant,
@@ -397,6 +418,9 @@ impl Worker {
         let mut worker = Self {
             registry,
             client: None,
+            join_preview: None,
+            deployment_host_review: None,
+            deployment_session: None,
             view: empty_snapshot(),
             output,
             last_activity: Instant::now(),
@@ -980,6 +1004,7 @@ impl Worker {
         let legacy = self.view.legacy;
         let completed = self.view.completed;
         self.view = empty_snapshot();
+        self.deployment_session = None;
         self.recoveries.clear();
         self.view.completed = completed;
         self.view.accounts = accounts;
@@ -1023,6 +1048,12 @@ impl Worker {
             && !matches!(
                 envelope.command,
                 Command::Trust(..)
+                    | Command::InspectJoin(..)
+                    | Command::ConfirmJoin(..)
+                    | Command::TestDeployment(..)
+                    | Command::ConfirmDeploymentHost(..)
+                    | Command::VerifyDeploymentSudo(..)
+                    | Command::CloseDeploymentPreflight
                     | Command::SelectServer(..)
                     | Command::Preferences(..)
                     | Command::Password(..)
@@ -1109,8 +1140,119 @@ impl Worker {
                     .await?;
                 self.view.notice = "Local password changed".into();
             }
-            Command::Trust(origin) => {
-                let status = client.trust(&origin).await?;
+            Command::TestDeployment(endpoint, authentication) => {
+                self.deployment_host_review = None;
+                self.deployment_session = None;
+                self.view.deployment = ffi::DeploymentPreflight::default();
+                match client
+                    .test_deployment_connection(&endpoint, authentication)
+                    .await?
+                {
+                    ConnectionTest::ReviewHost(review) => {
+                        self.view.deployment.host = review.host.clone();
+                        self.view.deployment.port = review.port;
+                        self.view.deployment.algorithm = review.algorithm.clone();
+                        self.view.deployment.fingerprint = review.fingerprint.clone();
+                        self.view.deployment.previous = review.previous.clone().unwrap_or_default();
+                        self.deployment_host_review = Some((self.view.account.clone(), review));
+                    }
+                    ConnectionTest::Authenticated(inventory, session) => {
+                        self.view.deployment.architecture = inventory.architecture;
+                        self.view.deployment.distribution = inventory.distribution;
+                        self.view.deployment.distribution_like = inventory.distribution_like;
+                        self.view.deployment.distribution_version = inventory.distribution_version;
+                        self.view.deployment.root = inventory.root;
+                        self.view.deployment.docker = inventory.docker;
+                        self.view.deployment.compose = inventory.compose;
+                        self.view.deployment.docker_access = inventory.docker_access;
+                        self.view.deployment.passwordless_sudo = inventory.passwordless_sudo;
+                        self.deployment_session = Some(session);
+                    }
+                }
+            }
+            Command::ConfirmDeploymentHost(fingerprint) => {
+                let (account, review) = self
+                    .deployment_host_review
+                    .take()
+                    .context("Test the SSH connection before confirming the host")?;
+                ensure!(
+                    account == self.view.account && review.fingerprint == fingerprint,
+                    "SSH host verification changed; test the connection again"
+                );
+                client.confirm_deployment_host(&review).await?;
+                self.view.deployment = ffi::DeploymentPreflight::default();
+                self.view.notice =
+                    "SSH host key saved. Test the connection to authenticate.".into();
+            }
+            Command::VerifyDeploymentSudo(password) => {
+                let session = self
+                    .deployment_session
+                    .as_ref()
+                    .context("Test the SSH connection first")?;
+                self.view.deployment.sudo_verified = false;
+                session.verify_sudo(password).await?;
+                self.view.deployment.sudo_verified = true;
+            }
+            Command::CloseDeploymentPreflight => {
+                self.deployment_session = None;
+                self.deployment_host_review = None;
+                self.view.deployment = ffi::DeploymentPreflight::default();
+            }
+            Command::InspectJoin(origin, file) => {
+                self.join_preview = None;
+                self.view.join_origin.clear();
+                let pem = if let Some(path) = file {
+                    Some(
+                        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                            use std::io::Read as _;
+                            const LIMIT: u64 = 256 * 1024;
+                            ensure!(
+                                std::fs::metadata(&path)?.is_file(),
+                                "Choose a certificate file"
+                            );
+                            let mut pem = Vec::new();
+                            std::fs::File::open(path)?
+                                .take(LIMIT + 1)
+                                .read_to_end(&mut pem)?;
+                            ensure!(
+                                pem.len() as u64 <= LIMIT,
+                                "The certificate file exceeds 256 KiB"
+                            );
+                            Ok(pem)
+                        })
+                        .await??,
+                    )
+                } else {
+                    None
+                };
+                let preview = client.inspect_join_with_pem(&origin, pem).await?;
+                self.view.join_origin.clone_from(&preview.origin);
+                self.view.join_name.clone_from(&preview.server_name);
+                self.view.join_server_id.clone_from(&preview.server_id);
+                self.view.join_ownership.clone_from(&preview.ownership);
+                self.view.join_description = preview.description.clone().unwrap_or_default();
+                self.view.join_owner = preview.owner_account_id.clone().unwrap_or_default();
+                self.view.join_tls_key.clone_from(&preview.tls_public_key);
+                self.view.join_certificate_trust = preview.certificate_trust.into();
+                self.join_preview = Some((self.view.account.clone(), preview));
+            }
+            command @ (Command::Trust(_) | Command::ConfirmJoin(_)) => {
+                let status = match command {
+                    Command::Trust(origin) => client.trust(&origin).await?,
+                    Command::ConfirmJoin(origin) => {
+                        let (account, preview) = self
+                            .join_preview
+                            .take()
+                            .context("Verify the server first")?;
+                        self.view.join_origin.clear();
+                        ensure!(
+                            account == self.view.account && preview.origin == origin,
+                            "Verify this server first"
+                        );
+                        client.trust_inspected(&preview).await?
+                    }
+                    _ => unreachable!(),
+                };
                 // Adding a claimed server includes admission, not just local
                 // trust. Sync must not be the first operation on a non-member.
                 if status.ownership_state == "CLAIMED" {

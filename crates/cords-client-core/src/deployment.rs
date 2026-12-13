@@ -1,0 +1,590 @@
+//! Read-only deployment preflight shared by desktop and other frontends.
+use anyhow::{Context as _, Result, ensure};
+use russh::{
+    ChannelMsg, client,
+    keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey},
+};
+use std::{
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug)]
+pub struct SshEndpoint {
+    host: String,
+    port: u16,
+    user: String,
+}
+
+impl SshEndpoint {
+    /// Validate the target without accepting URL paths, user information, or commands.
+    ///
+    /// # Errors
+    /// Returns an error for invalid host, port, or username.
+    pub fn new(host: &str, port: u16, user: &str) -> Result<Self> {
+        let host = host.trim();
+        let address = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let host = if let Ok(ip) = address.parse::<IpAddr>() {
+            ip.to_string()
+        } else {
+            ensure!(
+                !host.is_empty()
+                    && host.len() <= 253
+                    && host.trim_end_matches('.').split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    }),
+                "Enter an SSH hostname or IP address"
+            );
+            host.to_ascii_lowercase()
+        };
+        ensure!(port != 0, "SSH port must be between 1 and 65535");
+        let user = user.trim();
+        ensure!(
+            !user.is_empty() && user.len() <= 256 && !user.contains(char::is_control),
+            "Enter an SSH username"
+        );
+        Ok(Self {
+            host,
+            port,
+            user: user.into(),
+        })
+    }
+
+    pub(crate) fn trust_key(&self) -> String {
+        format!("[{}]:{}", self.host, self.port)
+    }
+}
+
+pub enum SshAuthentication {
+    Key {
+        path: PathBuf,
+        passphrase: Zeroizing<String>,
+    },
+    Password(Zeroizing<String>),
+    Agent,
+}
+
+impl std::fmt::Debug for SshAuthentication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SshAuthentication { .. }")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostKeyReview {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub previous: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ConnectionTest {
+    ReviewHost(HostKeyReview),
+    Authenticated(HostInventory, DeploymentSession),
+}
+
+pub struct DeploymentSession(client::Handle<HostVerifier>);
+
+impl std::fmt::Debug for DeploymentSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DeploymentSession { .. }")
+    }
+}
+
+impl DeploymentSession {
+    /// Check sudo authentication with a no-op. Keep the password on SSH stdin.
+    ///
+    /// # Errors
+    /// Returns a timeout, transport error, or rejected sudo authentication.
+    pub async fn verify_sudo(&self, mut password: Zeroizing<String>) -> Result<()> {
+        ensure!(
+            !password.contains(['\r', '\n', '\0']),
+            "Enter a single-line sudo password"
+        );
+        password.push('\n');
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut channel = self.0.channel_open_session().await?;
+            channel.exec(true, "sudo -k -S -p '' -- true").await?;
+            channel.data(password.as_bytes()).await?;
+            drop(password);
+            channel.eof().await?;
+            let mut exit = None;
+            while let Some(message) = channel.wait().await {
+                if let ChannelMsg::ExitStatus { exit_status } = message {
+                    exit = Some(exit_status);
+                }
+            }
+            ensure!(
+                exit == Some(0),
+                "Sudo authentication failed or the account lacks permission"
+            );
+            Ok(())
+        })
+        .await
+        .context("Sudo authentication timed out")?
+    }
+}
+
+#[derive(Debug)]
+pub struct HostInventory {
+    pub architecture: String,
+    pub distribution: String,
+    pub distribution_like: String,
+    pub distribution_version: String,
+    pub root: bool,
+    pub docker: bool,
+    pub compose: bool,
+    pub docker_access: bool,
+    pub passwordless_sudo: bool,
+}
+
+const INVENTORY_COMMAND: &str = "set -e; uname -m; id -u; \
+    if command -v docker >/dev/null 2>&1; then echo yes; else echo no; fi; \
+    if docker compose version >/dev/null 2>&1; then echo yes; else echo no; fi; \
+    if docker info >/dev/null 2>&1; then echo yes; else echo no; fi; \
+    if sudo -n -k -- true >/dev/null 2>&1; then echo yes; else echo no; fi; cat /etc/os-release";
+
+impl HostInventory {
+    fn parse(text: &str) -> Result<Self> {
+        let mut lines = text.lines();
+        let architecture = lines
+            .next()
+            .context("Missing remote architecture")?
+            .to_owned();
+        let uid: u32 = lines.next().context("Missing remote account ID")?.parse()?;
+        let mut flag = || match lines.next() {
+            Some("yes") => Ok(true),
+            Some("no") => Ok(false),
+            _ => anyhow::bail!("Invalid remote prerequisite result"),
+        };
+        let (docker, compose, docker_access, passwordless_sudo) =
+            (flag()?, flag()?, flag()?, flag()?);
+        let fields: std::collections::BTreeMap<_, _> =
+            lines.filter_map(|line| line.split_once('=')).collect();
+        let field = |name| {
+            fields
+                .get(name)
+                .map_or("", |value| value.trim_matches(['"', '\'']))
+                .to_owned()
+        };
+        let distribution = field("ID");
+        ensure!(
+            !distribution.is_empty(),
+            "The remote Linux distribution has no ID in /etc/os-release"
+        );
+        Ok(Self {
+            architecture,
+            distribution,
+            distribution_like: field("ID_LIKE"),
+            distribution_version: field("VERSION_ID"),
+            root: uid == 0,
+            docker,
+            compose,
+            docker_access,
+            passwordless_sudo,
+        })
+    }
+}
+
+struct HostVerifier {
+    pin: Option<String>,
+    observed: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl client::Handler for HostVerifier {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        if let Ok(mut state) = self.observed.lock() {
+            *state = Some((key.algorithm().to_string(), fingerprint.clone()));
+        }
+        Ok(self.pin.as_deref() == Some(fingerprint.as_str()))
+    }
+}
+
+pub(crate) async fn test_connection(
+    endpoint: &SshEndpoint,
+    authentication: SshAuthentication,
+    pin: Option<&str>,
+) -> Result<ConnectionTest> {
+    let observed = Arc::new(Mutex::new(None));
+    let handler = HostVerifier {
+        pin: pin.map(str::to_owned),
+        observed: observed.clone(),
+    };
+    let config = client::Config {
+        inactivity_timeout: Some(Duration::from_secs(15)),
+        ..Default::default()
+    };
+    let connection = tokio::time::timeout(
+        Duration::from_secs(15),
+        client::connect(
+            Arc::new(config),
+            (endpoint.host.as_str(), endpoint.port),
+            handler,
+        ),
+    )
+    .await
+    .context("SSH connection timed out")?;
+    if let Some((algorithm, fingerprint)) = observed.lock().ok().and_then(|mut state| state.take())
+        && pin != Some(fingerprint.as_str())
+    {
+        return Ok(ConnectionTest::ReviewHost(HostKeyReview {
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+            algorithm,
+            fingerprint,
+            previous: pin.map(str::to_owned),
+        }));
+    }
+    let mut session = connection.context("Could not establish SSH transport")?;
+    let accepted = match authentication {
+        SshAuthentication::Key { path, passphrase } => {
+            let key = tokio::task::spawn_blocking(move || {
+                use std::io::Read as _;
+                const LIMIT: u64 = 1024 * 1024;
+                ensure!(
+                    std::fs::metadata(&path)?.is_file(),
+                    "Choose an SSH private key file"
+                );
+                let mut contents = Zeroizing::new(String::new());
+                std::fs::File::open(path)?
+                    .take(LIMIT + 1)
+                    .read_to_string(&mut contents)?;
+                ensure!(
+                    contents.len() as u64 <= LIMIT,
+                    "The SSH private key is too large"
+                );
+                decode_private_key(&contents, &passphrase)
+            })
+            .await??;
+            let hash = session.best_supported_rsa_hash().await?.flatten();
+            session
+                .authenticate_publickey(
+                    &endpoint.user,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await?
+                .success()
+        }
+        SshAuthentication::Password(password) => session
+            .authenticate_password(&endpoint.user, password.as_str())
+            .await?
+            .success(),
+        SshAuthentication::Agent => authenticate_agent(&mut session, &endpoint.user).await?,
+    };
+    ensure!(accepted, "The SSH server rejected these credentials");
+    let channel = session.channel_open_session().await?;
+    channel.exec(true, INVENTORY_COMMAND).await?;
+    let (mut reader, mut output, mut exit) = (channel, Vec::new(), None);
+    while let Some(message) = reader.wait().await {
+        match message {
+            ChannelMsg::Data { data } => {
+                ensure!(
+                    output.len() + data.len() <= 16 * 1024,
+                    "Host inventory exceeded 16 KiB"
+                );
+                output.extend_from_slice(&data);
+            }
+            ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
+            _ => (),
+        }
+    }
+    ensure!(
+        exit == Some(0),
+        "SSH authentication succeeded, but Linux inventory failed"
+    );
+    let text = String::from_utf8(output).context("Host inventory is not UTF-8")?;
+    Ok(ConnectionTest::Authenticated(
+        HostInventory::parse(&text)?,
+        DeploymentSession(session),
+    ))
+}
+
+fn decode_private_key(contents: &str, passphrase: &str) -> Result<russh::keys::PrivateKey> {
+    russh::keys::decode_secret_key(contents, (!passphrase.is_empty()).then_some(passphrase))
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Could not unlock or read the private key. Check its format and passphrase."
+            )
+        })
+}
+
+#[cfg(any(unix, windows))]
+async fn authenticate_agent(
+    session: &mut client::Handle<HostVerifier>,
+    user: &str,
+) -> Result<bool> {
+    use russh::keys::agent::client::AgentClient;
+    #[cfg(unix)]
+    let mut agent = AgentClient::connect_env()
+        .await
+        .context("No SSH agent is available through SSH_AUTH_SOCK")?;
+    #[cfg(windows)]
+    let mut agent = tokio::time::timeout(
+        Duration::from_secs(3),
+        AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent"),
+    )
+    .await
+    .context("The OpenSSH agent did not respond")?
+    .context("The Windows OpenSSH agent is unavailable")?;
+    let hash = session.best_supported_rsa_hash().await?.flatten();
+    for identity in agent
+        .request_identities()
+        .await
+        .context("Could not list SSH agent identities")?
+    {
+        if session
+            .authenticate_publickey_with(user, identity.public_key().into_owned(), hash, &mut agent)
+            .await?
+            .success()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn authenticate_agent(
+    _session: &mut client::Handle<HostVerifier>,
+    _user: &str,
+) -> Result<bool> {
+    anyhow::bail!("SSH agent support is unavailable on this platform")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::{
+        Channel, ChannelId,
+        keys::{
+            PrivateKey,
+            ssh_key::{
+                LineEnding,
+                private::{Ed25519Keypair, KeypairData},
+            },
+        },
+        server::{self, Auth, Server as _, Session},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn opens_encrypted_putty_v2_and_v3_keys() -> Result<()> {
+        for (fixture, algorithm) in [
+            (
+                include_str!("../tests/fixtures/ssh/rsa-encrypted-v2.ppk"),
+                "ssh-rsa",
+            ),
+            (
+                include_str!("../tests/fixtures/ssh/ed25519-encrypted-v3.ppk"),
+                "ssh-ed25519",
+            ),
+        ] {
+            assert!(decode_private_key(fixture, "wrong passphrase").is_err());
+            assert_eq!(
+                decode_private_key(fixture, "123")?.algorithm().as_str(),
+                algorithm
+            );
+        }
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct Fixture {
+        auth_attempts: Arc<AtomicUsize>,
+        allowed_key: PublicKey,
+        sudo_channel: Option<ChannelId>,
+        sudo_input: Vec<u8>,
+    }
+
+    impl server::Server for Fixture {
+        type Handler = Self;
+
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+            self.clone()
+        }
+    }
+
+    impl server::Handler for Fixture {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+            self.auth_attempts.fetch_add(1, Ordering::Relaxed);
+            Ok(if user == "fixture" && password == "synthetic-password" {
+                Auth::Accept
+            } else {
+                Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                }
+            })
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            key: &PublicKey,
+        ) -> Result<Auth, Self::Error> {
+            self.auth_attempts.fetch_add(1, Ordering::Relaxed);
+            Ok(
+                if user == "fixture" && key.key_data() == self.allowed_key.key_data() {
+                    Auth::Accept
+                } else {
+                    Auth::Reject {
+                        proceed_with_methods: None,
+                        partial_success: false,
+                    }
+                },
+            )
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            command: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if command == b"sudo -k -S -p '' -- true" {
+                self.sudo_channel = Some(channel);
+                self.sudo_input.clear();
+                return session.channel_success(channel);
+            }
+            assert_eq!(command, INVENTORY_COMMAND.as_bytes());
+            session.channel_success(channel)?;
+            session.data(
+                channel,
+                b"aarch64\n1000\nyes\nno\nno\nno\nID=debian\nVERSION_ID=13\n".to_vec(),
+            )?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            bytes: &[u8],
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            assert_eq!(self.sudo_channel, Some(channel));
+            self.sudo_input.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if self.sudo_channel == Some(channel) {
+                session.exit_status_request(
+                    channel,
+                    u32::from(self.sudo_input != b"synthetic-sudo\n"),
+                )?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_and_changed_keys_are_reviewed_before_authentication() -> Result<()> {
+        let host_key = PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[17; 32])),
+            "test host",
+        )?;
+        let auth_key = PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[29; 32])),
+            "test account",
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = SshEndpoint::new("127.0.0.1", listener.local_addr()?.port(), "fixture")?;
+        let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let mut fixture = Fixture {
+            auth_attempts: auth_attempts.clone(),
+            allowed_key: auth_key.public_key().clone(),
+            sudo_channel: None,
+            sudo_input: Vec::new(),
+        };
+        let server = tokio::spawn(async move {
+            fixture
+                .run_on_socket(
+                    Arc::new(server::Config {
+                        keys: vec![host_key],
+                        ..Default::default()
+                    }),
+                    &listener,
+                )
+                .await
+        });
+        let password = || SshAuthentication::Password(Zeroizing::new("synthetic-password".into()));
+        let ConnectionTest::ReviewHost(first) =
+            test_connection(&endpoint, password(), None).await?
+        else {
+            anyhow::bail!("unknown host was not stopped");
+        };
+        assert!(first.previous.is_none());
+        assert!(
+            matches!(test_connection(&endpoint, password(), Some("SHA256:changed")).await?,
+            ConnectionTest::ReviewHost(review) if review.previous.as_deref() == Some("SHA256:changed"))
+        );
+        assert_eq!(auth_attempts.load(Ordering::Relaxed), 0);
+        let ConnectionTest::Authenticated(inventory, session) =
+            test_connection(&endpoint, password(), Some(&first.fingerprint)).await?
+        else {
+            anyhow::bail!("trusted host could not authenticate")
+        };
+        assert_eq!(inventory.architecture, "aarch64");
+        assert_eq!(inventory.distribution, "debian");
+        assert!(inventory.docker && !inventory.compose);
+        assert!(
+            session
+                .verify_sudo(Zeroizing::new("wrong".into()))
+                .await
+                .is_err()
+        );
+        session
+            .verify_sudo(Zeroizing::new("synthetic-sudo".into()))
+            .await?;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("synthetic-key");
+        std::fs::write(&path, auth_key.to_openssh(LineEnding::LF)?.as_bytes())?;
+        let auth = SshAuthentication::Key {
+            path,
+            passphrase: Zeroizing::new(String::new()),
+        };
+        assert!(matches!(
+            test_connection(&endpoint, auth, Some(&first.fingerprint)).await?,
+            ConnectionTest::Authenticated(_, _)
+        ));
+        server.abort();
+        Ok(())
+    }
+}

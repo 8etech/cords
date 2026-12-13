@@ -294,7 +294,8 @@ Item {
                     Layout.preferredWidth: Theme.serverIconSize
                     help: "Connect to a Cords server"
                     enabled: !shell.desktop.busy
-                    onClicked: joinServer.open()
+                    onClicked: addServer.open()
+                    objectName: "addServerAction"
                 }
                 CordsIconButton {
                     iconName: "switch"
@@ -1041,28 +1042,331 @@ Item {
         }
     }
     CordsDialog {
+        id: addServer
+        objectName: "addServerDialog"
+        title: "Add Server"
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            CordsButton {
+                objectName: "createServerAction"
+                Layout.fillWidth: true
+                text: "Create a Server"
+                onClicked: {
+                    addServer.close();
+                    createServer.open();
+                }
+            }
+            CordsButton {
+                objectName: "joinServerAction"
+                Layout.fillWidth: true
+                text: "Join a Server"
+                onClicked: {
+                    addServer.close();
+                    joinServer.open();
+                }
+            }
+            CordsButton { text: "Cancel"; onClicked: addServer.close() }
+        }
+    }
+    CordsDialog {
+        id: createServer
+        objectName: "createServerDialog"
+        title: "Create a Server"
+        property url keyFile: ""
+        property bool requested: false
+        readonly property var preflight: shell.desktop.state.deployment || ({})
+        readonly property bool hasResult: requested && !shell.desktop.busy
+        onAboutToShow: requested = false
+        onClosed: {
+            sshSecret.clear();
+            if (!shell.desktop.busy)
+                shell.desktop.closeDeploymentPreflight();
+        }
+        FileDialog {
+            id: chooseSshKey
+            title: "Choose an SSH private key"
+            fileMode: FileDialog.OpenFile
+            onAccepted: {
+                if (createServer.opened) {
+                    createServer.keyFile = selectedFile;
+                    createServer.requested = false;
+                }
+            }
+        }
+        contentItem: ScrollView {
+            id: createScroll
+            clip: true
+            contentWidth: availableWidth
+            implicitHeight: Math.min(createForm.implicitHeight, 530)
+            ColumnLayout {
+                id: createForm
+                width: createScroll.availableWidth
+                spacing: 10
+                CordsField {
+                    id: serverDisplayName
+                    Layout.fillWidth: true
+                    placeholderText: "Server display name"
+                }
+                CordsField {
+                    id: sshHost
+                    Layout.fillWidth: true
+                    placeholderText: "SSH hostname or IP address"
+                    onTextChanged: createServer.requested = false
+                }
+                CordsField {
+                    id: sshPort
+                    Layout.fillWidth: true
+                    text: "22"
+                    placeholderText: "SSH port"
+                    validator: IntValidator { bottom: 1; top: 65535 }
+                    onTextChanged: createServer.requested = false
+                }
+                CordsField {
+                    id: sshUser
+                    Layout.fillWidth: true
+                    placeholderText: "SSH username"
+                    onTextChanged: createServer.requested = false
+                }
+                CordsComboBox {
+                    id: sshAuthentication
+                    Layout.fillWidth: true
+                    Accessible.name: "SSH authentication method"
+                    model: ["Private key", "SSH password", "SSH agent"]
+                    onActivated: {
+                        sshSecret.clear();
+                        createServer.requested = false;
+                    }
+                }
+                CordsButton {
+                    id: selectSshKey
+                    Layout.fillWidth: true
+                    visible: sshAuthentication.currentIndex === 0
+                    text: createServer.keyFile.toString().length ? "Change SSH private key" : "Choose or drop an SSH private key"
+                    onClicked: chooseSshKey.open()
+                    DropArea {
+                        anchors.fill: parent
+                        onDropped: drop => {
+                            if (drop.hasUrls && drop.urls.length === 1) {
+                                createServer.keyFile = drop.urls[0];
+                                createServer.requested = false;
+                            }
+                        }
+                    }
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    visible: selectSshKey.visible && text.length > 0
+                    text: createServer.keyFile.toString()
+                    textFormat: Text.PlainText
+                }
+                CordsField {
+                    id: sshSecret
+                    Layout.fillWidth: true
+                    visible: sshAuthentication.currentIndex !== 2
+                    placeholderText: sshAuthentication.currentIndex === 0 ? "Private key passphrase (if required)" : "SSH password"
+                    echoMode: TextInput.Password
+                    inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                }
+                CordsButton {
+                    text: "Test Connection"
+                    primary: true
+                    enabled: !shell.desktop.busy && sshHost.text.trim().length > 0 && sshUser.text.trim().length > 0
+                             && sshPort.acceptableInput && (sshAuthentication.currentIndex === 0
+                                 ? createServer.keyFile.toString().length > 0
+                                 : sshAuthentication.currentIndex === 2 || sshSecret.text.length > 0)
+                    onClicked: {
+                        createServer.requested = true;
+                        shell.desktop.testDeployment(sshHost.text, Number(sshPort.text), sshUser.text,
+                                                     sshAuthentication.currentIndex, createServer.keyFile, sshSecret.text);
+                        sshSecret.clear();
+                    }
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    visible: createServer.hasResult && text.length > 0
+                    text: shell.desktop.state.error || ""
+                    textFormat: Text.PlainText
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    visible: createServer.hasResult && !!createServer.preflight.fingerprint
+                    textFormat: Text.PlainText
+                    text: (createServer.preflight.previous ? "SSH host key changed. Verify the replacement with the host operator.\n"
+                                                       : "Verify the SSH host fingerprint with the host operator.\n")
+                          + createServer.preflight.host + ":" + createServer.preflight.port + " (" + createServer.preflight.algorithm + ")\n"
+                          + createServer.preflight.fingerprint
+                          + (createServer.preflight.previous ? "\nPreviously trusted: " + createServer.preflight.previous : "")
+                }
+                CordsButton {
+                    visible: createServer.hasResult && !!createServer.preflight.fingerprint
+                    text: "Trust verified SSH host key"
+                    onClicked: shell.desktop.confirmDeploymentHost(createServer.preflight.fingerprint)
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    visible: createServer.hasResult && !!createServer.preflight.architecture
+                    textFormat: Text.PlainText
+                    text: "SSH authenticated: " + createServer.preflight.distribution + " "
+                        + createServer.preflight.distributionVersion + " (" + createServer.preflight.architecture + ")\n"
+                        + (createServer.preflight.docker ? "Docker command found." : "Docker command unavailable.") + " "
+                        + (createServer.preflight.compose ? "Compose available." : "Compose unavailable.") + " "
+                        + (createServer.preflight.dockerAccess ? "The account can access Docker." : "Docker access was unavailable.")
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    visible: createServer.hasResult && !!createServer.preflight.architecture
+                    text: createServer.preflight.root ? "The SSH account is root."
+                          : createServer.preflight.passwordlessSudo ? "Passwordless sudo passed the access check."
+                          : createServer.preflight.sudoVerified ? "Sudo password verified for this session." : ""
+                }
+                CordsButton {
+                    visible: createServer.hasResult && !!createServer.preflight.architecture
+                             && !createServer.preflight.root && !createServer.preflight.passwordlessSudo
+                             && !createServer.preflight.sudoVerified
+                             && !(createServer.preflight.dockerAccess && createServer.preflight.compose)
+                    text: "Verify sudo access"
+                    onClicked: deploymentSudo.open()
+                }
+                CordsCheck { id: showDeploymentAdvanced; text: "Advanced" }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: showDeploymentAdvanced.checked
+                    RadioButton { text: "Docker (Recommended)"; checked: true }
+                    RadioButton { text: "Native installation"; enabled: false }
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        text: "Native installation is unavailable in this build."
+                    }
+                }
+                CordsButton { text: "Close"; onClicked: createServer.close() }
+            }
+        }
+    }
+    CordsDialog {
+        id: deploymentSudo
+        title: "Verify sudo access"
+        onOpened: sudoPassword.forceActiveFocus()
+        onClosed: sudoPassword.clear()
+        ColumnLayout {
+            width: parent.width
+            CordsField {
+                id: sudoPassword
+                Layout.fillWidth: true
+                placeholderText: "Sudo password"
+                echoMode: TextInput.Password
+                inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+            }
+            CordsButton {
+                text: "Verify"
+                primary: true
+                enabled: sudoPassword.text.length > 0 && !shell.desktop.busy
+                onClicked: {
+                    shell.desktop.verifyDeploymentSudo(sudoPassword.text);
+                    sudoPassword.clear();
+                    deploymentSudo.close();
+                }
+            }
+            CordsButton { text: "Cancel"; onClicked: deploymentSudo.close() }
+        }
+    }
+    CordsDialog {
         id: joinServer
+        objectName: "joinServerDialog"
         title: "Connect to a Cords server"
+        property bool checking: false
+        readonly property string verifiedOrigin: shell.desktop.state.joinOrigin || ""
+        onAboutToShow: checking = false
+        FileDialog {
+            id: chooseJoinCertificate
+            title: "Choose a server certificate or local CA"
+            fileMode: FileDialog.OpenFile
+            nameFilters: ["PEM certificates (*.pem *.crt *.cer)", "All files (*)"]
+            onAccepted: {
+                if (joinServer.opened && !shell.desktop.busy) {
+                    joinServer.checking = true;
+                    shell.desktop.inspectJoinCertificate(origin.text.trim(), selectedFile);
+                }
+            }
+        }
         ColumnLayout {
             width: parent.width
             spacing: 12
             CordsLabel {
-                text: "Cords validates HTTPS and pins the server signing identity, then requests admission. Your public name and signed profile picture are shared with server staff for review when supported. If approval is required, an administrator must accept your request before you can access the server. Verify the origin before continuing."
+                text: "Verify the server before requesting admission. Your public name and signed profile picture may be shared with server staff for review."
                 Layout.fillWidth: true
             }
             CordsField {
                 id: origin
                 placeholderText: "https://community.example:4848"
                 Layout.fillWidth: true
+                enabled: !shell.desktop.busy
+                onTextChanged: joinServer.checking = false
+            }
+            CordsLabel {
+                visible: joinServer.checking && !shell.desktop.busy && joinServer.verifiedOrigin.length === 0
+                text: shell.desktop.state.error || ""
+                Layout.fillWidth: true
+            }
+            ColumnLayout {
+                visible: joinServer.checking && !shell.desktop.busy && joinServer.verifiedOrigin.length > 0
+                Layout.fillWidth: true
+                CordsLabel {
+                    Layout.fillWidth: true
+                    text: "Verified HTTPS endpoint: " + joinServer.verifiedOrigin
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    text: "Server-signed name: " + (shell.desktop.state.joinName || "")
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    text: "Certificate trust: " + (shell.desktop.state.joinCertificateTrust || "")
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    text: "Server-signed ownership state: " + (shell.desktop.state.joinOwnership || "")
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    visible: text.length > 0
+                    text: shell.desktop.state.joinDescription || ""
+                    textFormat: Text.PlainText
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    visible: !!shell.desktop.state.joinOwner
+                    text: "Server-signed owner account: " + (shell.desktop.state.joinOwner || "")
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    text: "TLS public key (SHA-256): " + (shell.desktop.state.joinTlsKey || "")
+                }
+                CordsLabel {
+                    Layout.fillWidth: true
+                    text: "Cords signing identity: " + (shell.desktop.state.joinServerId || "")
+                }
             }
             CordsButton {
-                text: "Verify and request admission"
+                text: joinServer.checking && joinServer.verifiedOrigin.length > 0
+                      ? "Confirm identity and request admission" : "Verify server identity"
                 primary: true
                 enabled: !shell.desktop.busy && origin.text.trim().length > 0
                 onClicked: {
-                    shell.desktop.trustServer(origin.text.trim());
-                    joinServer.close();
+                    if (joinServer.checking && joinServer.verifiedOrigin.length > 0) {
+                        shell.desktop.confirmJoin(joinServer.verifiedOrigin);
+                        joinServer.close();
+                    } else {
+                        joinServer.checking = true;
+                        shell.desktop.inspectJoin(origin.text.trim());
+                    }
                 }
+            }
+            CordsButton {
+                text: "Verify using a certificate file"
+                enabled: !shell.desktop.busy && origin.text.trim().length > 0
+                onClicked: chooseJoinCertificate.open()
             }
             CordsButton {
                 text: "Cancel"

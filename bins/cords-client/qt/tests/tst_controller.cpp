@@ -4,6 +4,7 @@
 #include "jxlimage.h"
 #include <QQmlComponent>
 #include <QQmlEngine>
+#include <QDir>
 #include <QFile>
 #include <QThreadPool>
 #include <QQuickWindow>
@@ -33,6 +34,48 @@ private slots:
         qmlRegisterType<JxlImage>("Cords", 1, 0, "JxlImage");
         const auto qmlPath = QStringLiteral(CORDS_QML_DIR);
         qmlRegisterSingletonType(QUrl::fromLocalFile(qmlPath + "/Theme.qml"), "Cords", 1, 0, "Theme");
+    }
+    void addServerOpensCreateAndJoin() {
+        QTemporaryDir state;
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.state().isEmpty(), 5000);
+        controller.m_poll.stop();
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));
+        QQuickWindow window;
+        QScopedPointer<QObject> shell(component.createWithInitialProperties({{"desktop", QVariant::fromValue(&controller)}}));
+        QVERIFY2(shell, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(shell.data());
+        QVERIFY(item);
+        item->setParentItem(window.contentItem());
+        window.resize(1180, 760);
+        item->setSize(window.size());
+        window.show();
+        auto *add = shell->findChild<QObject *>("addServerDialog");
+        auto *create = shell->findChild<QObject *>("createServerDialog");
+        auto *join = shell->findChild<QObject *>("joinServerDialog");
+        auto *addButton = shell->findChild<QObject *>("addServerAction");
+        QVERIFY(add && create && join && addButton);
+        QVERIFY(QMetaObject::invokeMethod(addButton, "click"));
+        QTRY_VERIFY(add->property("opened").toBool());
+        const auto capture = [&](const QString &name) {
+            const auto path = qEnvironmentVariable("CORDS_DEPLOYMENT_SCREENSHOTS");
+            if (path.isEmpty()) return true;
+            return QDir().mkpath(path) && window.grabWindow().save(QDir(path).filePath(name + ".png"));
+        };
+        QVERIFY(capture("add-server"));
+        auto *createButton = add->findChild<QObject *>("createServerAction");
+        auto *joinButton = add->findChild<QObject *>("joinServerAction");
+        QVERIFY(createButton && joinButton);
+        QVERIFY(QMetaObject::invokeMethod(createButton, "click"));
+        QTRY_VERIFY(create->property("opened").toBool());
+        QVERIFY(capture("create-server"));
+        QVERIFY(QMetaObject::invokeMethod(create, "close"));
+        QVERIFY(QMetaObject::invokeMethod(add, "open"));
+        QTRY_VERIFY(add->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(joinButton, "click"));
+        QTRY_VERIFY(join->property("opened").toBool());
+        QVERIFY(capture("join-server"));
     }
 #ifdef Q_OS_LINUX
     void ambiguousFallbackSavePathIsRejected() {

@@ -43,6 +43,13 @@ public:
     Q_INVOKABLE void removeAccount(QString account, QString password);
     Q_INVOKABLE void changePassword(QString account, QString oldPassword, QString password, bool allowWeak);
     Q_INVOKABLE void trustServer(QString origin);
+    Q_INVOKABLE void inspectJoin(QString origin);
+    Q_INVOKABLE void inspectJoinCertificate(QString origin, QUrl certificate);
+    Q_INVOKABLE void confirmJoin(QString origin);
+    Q_INVOKABLE void testDeployment(QString host, int port, QString username, int method, QUrl key, QString secret);
+    Q_INVOKABLE void confirmDeploymentHost(QString fingerprint);
+    Q_INVOKABLE void verifyDeploymentSudo(QString password);
+    Q_INVOKABLE void closeDeploymentPreflight();
     Q_INVOKABLE void selectServer(QString server);
     Q_INVOKABLE void authenticate();
     Q_INVOKABLE void claimOwnership(QString code);

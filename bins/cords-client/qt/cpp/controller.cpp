@@ -71,6 +71,18 @@ void Controller::apply(const cords::Snapshot &s) {
         {"unlocked", s.unlocked}, {"legacy", s.legacy}, {"account", qs(s.account)}, {"device", qs(s.device)},
         {"server", qs(s.server)}, {"origin", qs(s.origin)}, {"ownership", qs(s.ownership)}, {"admission", qs(s.admission)}, {"joinPolicy", strings(s.join_policy)},
         {"route", qs(s.route)}, {"error", qs(s.error)}, {"notice", qs(s.notice)}, {"connected", s.connected},
+        {"joinOrigin", qs(s.join_origin)}, {"joinName", qs(s.join_name)}, {"joinServerId", qs(s.join_server_id)},
+        {"joinOwnership", qs(s.join_ownership)}, {"joinTlsKey", qs(s.join_tls_key)},
+        {"joinDescription", qs(s.join_description)}, {"joinOwner", qs(s.join_owner)},
+        {"joinCertificateTrust", qs(s.join_certificate_trust)},
+        {"deployment", QVariantMap{{"host", qs(s.deployment.host)}, {"port", s.deployment.port},
+            {"algorithm", qs(s.deployment.algorithm)}, {"fingerprint", qs(s.deployment.fingerprint)},
+            {"previous", qs(s.deployment.previous)}, {"architecture", qs(s.deployment.architecture)},
+            {"distribution", qs(s.deployment.distribution)}, {"distributionLike", qs(s.deployment.distribution_like)},
+            {"distributionVersion", qs(s.deployment.distribution_version)}, {"root", s.deployment.root},
+            {"docker", s.deployment.docker}, {"compose", s.deployment.compose},
+            {"dockerAccess", s.deployment.docker_access}, {"passwordlessSudo", s.deployment.passwordless_sudo},
+            {"sudoVerified", s.deployment.sudo_verified}}},
         {"canCreate", s.can_create}, {"canApprove", s.can_approve}, {"requestsLoaded", s.requests_loaded}, {"canRoles", s.can_roles}, {"canCreateRoles", s.can_create_roles}, {"canAssign", s.can_assign},
         {"canAudit", s.can_audit}, {"revoked", s.revoked}, {"burned", s.burned}, {"revision", QVariant::fromValue(s.revision)},
         {"rolesActive", s.roles_active}, {"directoryAfter", qs(s.directory_after)}, {"auditAfter", QVariant::fromValue(s.audit_after)},
@@ -119,6 +131,9 @@ SIMPLE(refresh, refresh) SIMPLE(authenticate, authenticate) SIMPLE(burnIdentity,
 SIMPLE(retryBurns, retry_burns) SIMPLE(publishKeys, publish_keys) SIMPLE(synchronize, synchronize)
 SIMPLE(loadServerProfile, load_server_profile) SIMPLE(loadRequests, load_requests) SIMPLE(revokeDevice, revoke_device) SIMPLE(loadRoles, load_roles)
 ONE(trustServer, trust_server) ONE(selectServer, select_server) ONE(claimOwnership, claim_ownership)
+ONE(inspectJoin, inspect_join) ONE(confirmJoin, confirm_join)
+ONE(confirmDeploymentHost, confirm_deployment_host)
+ONE(verifyDeploymentSudo, verify_deployment_sudo)
 ONE(recoverOwnership, recover_ownership) ONE(designateSuccessor, designate_successor) ONE(acceptSuccessor, accept_successor)
 ONE(archiveServer, archive_server) ONE(selectChannel, select_channel) ONE(retireChannel, retire_channel)
 ONE(olderMessages, older_messages) ONE(latestMessages, latest_messages)
@@ -214,6 +229,24 @@ void Controller::prepareAvatar(QUrl file) {
     submit([&] {
         if (!file.isLocalFile()) throw std::runtime_error("Choose a local picture file");
         m_desktop->prepare_avatar(rs(file.toLocalFile()));
+    });
+}
+void Controller::inspectJoinCertificate(QString origin, QUrl certificate) {
+    submit([&] {
+        if (!certificate.isLocalFile()) throw std::runtime_error("Choose a local certificate file");
+        m_desktop->inspect_join_certificate(rs(origin), rs(certificate.toLocalFile()));
+    });
+}
+void Controller::closeDeploymentPreflight() {
+    submit([&] { m_desktop->close_deployment_preflight(); });
+}
+void Controller::testDeployment(QString host, int port, QString username, int method, QUrl key, QString secret) {
+    submit([&] {
+        if (port < 1 || port > 65535) throw std::runtime_error("Enter an SSH port between 1 and 65535");
+        if (method < 0 || method > 2) throw std::runtime_error("Choose an SSH authentication method");
+        if (method == 0 && !key.isLocalFile()) throw std::runtime_error("Choose a local SSH private key");
+        m_desktop->test_deployment(rs(host), static_cast<uint16_t>(port), rs(username), static_cast<uint8_t>(method),
+                                  rs(key.toLocalFile()), rs(secret));
     });
 }
 void Controller::saveAttachment(QString channel, QString message, QString object, QUrl destination) {

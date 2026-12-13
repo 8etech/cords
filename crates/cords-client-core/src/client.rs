@@ -1,5 +1,6 @@
 //! Native client orchestration shared by the CLI and desktop frontends.
 mod attachment_transfer;
+mod server_tls;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_crypto::{
     conversation::{ConversationCrypto, Processed},
@@ -39,8 +40,26 @@ use tokio_tungstenite::{
 use zeroize::Zeroize as _;
 use zeroize::Zeroizing;
 
+/// Identity information received over validated HTTPS before requesting admission.
+#[derive(Clone, Debug)]
+pub struct JoinIdentity {
+    pub origin: String,
+    pub server_name: String,
+    pub server_id: String,
+    pub ownership: String,
+    pub description: Option<String>,
+    pub owner_account_id: Option<String>,
+    pub tls_public_key: String,
+    pub certificate_trust: &'static str,
+    imported_pem: Option<Vec<u8>>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Durable {
+    #[serde(default)]
+    deployment_ssh_hosts: BTreeMap<String, String>,
+    #[serde(default)]
+    server_trust_pem: BTreeMap<String, Vec<u8>>,
     #[serde(default)]
     server_profiles: BTreeMap<String, cords_protocol::server_profile::ServerProfile>,
     #[serde(default)]
@@ -227,6 +246,7 @@ pub struct Client {
     crypto: ConversationCrypto,
     http: reqwest::Client,
     tls: Arc<rustls::ClientConfig>,
+    origin_transports: BTreeMap<String, server_tls::Transport>,
     // Background synchronization persists server progress while retaining the
     // user's foreground selection, including if the process exits mid-sync.
     background_foreground: Option<Box<ServerSnapshot>>,
@@ -599,6 +619,11 @@ impl Client {
             )
         };
         let (http, tls) = Self::transport(ca)?;
+        let origin_transports = durable
+            .server_trust_pem
+            .iter()
+            .map(|(origin, pem)| Ok((origin.clone(), server_tls::Transport::from_pem(pem)?)))
+            .collect::<Result<_>>()?;
         let mut client = Self {
             store,
             key,
@@ -608,6 +633,7 @@ impl Client {
             crypto,
             http,
             tls,
+            origin_transports,
             background_foreground: None,
             _lock: lock,
         };
@@ -698,12 +724,8 @@ impl Client {
         };
         Ok(result)
     }
-    fn transport(ca: Option<&Path>) -> Result<(reqwest::Client, Arc<rustls::ClientConfig>)> {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            roots.add(cert)?;
-        }
-        let mut http = reqwest::Client::builder()
+    fn http_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             .default_headers(reqwest::header::HeaderMap::from_iter([(
                 reqwest::header::HeaderName::from_static(
                     cords_protocol::attachments::ATTACHMENT_FEATURE_HEADER,
@@ -713,7 +735,84 @@ impl Client {
                 ),
             )]))
             .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none());
+            .https_only(true)
+            .tls_info(true)
+            .redirect(reqwest::redirect::Policy::none())
+    }
+
+    fn http_for(&self, origin: &str) -> &reqwest::Client {
+        self.origin_transports
+            .get(origin)
+            .map_or(&self.http, |transport| &transport.http)
+    }
+
+    fn active_http(&self) -> &reqwest::Client {
+        self.http_for(&self.durable.origin)
+    }
+
+    fn active_tls(&self) -> Arc<rustls::ClientConfig> {
+        self.origin_transports
+            .get(&self.durable.origin)
+            .map_or_else(|| self.tls.clone(), |transport| transport.tls.clone())
+    }
+
+    /// Test authentication and read Linux inventory after verifying the host key.
+    ///
+    /// # Errors
+    /// Returns validation, transport, authentication, or inventory failures.
+    pub async fn test_deployment_connection(
+        &self,
+        endpoint: &crate::deployment::SshEndpoint,
+        authentication: crate::deployment::SshAuthentication,
+    ) -> Result<crate::deployment::ConnectionTest> {
+        let pin = self
+            .durable
+            .deployment_ssh_hosts
+            .get(&endpoint.trust_key())
+            .map(String::as_str);
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            crate::deployment::test_connection(endpoint, authentication, pin),
+        )
+        .await
+        .context("SSH authentication or host inventory timed out")?
+    }
+
+    /// Save the exact key accepted by the operator after host review.
+    ///
+    /// # Errors
+    /// Returns an error if trust changed concurrently or storage failed.
+    pub async fn confirm_deployment_host(
+        &mut self,
+        review: &crate::deployment::HostKeyReview,
+    ) -> Result<()> {
+        let key = format!("[{}]:{}", review.host, review.port);
+        ensure!(
+            self.durable.deployment_ssh_hosts.get(&key) == review.previous.as_ref(),
+            "SSH host trust changed; verify again"
+        );
+        self.durable
+            .deployment_ssh_hosts
+            .insert(key.clone(), review.fingerprint.clone());
+        if let Err(error) = self.persist(&[], &[]).await {
+            if let Some(previous) = &review.previous {
+                self.durable
+                    .deployment_ssh_hosts
+                    .insert(key, previous.clone());
+            } else {
+                self.durable.deployment_ssh_hosts.remove(&key);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn transport(ca: Option<&Path>) -> Result<(reqwest::Client, Arc<rustls::ClientConfig>)> {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            roots.add(cert)?;
+        }
+        let mut http = Self::http_builder();
         if let Some(path) = ca {
             let pem = std::fs::read(path)?;
             http = http.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
@@ -877,7 +976,7 @@ impl Client {
             return Ok(String::new());
         }
         let state: Signed<OwnershipState> = Self::response(
-            self.http
+            self.active_http()
                 .get(format!("{}/api/v1/ownership", self.durable.origin))
                 .send()
                 .await?,
@@ -1080,7 +1179,7 @@ impl Client {
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let session = self.durable.session.as_ref().context("not authenticated")?;
         Self::response(
-            self.http
+            self.active_http()
                 .get(format!("{}{path}", self.durable.origin))
                 .bearer_auth(&session.token)
                 .send()
@@ -1095,7 +1194,7 @@ impl Client {
         authenticated: bool,
     ) -> Result<R> {
         let mut request = self
-            .http
+            .active_http()
             .post(format!("{}{path}", self.durable.origin))
             .json(body);
         if authenticated {
@@ -1120,7 +1219,7 @@ impl Client {
     ) -> Result<()> {
         let origin = ServerOrigin::parse(origin)?;
         let signed: SignedServerMetadataV1 = Self::response(
-            self.http
+            self.http_for(origin.as_str())
                 .get(origin.join("/.well-known/cords/server")?)
                 .send()
                 .await?,
@@ -1163,7 +1262,7 @@ impl Client {
             request
         };
         let receipt: Signed<DepartureReceipt> = Self::response(
-            self.http
+            self.http_for(&origin)
                 .post(format!("{origin}/api/v1/membership/drop"))
                 .json(&request)
                 .send()
@@ -1403,7 +1502,7 @@ impl Client {
         let key = if notice.server_key.is_empty() {
             let origin = ServerOrigin::parse(&notice.origin)?;
             let signed: SignedServerMetadataV1 = Self::response(
-                self.http
+                self.http_for(origin.as_str())
                     .get(origin.join("/.well-known/cords/server")?)
                     .send()
                     .await?,
@@ -1426,7 +1525,7 @@ impl Client {
         };
         let response: Result<Signed<DepartureReceipt>> = async {
             Self::response(
-                self.http
+                self.http_for(&notice.origin)
                     .post(format!("{}/api/v1/identity/burn", notice.origin))
                     .json(&request)
                     .send()
@@ -1447,18 +1546,24 @@ impl Client {
         );
         Ok(())
     }
-    /// # Errors
-    /// Returns an error on invalid trust or protocol state, unavailable transport, or failed authenticated storage. Reload durable state after a failed operation.
-    pub async fn trust(&mut self, origin: &str) -> Result<Status> {
+    async fn join_identity(
+        &self,
+        origin: &ServerOrigin,
+        http: &reqwest::Client,
+    ) -> Result<(SignedServerMetadataV1, Signed<OwnershipState>, String)> {
         ensure!(!self.durable.burned, "CORDS_IDENTITY_BURNED");
-        let origin = ServerOrigin::parse(origin)?;
-        let signed: SignedServerMetadataV1 = Self::response(
-            self.http
-                .get(origin.join("/.well-known/cords/server")?)
-                .send()
-                .await?,
-        )
-        .await?;
+        let response = http
+            .get(origin.join("/.well-known/cords/server")?)
+            .send()
+            .await
+            .context("Could not reach the server over verified HTTPS")?;
+        let peer = response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(reqwest::tls::TlsInfo::peer_certificate)
+            .context("The server's verified TLS certificate was unavailable")?;
+        let tls_public_key = server_tls::key_fingerprint(peer)?;
+        let signed: SignedServerMetadataV1 = Self::response(response).await?;
         signed.metadata.verify(&signed.signature)?;
         ensure!(
             signed.metadata.protocol_min <= 1 && signed.metadata.protocol_max >= 1,
@@ -1496,13 +1601,8 @@ impl Client {
                 "CORDS_SERVER_ORIGIN_CHANGED"
             );
         }
-        let ownership: Signed<OwnershipState> = Self::response(
-            self.http
-                .get(origin.join("/api/v1/ownership")?)
-                .send()
-                .await?,
-        )
-        .await?;
+        let ownership: Signed<OwnershipState> =
+            Self::response(http.get(origin.join("/api/v1/ownership")?).send().await?).await?;
         ownership.verify(&signed.metadata.server_signing_key)?;
         ensure!(
             ownership.value.version == 1
@@ -1525,6 +1625,128 @@ impl Client {
                 "CORDS_OWNERSHIP_STATE_CONFLICT"
             );
         }
+        Ok((signed, ownership, tls_public_key))
+    }
+
+    /// Inspect a server before sending local account information.
+    ///
+    /// # Errors
+    /// Returns HTTPS validation, network, and signed identity errors.
+    pub async fn inspect_join_identity(&self, origin: &str) -> Result<JoinIdentity> {
+        self.inspect_join_with_pem(origin, None).await
+    }
+
+    /// Verify a server with a certificate or CA supplied by the operator.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid certificate or endpoint identity.
+    pub async fn inspect_join_with_pem(
+        &self,
+        origin: &str,
+        pem: Option<Vec<u8>>,
+    ) -> Result<JoinIdentity> {
+        let origin = ServerOrigin::parse(origin)?;
+        let pem = pem.as_deref().map(server_tls::public_pem).transpose()?;
+        let imported = pem
+            .as_deref()
+            .map(server_tls::Transport::from_pem)
+            .transpose()?;
+        let replacing = pem.is_some()
+            && self
+                .durable
+                .server_trust_pem
+                .get(origin.as_str())
+                .is_some_and(|current| Some(current) != pem.as_ref());
+        let transport = imported
+            .as_ref()
+            .or_else(|| self.origin_transports.get(origin.as_str()));
+        let http = transport.map_or(&self.http, |transport| &transport.http);
+        let (signed, ownership, tls_public_key) = self.join_identity(&origin, http).await?;
+        let (description, owner_account_id) = if signed
+            .metadata
+            .features
+            .iter()
+            .any(|feature| feature == cords_protocol::server_profile::JOIN_IDENTITY_FEATURE)
+        {
+            let claims: Signed<cords_protocol::server_profile::JoinIdentityClaims> =
+                Self::response(
+                    http.get(origin.join("/api/v1/join-identity")?)
+                        .send()
+                        .await?,
+                )
+                .await?;
+            claims.verify(&signed.metadata.server_signing_key)?;
+            ensure!(
+                claims.value.version == 1 && claims.value.server_id == signed.metadata.server_id,
+                "Invalid signed server identity claims"
+            );
+            (
+                Some(claims.value.description),
+                claims.value.owner_account_id,
+            )
+        } else {
+            (None, None)
+        };
+        Ok(JoinIdentity {
+            origin: origin.to_string(),
+            server_name: signed.metadata.server_name,
+            server_id: signed.metadata.server_id,
+            ownership: ownership.value.state,
+            description,
+            owner_account_id,
+            tls_public_key,
+            certificate_trust: if replacing {
+                "Replacement certificate trust supplied for explicit confirmation"
+            } else {
+                transport.map_or(
+                    "System or configured certificate authorities",
+                    |transport| transport.trust,
+                )
+            },
+            imported_pem: pem,
+        })
+    }
+
+    /// Confirm the identity shown to the user and persist the Cords signing pin.
+    ///
+    /// # Errors
+    /// Returns an error if verification fails or either identity changes.
+    pub async fn trust_inspected(&mut self, preview: &JoinIdentity) -> Result<Status> {
+        self.trust_identity(&preview.origin, Some(preview)).await
+    }
+
+    /// # Errors
+    /// Returns an error on invalid trust or protocol state, unavailable transport, or failed authenticated storage. Reload durable state after a failed operation.
+    pub async fn trust(&mut self, origin: &str) -> Result<Status> {
+        self.trust_identity(origin, None).await
+    }
+
+    async fn trust_identity(
+        &mut self,
+        origin: &str,
+        expected: Option<&JoinIdentity>,
+    ) -> Result<Status> {
+        let origin = ServerOrigin::parse(origin)?;
+        let pem = expected.and_then(|preview| preview.imported_pem.as_deref());
+        let imported = pem.map(server_tls::Transport::from_pem).transpose()?;
+        let http = imported.as_ref().map_or_else(
+            || self.http_for(origin.as_str()),
+            |transport| &transport.http,
+        );
+        let (signed, ownership, tls_public_key) = self.join_identity(&origin, http).await?;
+        let discovered = signed.metadata.server_id.clone();
+        if let Some(expected) = expected {
+            ensure!(
+                expected.server_id == discovered && expected.tls_public_key == tls_public_key,
+                "The server identity changed after verification. Verify the server again."
+            );
+        }
+        let known = self
+            .durable
+            .servers
+            .values()
+            .find(|server| server.origin == origin.as_str())
+            .cloned();
         if let Some(server) = known {
             self.activate_snapshot(server)?;
         } else if self.durable.origin != origin.to_string() {
@@ -1542,7 +1764,26 @@ impl Client {
         self.durable.join_policy = signed.metadata.join_policy;
         self.durable.ownership_state = ownership.value.state;
         self.durable.ownership_generation = ownership.value.generation;
-        self.persist(&[], &[]).await?;
+        let prior_pem = pem.map(|pem| {
+            self.durable
+                .server_trust_pem
+                .insert(origin.to_string(), pem.to_vec())
+        });
+        if let Err(error) = self.persist(&[], &[]).await {
+            if let Some(previous) = prior_pem {
+                if let Some(previous) = previous {
+                    self.durable
+                        .server_trust_pem
+                        .insert(origin.to_string(), previous);
+                } else {
+                    self.durable.server_trust_pem.remove(origin.as_str());
+                }
+            }
+            return Err(error);
+        }
+        if let Some(transport) = imported {
+            self.origin_transports.insert(origin.to_string(), transport);
+        }
         Ok(self.status())
     }
     /// # Errors
@@ -3320,7 +3561,7 @@ impl Client {
         self.ensure_session().await?;
         let session = self.durable.session.as_ref().context("not authenticated")?;
         let response = self
-            .http
+            .active_http()
             .post(format!(
                 "{}/api/v1/membership-requests/{device}/reject",
                 self.durable.origin
@@ -4361,7 +4602,7 @@ impl Client {
             request,
             Some(socket_config),
             false,
-            Some(Connector::Rustls(self.tls.clone())),
+            Some(Connector::Rustls(self.active_tls())),
         )
         .await?;
         ensure!(

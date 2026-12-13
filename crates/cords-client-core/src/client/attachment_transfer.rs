@@ -164,7 +164,7 @@ impl Client {
         self.ensure_session().await?;
         let session = self.durable.session.as_ref().context("not authenticated")?;
         Ok(AttachmentTransport {
-            http: self.http.clone(),
+            http: self.active_http().clone(),
             origin: self.durable.origin.clone(),
             server: self.durable.server_id.clone(),
             token: Zeroizing::new(session.token.clone()),

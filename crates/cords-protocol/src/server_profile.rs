@@ -4,6 +4,21 @@ use crate::profiles::{MAX_IMAGE, ProfileAvatar};
 use serde::{Deserialize, Serialize};
 
 pub const FEATURE: &str = "server-profile-v1";
+pub const JOIN_IDENTITY_FEATURE: &str = "server-join-identity-v1";
+
+/// Public server claims shown before the client requests admission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinIdentityClaims {
+    pub version: u16,
+    pub server_id: String,
+    pub description: String,
+    pub owner_account_id: Option<String>,
+}
+
+impl Statement for JoinIdentityClaims {
+    const DOMAIN: &'static str = "CORDS-SERVER-JOIN-IDENTITY-V1";
+}
 
 #[must_use]
 pub fn valid_background(value: &str) -> bool {
