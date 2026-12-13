@@ -48,7 +48,7 @@ run=$(sed -n 's,^RUN=\(/mnt/1tb-disk/cords-e2e/runs/cords-e2e-[a-z0-9-]*\)$,\1,p
 if [[ -n "$run" && -d "$run" ]]; then
     evidence="/opt/agent/artifacts/cords/${run##*/}"
     install -d -m 700 "$evidence"
-    for file in results.json events.jsonl junit.xml native-environment.txt deployment.json; do
+    for file in results.json events.jsonl junit.xml native-environment.txt deployment.json native-host-faults.jsonl; do
         [[ ! -f "$run/$file" ]] || install -m 600 "$run/$file" "$evidence/$file"
     done
     for file in "$run"/cords-e2e-*-desktop.json; do

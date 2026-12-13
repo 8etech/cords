@@ -799,7 +799,7 @@ def main():
     EVIDENCE.mkdir(mode=0o700, exist_ok=resume_admission or resume_approval or transfers_only)
     DESTINATIONS.mkdir(mode=0o700, exist_ok=True)
     FIXTURES.mkdir(mode=0o700, exist_ok=True)
-    connection = json.load(sys.stdin)
+    connection = json.loads(sys.stdin.readline())
     env = execute('bash', '-c', 'set -a; source "$HOME/cords-desktop/control.env"; env -0')
     values = dict(pair.split('=', 1) for pair in env.decode().split('\0') if '=' in pair)
     for name in ('DISPLAY', 'XAUTHORITY'):
@@ -857,6 +857,9 @@ def main():
         return transfer_lifecycle_probe(windows, sources[1], passwords['Alpha'])
     if connection.get('crash_transfers'):
         return crash_transfer_probes(windows, passwords['Alpha'])
+    if connection.get('native_recovery'):
+        from native_attachment_recovery import exercise
+        return exercise(sys.modules[__name__], windows, sources[0], passwords['Alpha'])
     if connection.get('save_edges'):
         failed = filesystem_edge_cases(windows, sources[0])
         procedure = 'CORDS-NATIVE-OUTGOING-005'
