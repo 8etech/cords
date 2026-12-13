@@ -24,6 +24,7 @@ def main():
     parser.add_argument('package', type=Path)
     parser.add_argument('server_source', type=Path)
     parser.add_argument('--server-binary', type=Path, help='Run-owned release binary listed in the server build receipt')
+    parser.add_argument('--reuse-server-revision', help='Exact revision from the verified unchanged server package receipt')
     parser.add_argument('--three-accounts', action='store_true', help='Launch a third packaged client with its own vault')
     parser.add_argument('--attachment-smoke', action='store_true',
                         help='Exercise packaged attachment dialogs on public and MLS channels')
@@ -59,7 +60,9 @@ def main():
     if digest(package) != receipt['artifacts'][package.name]:
         parser.error('Client package does not match its build receipt')
     server_receipt = json.loads((source.parent / 'build-receipt.json').read_text())
-    if args.attachment_smoke and receipt['source_revision'] != server_receipt['source_revision']:
+    if args.reuse_server_revision and args.reuse_server_revision != server_receipt['source_revision']:
+        parser.error('Reused server revision does not match its build receipt')
+    if args.attachment_smoke and not args.reuse_server_revision and receipt['source_revision'] != server_receipt['source_revision']:
         parser.error('Attachment acceptance requires packages from the same source revision')
     binary = args.server_binary.resolve() if args.server_binary else ROOT / 'cache/linux-target/release/cords-server'
     if args.server_binary and not binary.is_relative_to(source.parent):
