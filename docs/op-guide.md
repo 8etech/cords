@@ -274,6 +274,22 @@ without rewriting `/.well-known/cords/server` or `/api/v1`.
 Allow public ingress only to the reverse proxy. Keep host port 4849 bound to loopback and leave
 PostgreSQL unexposed.
 
+For a direct or passthrough endpoint using a trusted self-signed TLS key,
+authorize a new key on the running server's data directory before switching certificates:
+
+```sh
+cords-server --config /etc/cords/server.toml tls-authorize-rotation \
+  --replacement-certificate /etc/cords/tls/replacement.pem
+```
+
+Then configure the replacement certificate and matching private key together
+and restart Cords. Preserve `tls-rotations.json` and the persistent server signing
+key in the data directory. Keep the two TLS files private where they contain key
+material. Clients with a verified direct endpoint can follow the signed chain
+after reconnecting. An independently trusted terminating proxy has its own
+certificate lifecycle. Its upstream trust store must also be updated when changing
+the backend certificate.
+
 ## Path B: unpacked tarball without a container
 
 The tarball contains `cords-server`, `migrations/postgres/`, `server.toml.example`, `README.md` and

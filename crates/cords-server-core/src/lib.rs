@@ -70,6 +70,44 @@ impl ServerIdentity {
         server_id_from_public_key(&self.signing_key.verifying_key().to_bytes())
     }
 
+    /// Sign a TLS key rotation under the persistent server identity.
+    ///
+    /// # Errors
+    /// Returns an error if the statement cannot be encoded.
+    pub fn sign_tls_rotation(
+        &self,
+        value: cords_protocol::tls_rotation::Rotation,
+    ) -> Result<
+        cords_protocol::messaging::Signed<cords_protocol::tls_rotation::Rotation>,
+        cords_protocol::messaging::InvalidObject,
+    > {
+        self.sign_tls_statement(value)
+    }
+
+    /// Authenticate the running native TLS key and sequence.
+    ///
+    /// # Errors
+    /// Returns an error if the statement cannot be encoded.
+    pub fn sign_tls_endpoint(
+        &self,
+        value: cords_protocol::tls_rotation::EndpointIdentity,
+    ) -> Result<
+        cords_protocol::messaging::Signed<cords_protocol::tls_rotation::EndpointIdentity>,
+        cords_protocol::messaging::InvalidObject,
+    > {
+        self.sign_tls_statement(value)
+    }
+
+    fn sign_tls_statement<T: cords_protocol::messaging::Statement>(
+        &self,
+        value: T,
+    ) -> Result<cords_protocol::messaging::Signed<T>, cords_protocol::messaging::InvalidObject>
+    {
+        let bytes = cords_protocol::messaging::signing_bytes(&value)?;
+        let signature = URL_SAFE_NO_PAD.encode(self.signing_key.sign(&bytes).to_bytes());
+        Ok(cords_protocol::messaging::Signed { value, signature })
+    }
+
     /// Sign Phase 0 discovery metadata with this server identity.
     ///
     /// # Errors

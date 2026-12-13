@@ -54,8 +54,18 @@ pub struct JoinIdentity {
     imported_pem: Option<Vec<u8>>,
 }
 
+fn transport_connect_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+    })
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Durable {
+    #[serde(default)]
+    tls_rotation_pins: BTreeMap<String, TlsRotationPin>,
     #[serde(default)]
     deployment_ssh_hosts: BTreeMap<String, String>,
     #[serde(default)]
@@ -118,6 +128,12 @@ struct Durable {
     channel_identities: BTreeMap<String, LocalChannel>,
     #[serde(default)]
     outgoing: BTreeMap<String, OutgoingState>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TlsRotationPin {
+    key: String,
+    sequence: u64,
 }
 #[path = "client_profiles.rs"]
 mod profiles;
@@ -1121,6 +1137,14 @@ impl Client {
             &sealed,
         )?)?;
         self.crypto = ConversationCrypto::restore(&Zeroizing::new(decode(&self.durable.crypto)?))?;
+        if !self.origin_transports.is_empty() || !self.durable.server_trust_pem.is_empty() {
+            self.origin_transports = self
+                .durable
+                .server_trust_pem
+                .iter()
+                .map(|(origin, pem)| Ok((origin.clone(), server_tls::Transport::from_pem(pem)?)))
+                .collect::<Result<_>>()?;
+        }
         self.background_foreground = None;
         Ok(())
     }
@@ -1729,11 +1753,29 @@ impl Client {
         let origin = ServerOrigin::parse(origin)?;
         let pem = expected.and_then(|preview| preview.imported_pem.as_deref());
         let imported = pem.map(server_tls::Transport::from_pem).transpose()?;
-        let http = imported.as_ref().map_or_else(
-            || self.http_for(origin.as_str()),
-            |transport| &transport.http,
-        );
-        let (signed, ownership, tls_public_key) = self.join_identity(&origin, http).await?;
+        let first = self
+            .join_identity(
+                &origin,
+                imported.as_ref().map_or_else(
+                    || self.http_for(origin.as_str()),
+                    |transport| &transport.http,
+                ),
+            )
+            .await;
+        let (signed, ownership, tls_public_key) = match first {
+            Err(error)
+                if imported.is_none()
+                    && transport_connect_error(&error)
+                    && self.durable.tls_rotation_pins.contains_key(origin.as_str()) =>
+            {
+                self.recover_pinned_tls(&origin)
+                    .await
+                    .context("The HTTPS key changed or could not be verified")?;
+                self.join_identity(&origin, self.http_for(origin.as_str()))
+                    .await?
+            }
+            other => other?,
+        };
         let discovered = signed.metadata.server_id.clone();
         if let Some(expected) = expected {
             ensure!(
@@ -1764,12 +1806,49 @@ impl Client {
         self.durable.join_policy = signed.metadata.join_policy;
         self.durable.ownership_state = ownership.value.state;
         self.durable.ownership_generation = ownership.value.generation;
+        let binding_transport = imported.as_ref().or_else(|| {
+            if self.durable.tls_rotation_pins.contains_key(origin.as_str()) {
+                None
+            } else {
+                self.origin_transports
+                    .get(origin.as_str())
+                    .filter(|transport| transport.self_signed_key.is_some())
+            }
+        });
+        let prior_pin = if let Some(transport) = binding_transport {
+            let previous = self.durable.tls_rotation_pins.remove(origin.as_str());
+            if transport.self_signed_key.as_deref() == Some(tls_public_key.as_str())
+                && let Some(pin) = Self::verified_backend_pin(
+                    &transport.http,
+                    &origin,
+                    &self.durable.server_id,
+                    &self.durable.server_key,
+                    &tls_public_key,
+                )
+                .await
+            {
+                self.durable
+                    .tls_rotation_pins
+                    .insert(origin.to_string(), pin);
+            }
+            Some(previous)
+        } else {
+            None
+        };
         let prior_pem = pem.map(|pem| {
             self.durable
                 .server_trust_pem
                 .insert(origin.to_string(), pem.to_vec())
         });
         if let Err(error) = self.persist(&[], &[]).await {
+            if let Some(previous) = prior_pin {
+                self.durable.tls_rotation_pins.remove(origin.as_str());
+                if let Some(previous) = previous {
+                    self.durable
+                        .tls_rotation_pins
+                        .insert(origin.to_string(), previous);
+                }
+            }
             if let Some(previous) = prior_pem {
                 if let Some(previous) = previous {
                     self.durable
@@ -1785,6 +1864,91 @@ impl Client {
             self.origin_transports.insert(origin.to_string(), transport);
         }
         Ok(self.status())
+    }
+
+    async fn verified_backend_pin(
+        http: &reqwest::Client,
+        origin: &ServerOrigin,
+        server: &str,
+        signing_key: &str,
+        tls_key: &str,
+    ) -> Option<TlsRotationPin> {
+        // A terminating proxy normally has a different TLS key. Never grant
+        // the upstream server authority to rotate that independent proxy key.
+        let response = http
+            .get(origin.join(cords_protocol::tls_rotation::PATH).ok()?)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let evidence: cords_protocol::tls_rotation::Evidence =
+            server_tls::read_evidence(response).await.ok()?;
+        evidence.endpoint.verify(signing_key).ok()?;
+        let endpoint = evidence.endpoint.value;
+        (endpoint.server_id == server && endpoint.tls_key == tls_key).then_some(TlsRotationPin {
+            key: endpoint.tls_key,
+            sequence: endpoint.sequence,
+        })
+    }
+
+    async fn recover_pinned_tls(&mut self, origin: &ServerOrigin) -> Result<()> {
+        let pin = self
+            .durable
+            .tls_rotation_pins
+            .get(origin.as_str())
+            .cloned()
+            .context("The TLS endpoint requires manual trust verification")?;
+        let server = self
+            .durable
+            .servers
+            .values()
+            .find(|server| server.origin == origin.as_str())
+            .context("The Cords signing identity is not pinned")?;
+        let (evidence, pem, key) = server_tls::rotation_evidence(origin).await?;
+        let sequence = cords_protocol::tls_rotation::verify(
+            &evidence,
+            &server.server_key,
+            &server.server_id,
+            &pin.key,
+            pin.sequence,
+            &key,
+            now()?,
+        )
+        .context("The HTTPS replacement certificate requires explicit verification")?;
+        ensure!(
+            sequence > pin.sequence,
+            "The existing TLS key did not pass certificate validation"
+        );
+        let transport = server_tls::Transport::from_pem(&pem)?;
+        let (signed, _, observed_key) = self.join_identity(origin, &transport.http).await?;
+        ensure!(
+            signed.metadata.server_signing_key == server.server_key
+                && signed.metadata.server_id == server.server_id
+                && observed_key == key,
+            "Verified rotation does not match the Cords or TLS identity at the HTTPS origin"
+        );
+        let old_pem = self
+            .durable
+            .server_trust_pem
+            .insert(origin.to_string(), pem);
+        self.durable
+            .tls_rotation_pins
+            .insert(origin.to_string(), TlsRotationPin { key, sequence });
+        if let Err(error) = self.persist(&[], &[]).await {
+            self.durable
+                .tls_rotation_pins
+                .insert(origin.to_string(), pin);
+            self.durable.server_trust_pem.remove(origin.as_str());
+            if let Some(previous) = old_pem {
+                self.durable
+                    .server_trust_pem
+                    .insert(origin.to_string(), previous);
+            }
+            return Err(error);
+        }
+        self.origin_transports.insert(origin.to_string(), transport);
+        Ok(())
     }
     /// # Errors
     /// Returns an error on invalid trust or protocol state, unavailable transport, or failed authenticated storage. Reload durable state after a failed operation.
@@ -4280,6 +4444,24 @@ impl Client {
     /// # Errors
     /// Returns an error on invalid trust or protocol state, unavailable transport, or failed authenticated storage. Reload durable state after a failed operation.
     pub async fn synchronize(&mut self) -> Result<SyncResult> {
+        let result = self.synchronize_current_transport().await;
+        if let Err(error) = &result
+            && transport_connect_error(error)
+            && self
+                .durable
+                .tls_rotation_pins
+                .contains_key(&self.durable.origin)
+        {
+            let origin = ServerOrigin::parse(&self.durable.origin)?;
+            self.recover_pinned_tls(&origin)
+                .await
+                .context("The HTTPS key changed or could not be verified")?;
+            return self.synchronize_current_transport().await;
+        }
+        result
+    }
+
+    async fn synchronize_current_transport(&mut self) -> Result<SyncResult> {
         if self.durable.admission_state == "pending" {
             self.request_admission().await?;
         }

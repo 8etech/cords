@@ -53,6 +53,11 @@ enum Command {
     },
     /// Generate a fresh, one-use owner recovery code during `OWNER_LOCKDOWN`.
     OwnershipRecoveryCode,
+    /// Authorize a replacement TLS certificate before installing it and restarting.
+    TlsAuthorizeRotation {
+        #[arg(long)]
+        replacement_certificate: PathBuf,
+    },
     /// Explicitly freeze a claimed server for operator-led ownership recovery.
     OwnershipLockdown {
         /// Acknowledge that messaging and membership mutations will stop.
@@ -211,6 +216,24 @@ async fn main() -> Result<()> {
         .context("failed to connect to PostgreSQL")?;
 
     match cli.command {
+        Command::TlsAuthorizeRotation {
+            replacement_certificate,
+        } => {
+            store.require_current().await?;
+            let identity = load_server_identity(&store, &settings.server.data_dir).await?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let sequence = tls::authorize_rotation(
+                &settings.server.data_dir,
+                &settings.server.tls,
+                &identity,
+                &replacement_certificate,
+                now,
+            )?;
+            println!("TLS replacement authorized at sequence {sequence}");
+            Ok(())
+        }
         Command::Migrate => {
             store
                 .migrate(&settings.database.migrations_dir)
@@ -328,18 +351,27 @@ async fn main() -> Result<()> {
                 )?,
             );
             tokio::spawn(service.clone().maintain_attachment_storage());
-            let app = router(
-                AppState::new(metadata)
-                    .with_identity(identity)
-                    .with_store(store),
-            )
-            .merge(cords_server_core::messaging::router(service));
             let origin = ServerOrigin::parse(&settings.server.public_origin)?.join("/")?;
             let acceptor = tls::load(
                 &settings.server.data_dir,
                 origin.host_str().context("public origin has no host")?,
                 &settings.server.tls,
             )?;
+            let tls_evidence =
+                tls::evidence(&settings.server.data_dir, &settings.server.tls, &identity)?;
+            let app = router(
+                AppState::new(metadata)
+                    .with_identity(identity)
+                    .with_store(store),
+            )
+            .merge(cords_server_core::messaging::router(service))
+            .route(
+                cords_protocol::tls_rotation::PATH,
+                axum::routing::get(move || {
+                    let evidence = tls_evidence.clone();
+                    async move { axum::Json(evidence) }
+                }),
+            );
             let listener = TcpListener::bind(settings.server.listen)
                 .await
                 .with_context(|| format!("failed to bind {}", settings.server.listen))?;

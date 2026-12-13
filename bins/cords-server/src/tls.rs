@@ -28,6 +28,135 @@ pub(crate) struct Settings {
     organization: Option<String>,
 }
 
+type SignedRotation = cords_protocol::messaging::Signed<cords_protocol::tls_rotation::Rotation>;
+
+fn exported_certificate(data_dir: &Path, settings: &Settings) -> PathBuf {
+    settings
+        .certificate_export
+        .clone()
+        .unwrap_or_else(|| data_dir.join("tls-certificate.pem"))
+}
+
+fn public_certificate(path: &Path) -> Result<(String, u64)> {
+    let certificate = CertificateDer::pem_file_iter(path)?
+        .next()
+        .context("Missing TLS certificate")??;
+    let (_, certificate) = x509_parser::parse_x509_certificate(certificate.as_ref())
+        .map_err(|_| anyhow::anyhow!("Invalid TLS certificate"))?;
+    Ok((
+        cords_protocol::messaging::hash(certificate.public_key().raw),
+        certificate.validity().not_after.timestamp().try_into()?,
+    ))
+}
+
+fn read_rotations(data_dir: &Path) -> Result<Vec<SignedRotation>> {
+    match std::fs::read(data_dir.join("tls-rotations.json")) {
+        Ok(bytes) => {
+            anyhow::ensure!(
+                bytes.len() <= 256 * 1024,
+                "TLS rotation history exceeds 256 KiB"
+            );
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn authorize_rotation(
+    data_dir: &Path,
+    settings: &Settings,
+    identity: &cords_server_core::ServerIdentity,
+    replacement_certificate: &Path,
+    now: u64,
+) -> Result<u64> {
+    use fs2::FileExt as _;
+    use std::io::Write as _;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join("tls-rotation.lock"))?;
+    lock.lock_exclusive()?;
+    let (previous_key, _) = public_certificate(&exported_certificate(data_dir, settings))?;
+    let (replacement_key, valid_until) = public_certificate(replacement_certificate)?;
+    anyhow::ensure!(
+        valid_until > now && previous_key != replacement_key,
+        "Replacement must be unexpired and have a different TLS public key"
+    );
+    let mut rotations = read_rotations(data_dir)?;
+    anyhow::ensure!(
+        rotations.len() < cords_protocol::tls_rotation::LIMIT,
+        "TLS rotation history is full"
+    );
+    if let Some(last) = rotations.last() {
+        if last.value.previous_key == previous_key && last.value.replacement_key == replacement_key
+        {
+            return Ok(last.value.sequence);
+        }
+        anyhow::ensure!(
+            last.value.replacement_key == previous_key,
+            "An authorized certificate replacement is already pending"
+        );
+    }
+    anyhow::ensure!(
+        !rotations
+            .iter()
+            .any(|record| record.value.previous_key == replacement_key
+                || record.value.replacement_key == replacement_key),
+        "Do not reuse a retired TLS public key"
+    );
+    let sequence = rotations
+        .last()
+        .map_or(0, |entry| entry.value.sequence)
+        .checked_add(1)
+        .context("TLS rotation sequence is exhausted")?;
+    rotations.push(
+        identity.sign_tls_rotation(cords_protocol::tls_rotation::Rotation {
+            server_id: identity.server_id(),
+            previous_key,
+            replacement_key,
+            valid_from: now,
+            valid_until,
+            sequence,
+        })?,
+    );
+    let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
+    serde_json::to_writer(file.as_file_mut(), &rotations)?;
+    file.flush()?;
+    file.as_file().sync_all()?;
+    file.persist(data_dir.join("tls-rotations.json"))?;
+    Ok(sequence)
+}
+
+pub(crate) fn evidence(
+    data_dir: &Path,
+    settings: &Settings,
+    identity: &cords_server_core::ServerIdentity,
+) -> Result<cords_protocol::tls_rotation::Evidence> {
+    let (tls_key, _) = public_certificate(&exported_certificate(data_dir, settings))?;
+    let mut rotations = read_rotations(data_dir)?;
+    let sequence = if let Some(active) = rotations
+        .iter()
+        .position(|entry| entry.value.replacement_key == tls_key)
+    {
+        rotations.truncate(active + 1);
+        rotations[active].value.sequence
+    } else {
+        rotations.clear();
+        0
+    };
+    let endpoint = identity.sign_tls_endpoint(cords_protocol::tls_rotation::EndpointIdentity {
+        server_id: identity.server_id(),
+        tls_key,
+        sequence,
+    })?;
+    Ok(cords_protocol::tls_rotation::Evidence {
+        endpoint,
+        rotations,
+    })
+}
+
 pub(crate) fn load(data_dir: &Path, origin_host: &str, settings: &Settings) -> Result<TlsAcceptor> {
     let managed = data_dir.join("tls-identity.pem");
     let default_export = data_dir.join("tls-certificate.pem");
@@ -190,6 +319,82 @@ impl Listener for TlsListener {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[test]
+    fn rotation_authorizes_only_the_served_key_and_keeps_offline_history() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let settings = Settings::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let (identity, _) = cords_server_core::ServerIdentity::load_or_create(
+            &data.path().join("server-signing.key"),
+        )?;
+        let signing_key = identity
+            .signed_metadata("Fixture")?
+            .metadata
+            .server_signing_key;
+        let server_id = identity.server_id();
+        load(data.path(), "localhost", &settings)?;
+        let initial = evidence(data.path(), &settings, &identity)?
+            .endpoint
+            .value
+            .tls_key;
+        for expected in [1, 2] {
+            let certificate = data.path().join(format!("certificate-{expected}.pem"));
+            let key = data.path().join(format!("key-{expected}.pem"));
+            let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+            std::fs::write(&certificate, pair.cert.pem())?;
+            std::fs::write(&key, pair.signing_key.serialize_pem())?;
+            assert_eq!(
+                authorize_rotation(data.path(), &settings, &identity, &certificate, now)?,
+                expected
+            );
+            assert_eq!(
+                evidence(data.path(), &settings, &identity)?
+                    .endpoint
+                    .value
+                    .sequence,
+                expected - 1
+            );
+            load(
+                data.path(),
+                "localhost",
+                &Settings {
+                    certificate: Some(certificate),
+                    private_key: Some(key),
+                    ..Settings::default()
+                },
+            )?;
+        }
+        let proof = evidence(data.path(), &settings, &identity)?;
+        let current = &proof.endpoint.value.tls_key;
+        assert_eq!(
+            cords_protocol::tls_rotation::verify(
+                &proof,
+                &signing_key,
+                &server_id,
+                &initial,
+                0,
+                current,
+                now,
+            )?,
+            2
+        );
+        assert!(
+            cords_protocol::tls_rotation::verify(
+                &proof,
+                &signing_key,
+                &server_id,
+                current,
+                2,
+                &initial,
+                now,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn serves_only_tls_and_reuses_generated_identity() -> Result<()> {

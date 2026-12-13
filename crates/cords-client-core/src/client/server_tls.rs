@@ -14,6 +14,7 @@ pub(super) struct Transport {
     pub http: reqwest::Client,
     pub tls: Arc<rustls::ClientConfig>,
     pub trust: &'static str,
+    pub self_signed_key: Option<String>,
 }
 
 pub(super) fn key_fingerprint(der: &[u8]) -> Result<String> {
@@ -53,7 +54,10 @@ impl Transport {
         } else {
             "Imported local certificate authority"
         };
-        let verifier = ImportedVerifier { verifier, pin };
+        let verifier = ImportedVerifier {
+            verifier,
+            pin: pin.clone(),
+        };
         let tls = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
@@ -65,21 +69,130 @@ impl Transport {
             http,
             tls: Arc::new(tls),
             trust,
+            self_signed_key: pin,
         })
     }
 }
 
-pub(super) fn public_pem(pem: &[u8]) -> Result<Vec<u8>> {
+/// Fetch only public rotation evidence. The candidate certificate validates
+/// its own name, lifetime, and TLS handshake. It confers no application trust
+/// until the response is verified against the existing Cords signing pin.
+pub(super) async fn rotation_evidence(
+    origin: &cords_protocol::ServerOrigin,
+) -> Result<(cords_protocol::tls_rotation::Evidence, Vec<u8>, String)> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(CandidateVerifier(provider)))
+        .with_no_client_auth();
+    let isolated = Client::http_builder()
+        .use_preconfigured_tls(config)
+        .no_proxy()
+        .build()?;
+    let response = isolated
+        .get(origin.join(cords_protocol::tls_rotation::PATH)?)
+        .send()
+        .await?
+        .error_for_status()?;
+    let peer = response
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .and_then(reqwest::tls::TlsInfo::peer_certificate)
+        .context("Missing replacement TLS certificate")?;
+    let fingerprint = key_fingerprint(peer)?;
+    let pem = encode_certificate(peer);
+    Ok((read_evidence(response).await?, pem, fingerprint))
+}
+
+pub(super) async fn read_evidence(
+    mut response: reqwest::Response,
+) -> Result<cords_protocol::tls_rotation::Evidence> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= 256 * 1024,
+            "TLS evidence exceeded 256 KiB"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[derive(Debug)]
+struct CandidateVerifier(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for CandidateVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let (_, cert) = x509_parser::parse_x509_certificate(end_entity.as_ref())
+            .map_err(|_| rustls::CertificateError::BadEncoding)?;
+        if cert.subject() != cert.issuer() || cert.is_ca() || !intermediates.is_empty() {
+            return Err(rustls::CertificateError::UnknownIssuer.into());
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(end_entity.clone())?;
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.0.clone())
+            .build()
+            .map_err(|_| rustls::CertificateError::UnknownIssuer)?
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            signature,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn encode_certificate(der: &[u8]) -> Vec<u8> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let encoded = STANDARD.encode(der);
+    let mut output = b"-----BEGIN CERTIFICATE-----\n".to_vec();
+    for line in encoded.as_bytes().chunks(64) {
+        output.extend_from_slice(line);
+        output.push(b'\n');
+    }
+    output.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    output
+}
+
+pub(super) fn public_pem(pem: &[u8]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     for certificate in CertificateDer::pem_slice_iter(pem) {
-        let encoded = STANDARD.encode(certificate?.as_ref());
-        output.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
-        for line in encoded.as_bytes().chunks(64) {
-            output.extend_from_slice(line);
-            output.push(b'\n');
-        }
-        output.extend_from_slice(b"-----END CERTIFICATE-----\n");
+        output.extend(encode_certificate(certificate?.as_ref()));
     }
     ensure!(!output.is_empty(), "Select a PEM certificate or CA bundle");
     Ok(output)
@@ -146,6 +259,110 @@ mod tests {
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn rotation_probe_fetches_public_proof_and_checks_new_leaf() -> Result<()> {
+        use cords_protocol::{
+            ServerOrigin,
+            messaging::{Signed, Statement, encode, signing_bytes},
+            tls_rotation::{self, EndpointIdentity, Evidence, Rotation},
+        };
+        use ed25519_dalek::{Signer as _, SigningKey};
+        fn sign<T: Statement>(signer: &SigningKey, value: T) -> Result<Signed<T>> {
+            let signature = encode(signer.sign(&signing_bytes(&value)?).to_bytes());
+            Ok(Signed { value, signature })
+        }
+        let old = rcgen::generate_simple_self_signed(["localhost".into()])?;
+        let new = rcgen::generate_simple_self_signed(["localhost".into()])?;
+        let signer = SigningKey::from_bytes(&[17; 32]);
+        let old_key = key_fingerprint(old.cert.der().as_ref())?;
+        let new_key = key_fingerprint(new.cert.der().as_ref())?;
+        let evidence = Evidence {
+            endpoint: sign(
+                &signer,
+                EndpointIdentity {
+                    server_id: "fixture".into(),
+                    tls_key: new_key.clone(),
+                    sequence: 1,
+                },
+            )?,
+            rotations: vec![sign(
+                &signer,
+                Rotation {
+                    server_id: "fixture".into(),
+                    previous_key: old_key.clone(),
+                    replacement_key: new_key.clone(),
+                    valid_from: 1,
+                    valid_until: 100,
+                    sequence: 1,
+                },
+            )?],
+        };
+        let json = serde_json::to_vec(&evidence)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = ServerOrigin::parse(&format!(
+            "https://localhost:{}",
+            listener.local_addr()?.port()
+        ))?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![new.cert.der().clone()],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(new.signing_key.serialize_der())),
+        )?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                let mut request = Vec::new();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                use tokio::io::AsyncBufReadExt as _;
+                reader.read_until(b'\n', &mut request).await?;
+                anyhow::ensure!(
+                    request.starts_with(format!("GET {} ", tls_rotation::PATH).as_bytes()),
+                    "The rotation probe requested something other than public evidence"
+                );
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            json.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                stream.write_all(&json).await?;
+                stream.shutdown().await?;
+                break;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let (received, pem, presented) = rotation_evidence(&origin).await?;
+        let signing_key = encode(signer.verifying_key().to_bytes());
+        assert_eq!(
+            tls_rotation::verify(
+                &received,
+                &signing_key,
+                "fixture",
+                &old_key,
+                0,
+                &presented,
+                50
+            )?,
+            1
+        );
+        assert_eq!(
+            Transport::from_pem(&pem)?.self_signed_key.as_deref(),
+            Some(new_key.as_str())
+        );
+        task.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn imported_leaf_requires_matching_key_and_hostname() -> Result<()> {
