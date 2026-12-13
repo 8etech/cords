@@ -584,6 +584,8 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
     let worker_alerts = alerts.clone();
     let worker = std::thread::Builder::new()
         .name("cords-account".into())
+        // MLS and TLS chain validation also run here in debug packages.
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let result = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)

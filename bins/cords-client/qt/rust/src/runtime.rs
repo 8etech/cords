@@ -1248,12 +1248,12 @@ impl Worker {
                     .context("Review the installation plan first")?;
                 let output = self.output.clone();
                 let view = &mut self.view;
-                let result = docker::apply(session, client, plan, &confirmation, &password, |stage| {
+                let result = Box::pin(docker::apply(session, client, plan, &confirmation, &password, |stage| {
                     ensure!(!cancellation.load(Ordering::Acquire), "Deployment stopped before the next operation. Retry uses the same project and keeps its data.");
                     view.deployment.stage = stage.label().into();
                     if let Ok(mut slot) = output.lock() { *slot = Some(view.clone()); }
                     Ok(())
-                }).await;
+                })).await;
                 if result.is_ok() {
                     self.view.deployment.finished = true;
                     self.view.deployment.stage = "Server created and opened".into();
