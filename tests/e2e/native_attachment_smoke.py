@@ -515,6 +515,89 @@ def filesystem_edge_cases(windows, fixture, *, cases=range(6, 11), resume=False)
     return int(failed)
 
 
+def unlock_identity(window, name, password):
+    window.locate('Which account are you using?')
+    window.click(name)
+    window.locate('Remove selected account from this device')
+    _, back = window.locate('Back to identities')
+    window.click_at(540, back - 96)
+    window.enter(password, confidential=True)
+    window.key('Return')
+
+
+def restart_member(member):
+    (DESKTOP / 'restart-member').touch()
+    member.activate()
+    member.key('Alt+F4')
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        pid = execute('bash', '-c', 'source "$HOME/cords-desktop/control.env"; printf %s "$MEMBER_PID"').decode()
+        if pid != member.pid:
+            return Window(pid)
+        time.sleep(0.3)
+    raise RuntimeError('The packaged member process did not restart')
+
+
+def transfer_lifecycle_probe(windows, second_fixture, password):
+    owner, member, _ = windows
+    source = FIXTURES / 'active-transfer.txt'
+    source.write_bytes(b'Synthetic active transfer fixture\n' * 70000)
+    route, control = 'transfer-source', 'transfer-control'
+    marker = 'Transfer lifecycle source attachment'
+    create_channel(owner, route, True)
+    create_channel(owner, control, True)
+    select_channel(owner, route, administrator=True)
+    choose_file(owner, source.name)
+    owner.click_at(550, owner.geometry(owner.main)[1] - 62)
+    owner.enter(marker)
+    owner.key('Return')
+    failed = False
+    try:
+        owner.locate('Uploading attachments')
+        select_channel(owner, control, administrator=True)
+        choose_file(owner, second_fixture.name)
+        owner.locate('Uploading attachments', timeout=4)
+        (EVIDENCE / 'staged-during-active-upload.png').write_bytes(owner.capture())
+        select_channel(owner, route, administrator=True)
+        owner.locate(marker, timeout=60)
+        select_channel(owner, control, administrator=True)
+        owner.locate(second_fixture.name, '730x240+325+500')
+        record('CORDS-NATIVE-ATTACHMENT-011', 'pass', 'Staged a second route while the source upload was active and preserved its draft after completion')
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        failed = True
+        record('CORDS-NATIVE-ATTACHMENT-011', 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+        (EVIDENCE / 'staged-during-active-upload-diagnostic.png').write_bytes(owner.capture())
+        owner.key('Escape')
+
+    for case, boundary in ((12, 'lock'), (13, 'close')):
+        procedure = f'CORDS-NATIVE-ATTACHMENT-{case:03d}'
+        destination = DESTINATIONS / f'active-transfer-{boundary}.txt'
+        try:
+            select_channel(member, route)
+            member.locate(marker, timeout=60)
+            prepare_save_dialog(member, source.name, destination)
+            member.click('Save')
+            member.locate('Downloading attachment')
+            if boundary == 'lock':
+                member.key('ctrl+l')
+            else:
+                member = restart_member(member)
+            member.locate('Which account are you using?')
+            if destination.exists():
+                raise RuntimeError(f'Active download published through account {boundary}')
+            unlock_identity(member, 'Alpha', password)
+            select_channel(member, route)
+            if destination.exists():
+                raise RuntimeError(f'Interrupted download resumed implicitly after {boundary}')
+            save_file(member, source.name, destination)
+            record_digest(route, 1, source, destination)
+            record(procedure, 'pass', f'Active download left no target through {boundary}; an explicit retry matched the source')
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            failed = True
+            record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+    return int(failed)
+
+
 def native_outgoing_rejection(windows, password):
     owner, member, _ = windows
     channel = 'outgoingcontrol'
@@ -554,26 +637,8 @@ def native_outgoing_rejection(windows, password):
     select_channel(owner, channel, administrator=True)
     owner.locate('Ordinary send after permission restoration', timeout=35)
 
-    (DESKTOP / 'restart-member').touch()
-    member.activate()
-    member.key('Alt+F4')
-    deadline = time.monotonic() + 35
-    new_pid = member.pid
-    while time.monotonic() < deadline:
-        new_pid = execute('bash', '-c', 'source "$HOME/cords-desktop/control.env"; printf %s "$MEMBER_PID"').decode()
-        if new_pid != member.pid:
-            break
-        time.sleep(0.3)
-    if new_pid == member.pid:
-        raise RuntimeError('The packaged member process did not restart')
-    restarted = Window(new_pid)
-    restarted.locate('Which account are you using?')
-    restarted.click('Alpha')
-    restarted.locate('Remove selected account from this device')
-    _, back = restarted.locate('Back to identities')
-    restarted.click_at(540, back - 96)
-    restarted.enter(password, confidential=True)
-    restarted.key('Return')
+    restarted = restart_member(member)
+    unlock_identity(restarted, 'Alpha', password)
     restarted.locate(marker, timeout=50)
     restarted.locate('Send failed')
     (EVIDENCE / 'outgoing-rejected-after-restart.png').write_bytes(restarted.capture())
@@ -649,6 +714,8 @@ def main():
     sources = [FIXTURES / name for name in ('fixture-cobalt.txt', 'fixture-amber.txt', 'fixture-removed.txt')]
     for source in sources:
         source.write_bytes((f'Cords synthetic marker {source.name}\n'.encode()) * 15000)
+    if connection.get('transfer_lifecycle'):
+        return transfer_lifecycle_probe(windows, sources[1], passwords['Alpha'])
     if connection.get('save_edges'):
         failed = filesystem_edge_cases(windows, sources[0])
         procedure = 'CORDS-NATIVE-OUTGOING-005'
