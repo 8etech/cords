@@ -6,12 +6,13 @@ package=$(realpath "${1:?Usage: isolated-desktop.sh PACKAGE_DIRECTORY RUN_DIRECT
 run=$(realpath -m "${2:?Missing private run directory}")
 ca=$(realpath "${3:?Missing run CA}")
 extra_member=${4:-0}
+allow_crash=${5:-0}
 [[ -x "$package/bin/Cords" && -f "$ca" ]]
 systemd-detect-virt --quiet --vm
 mkdir -m 700 -- "$run"
-exec timeout 900 xvfb-run --auto-servernum --server-args='-screen 0 1440x900x24 -nolisten tcp' bash -s -- "$package" "$run" "$ca" "$extra_member" <<'GUEST'
+exec timeout 900 xvfb-run --auto-servernum --server-args='-screen 0 1440x900x24 -nolisten tcp' bash -s -- "$package" "$run" "$ca" "$extra_member" "$allow_crash" <<'GUEST'
 set -Eeuo pipefail
-package=$1 run=$2 ca=$3 extra_member=$4
+package=$1 run=$2 ca=$3 extra_member=$4 allow_crash=$5
 export QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1
 unset WAYLAND_DISPLAY WAYLAND_SOCKET SSH_AUTH_SOCK
 openbox --sm-disable > "$run/window-manager.log" 2>&1 &
@@ -54,10 +55,18 @@ while [[ ! -e "$run/stop" ]]; do
     if ! kill -0 "$owner"; then report_exit owner "$owner"; exit 1; fi
     if [[ -n "$bravo" ]] && ! kill -0 "$bravo"; then report_exit bravo "$bravo"; exit 1; fi
     if ! kill -0 "$member"; then
-        # A restart is armed before closing the member window. Require a clean
-        # exit so a crash during the scenario still fails the launcher.
+        # An ordinary restart requires a clean exit. A dedicated fault run may
+        # arm one SIGKILL against this exact member PID.
         if [[ ! -f "$run/restart-member" ]]; then report_exit member "$member"; exit 1; fi
-        if ! wait "$member"; then report_exit member "$member"; exit 1; fi
+        expected=$(< "$run/restart-member")
+        status=0
+        wait "$member" || status=$?
+        if [[ "$allow_crash" == 1 && "$expected" == "SIGKILL $member" && "$status" == 137 ]]; then
+            printf 'SIGKILL %s %s\n' "$member" "$status" >> "$run/member-crash-receipts.txt"
+        elif [[ -n "$expected" || "$status" != 0 ]]; then
+            printf 'Unexpected native member exit (status %s)\n' "$status" >&2
+            exit 1
+        fi
         rm -- "$run/restart-member"
         start_member
     fi

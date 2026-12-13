@@ -58,7 +58,7 @@ if [[ -n "$run" && -d "$run" ]]; then
         install -d -m 700 "$evidence/native-attachment"
         for file in "$run"/native-attachment/*; do
             case "${file##*/}" in
-                *.png|native-results.jsonl|verified-downloads.jsonl|synthetic-save-trace.txt)
+                *.png|native-results.jsonl|verified-downloads.jsonl|synthetic-save-trace.txt|native-faults.txt)
                     install -m 600 "$file" "$evidence/native-attachment/${file##*/}" ;;
             esac
         done

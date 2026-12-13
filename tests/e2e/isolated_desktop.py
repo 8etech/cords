@@ -36,9 +36,11 @@ def main():
                            help='Exercise synthetic local filesystem boundaries after GUI admission')
     selection.add_argument('--transfer-lifecycle', action='store_true',
                            help='Exercise active transfer staging, vault lock and application close')
+    selection.add_argument('--crash-transfers', action='store_true',
+                           help='Exercise abrupt native exits and vault switching during active transfers')
     args = parser.parse_args()
-    if args.transfer_lifecycle and not (args.attachment_smoke and args.attachment_delay):
-        parser.error('--transfer-lifecycle needs the attachment smoke and delay options')
+    if (args.transfer_lifecycle or args.crash_transfers) and not (args.attachment_smoke and args.attachment_delay):
+        parser.error('Native transfer lifecycle procedures need the attachment smoke and delay options')
     package, source = args.package.resolve(), args.server_source.resolve()
     if not all(path.is_relative_to(ROOT / 'runs') for path in (package, source)):
         parser.error('Package and verified server source must be under the owned runs root')
@@ -59,11 +61,12 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return exercise(package, source, binary, args.three_accounts or args.attachment_smoke,
                         args.attachment_smoke, args.diagnose_seconds, args.attachment_delay, args.save_edges,
-                        args.transfer_lifecycle)
+                        args.transfer_lifecycle, args.crash_transfers)
 
 
 def exercise(package, source, binary, three_accounts=False, attachment_smoke=False,
-             diagnose_seconds=0, attachment_delay=False, save_edges=False, transfer_lifecycle=False):
+             diagnose_seconds=0, attachment_delay=False, save_edges=False, transfer_lifecycle=False,
+             crash_transfers=False):
     prepare()
     run = new_run()
     results = Results(run)
@@ -93,7 +96,7 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                '&& mkdir ~/cords-package && tar -xf ~/client.tar.gz --strip-components=1 -C ~/cords-package')
         with (run / 'desktop.log').open('w', encoding='utf-8') as log:
             desktop = subprocess.Popen(vm.ssh_argv('bash ~/isolated-desktop.sh ~/cords-package ~/cords-desktop ~/cords-ca.crt'
-                                                   + (' 1' if three_accounts else '')),
+                                                   f' {int(three_accounts)} {int(crash_transfers)}'),
                                        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         wait(lambda: subprocess.run(vm.ssh_argv('test -s ~/cords-desktop/control.env'),
                                     capture_output=True, check=False).returncode == 0, 60, 'Private X display readiness')
@@ -111,7 +114,7 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                 command(vm.ssh_argv(f'python3 ~/{script.name}'),
                         input=json.dumps(dict(origin=server.origin, claim=server.claim_code(),
                                               attachment_delay=attachment_delay, save_edges=save_edges,
-                                              transfer_lifecycle=transfer_lifecycle)),
+                                              transfer_lifecycle=transfer_lifecycle, crash_transfers=crash_transfers)),
                         timeout=650, stdout=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
                 results.record('CORDS-NATIVE-ATTACHMENT-DRIVER', 'error',

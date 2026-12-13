@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -538,17 +539,142 @@ def unlock_identity(window, name, password):
     window.key('Return')
 
 
-def restart_member(member):
-    (DESKTOP / 'restart-member').touch()
+def restart_member(member, *, abrupt=False):
     member.activate()
-    member.key('Alt+F4')
+    arm = DESKTOP / 'restart-member'
+    if abrupt:
+        expected = (HOME / 'cords-package/bin/Cords').resolve()
+        if Path(f'/proc/{member.pid}/exe').resolve() != expected:
+            raise RuntimeError('The active member is not the verified packaged executable')
+        member.active()
+        arm.write_text(f'SIGKILL {member.pid}\n', encoding='ascii')
+        os.kill(int(member.pid), signal.SIGKILL)
+    else:
+        arm.touch()
+        member.key('Alt+F4')
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
         pid = execute('bash', '-c', 'source "$HOME/cords-desktop/control.env"; printf %s "$MEMBER_PID"').decode()
         if pid != member.pid:
+            if abrupt:
+                receipt = f'SIGKILL {member.pid} 137'
+                statuses = (DESKTOP / 'member-crash-receipts.txt').read_text().splitlines()
+                if receipt not in statuses:
+                    raise RuntimeError('Launcher did not confirm the expected native SIGKILL')
+                (EVIDENCE / 'native-faults.txt').write_text('\n'.join(statuses) + '\n')
             return Window(pid)
         time.sleep(0.3)
     raise RuntimeError('The packaged member process did not restart')
+
+
+def submit_attachment(window, fixture, marker):
+    choose_file(window, fixture.name)
+    window.click_at(550, window.geometry(window.main)[1] - 62)
+    window.enter(marker)
+    window.key('Return')
+    window.locate('Uploading attachments')
+
+
+def crash_transfer_probes(windows, password):
+    owner, member, peer = windows
+    source = FIXTURES / 'crash-transfer.txt'
+    source.write_bytes(b'Synthetic native crash transfer\n' * 70000)
+    vault_route, upload_route = 'vault-transfer', 'crash-upload'
+    marker = 'Native crash transfer fixture'
+    create_channel(owner, vault_route, True)
+    create_channel(owner, upload_route, True)
+    select_channel(owner, vault_route, administrator=True)
+    submit_attachment(owner, source, marker)
+    owner.locate('Accepted by server', timeout=80)
+    failed = False
+
+    def observe_failure(procedure, error):
+        record(procedure, 'fail', str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+
+    def start_download(destination):
+        select_channel(member, vault_route)
+        member.locate(marker)
+        prepare_save_dialog(member, source.name, destination)
+        member.click('Save')
+        member.locate('Downloading attachment')
+
+    def prove_no_publication(destination):
+        if destination.exists() or list(DESTINATIONS.glob('.cords-download-*')):
+            raise RuntimeError('Interrupted download left a destination or named publication file')
+
+    procedure = 'CORDS-NATIVE-ATTACHMENT-014'
+    try:
+        select_channel(member, upload_route)
+        submit_attachment(member, source, 'Upload interrupted before relay acceptance')
+        (EVIDENCE / 'before-upload-sigkill.png').write_bytes(member.capture())
+        member = restart_member(member, abrupt=True)
+        unlock_identity(member, 'Alpha', password)
+        select_channel(peer, upload_route)
+        peer.locate('No messages yet')
+        select_channel(member, upload_route)
+        # Depending on its durable handoff, the interrupted composer may
+        # still display the file. Reuse that file or explicitly select it again.
+        try:
+            member.locate(source.name, '730x240+325+500', timeout=4)
+        except RuntimeError:
+            choose_file(member, source.name)
+        member.click_at(550, member.geometry(member.main)[1] - 62)
+        member.key('ctrl+a')
+        member.enter('Explicit upload after native process exit')
+        member.key('Return')
+        select_channel(peer, upload_route)
+        peer.locate('Explicit upload after native process exit', timeout=90)
+        saved = DESTINATIONS / 'abrupt-upload-recipient.txt'
+        save_file(peer, source.name, saved, timeout=80)
+        record_digest(upload_route, 2, source, saved)
+        record(procedure, 'pass', 'SIGKILL during upload left peer history empty; the explicitly submitted retry was received and its file verified')
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        failed = True
+        observe_failure(procedure, error)
+
+    procedure = 'CORDS-NATIVE-ATTACHMENT-015'
+    try:
+        saved = DESTINATIONS / 'abrupt-download.txt'
+        start_download(saved)
+        (EVIDENCE / 'before-download-sigkill.png').write_bytes(member.capture())
+        member = restart_member(member, abrupt=True)
+        member.locate('Which account are you using?')
+        prove_no_publication(saved)
+        unlock_identity(member, 'Alpha', password)
+        select_channel(member, vault_route)
+        prove_no_publication(saved)
+        save_file(member, source.name, saved, timeout=80)
+        record_digest(vault_route, 1, source, saved)
+        record(procedure, 'pass', 'SIGKILL during download left no final or named staging file; explicit retry after unlock verified the source bytes')
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        failed = True
+        observe_failure(procedure, error)
+
+    procedure = 'CORDS-NATIVE-ATTACHMENT-016'
+    try:
+        member.activate()
+        member.key('ctrl+l')
+        alternate = create_identity(member, 'Alternate')
+        member.key('ctrl+l')
+        unlock_identity(member, 'Alpha', password)
+        saved = DESTINATIONS / 'vault-switch-download.txt'
+        start_download(saved)
+        member.key('ctrl+l')
+        unlock_identity(member, 'Alternate', alternate)
+        member.locate('Choose a conversation')
+        prove_no_publication(saved)
+        (EVIDENCE / 'alternate-vault-after-switch.png').write_bytes(member.capture())
+        member.key('ctrl+l')
+        unlock_identity(member, 'Alpha', password)
+        select_channel(member, vault_route)
+        prove_no_publication(saved)
+        save_file(member, source.name, saved, timeout=80)
+        record_digest(vault_route, 1, source, saved)
+        record(procedure, 'pass', 'Switched into a distinct local vault during download and verified cancellation and the original vault’s explicit retry')
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        failed = True
+        observe_failure(procedure, error)
+    return int(failed)
 
 
 def transfer_lifecycle_probe(windows, second_fixture, password):
@@ -729,6 +855,8 @@ def main():
         source.write_bytes((f'Cords synthetic marker {source.name}\n'.encode()) * 15000)
     if connection.get('transfer_lifecycle'):
         return transfer_lifecycle_probe(windows, sources[1], passwords['Alpha'])
+    if connection.get('crash_transfers'):
+        return crash_transfer_probes(windows, passwords['Alpha'])
     if connection.get('save_edges'):
         failed = filesystem_edge_cases(windows, sources[0])
         procedure = 'CORDS-NATIVE-OUTGOING-005'
