@@ -42,10 +42,14 @@ def main():
                            help='Exercise interrupted native outgoing sends and packaged server restart')
     selection.add_argument('--transfer-revocation', action='store_true',
                            help='Revoke Send and Read through native channel overrides during transfers')
+    selection.add_argument('--publication-crashes', action='store_true',
+                           help='Interrupt the packaged Save operation at Linux syscall boundaries')
     args = parser.parse_args()
     if (args.transfer_lifecycle or args.crash_transfers or args.native_recovery or args.transfer_revocation) and not (
             args.attachment_smoke and args.attachment_delay):
         parser.error('Native transfer lifecycle procedures need the attachment smoke and delay options')
+    if args.publication_crashes and not args.attachment_smoke:
+        parser.error('--publication-crashes needs the attachment smoke option')
     package, source = args.package.resolve(), args.server_source.resolve()
     if not all(path.is_relative_to(ROOT / 'runs') for path in (package, source)):
         parser.error('Package and verified server source must be under the owned runs root')
@@ -66,12 +70,13 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return exercise(package, source, binary, args.three_accounts or args.attachment_smoke,
                         args.attachment_smoke, args.diagnose_seconds, args.attachment_delay, args.save_edges,
-                        args.transfer_lifecycle, args.crash_transfers, args.native_recovery, args.transfer_revocation)
+                        args.transfer_lifecycle, args.crash_transfers, args.native_recovery, args.transfer_revocation,
+                        args.publication_crashes)
 
 
 def exercise(package, source, binary, three_accounts=False, attachment_smoke=False,
              diagnose_seconds=0, attachment_delay=False, save_edges=False, transfer_lifecycle=False,
-             crash_transfers=False, native_recovery=False, transfer_revocation=False):
+             crash_transfers=False, native_recovery=False, transfer_revocation=False, publication_crashes=False):
     prepare()
     run = new_run()
     results = Results(run)
@@ -94,7 +99,8 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                'libx11-xcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 '
                'libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxkbcommon-x11-0 '
                'libegl1 libgl1 libopengl0 libwayland-client0 libwayland-egl1 libvulkan1'
-               + (' tesseract-ocr tesseract-ocr-eng strace xclip' if attachment_smoke else ''), timeout=600)
+               + (' tesseract-ocr tesseract-ocr-eng strace xclip' if attachment_smoke else '')
+               + (' gdb' if publication_crashes else ''), timeout=600)
         scp = ['scp', *vm.ssh_argv('')[1:-2]]
         for item, name in ((package, 'client.tar.gz'), (server.ca, 'cords-ca.crt'),
                            (Path(__file__).with_name('isolated-desktop.sh'), 'isolated-desktop.sh'),
@@ -105,7 +111,7 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
                '&& mkdir ~/cords-package && tar -xf ~/client.tar.gz --strip-components=1 -C ~/cords-package')
         with (run / 'desktop.log').open('w', encoding='utf-8') as log:
             desktop = subprocess.Popen(vm.ssh_argv('bash ~/isolated-desktop.sh ~/cords-package ~/cords-desktop ~/cords-ca.crt'
-                                                   f' {int(three_accounts)} {int(crash_transfers or native_recovery)}'),
+                                                   f' {int(three_accounts)} {int(crash_transfers or native_recovery or publication_crashes)}'),
                                        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         wait(lambda: subprocess.run(vm.ssh_argv('test -s ~/cords-desktop/control.env'),
                                     capture_output=True, check=False).returncode == 0, 60, 'Private X display readiness')
@@ -122,7 +128,10 @@ def exercise(package, source, binary, three_accounts=False, attachment_smoke=Fal
             configuration = dict(origin=server.origin, claim=server.claim_code(), attachment_delay=attachment_delay,
                                  save_edges=save_edges, transfer_lifecycle=transfer_lifecycle,
                                  crash_transfers=crash_transfers, native_recovery=native_recovery,
-                                 transfer_revocation=transfer_revocation)
+                                 transfer_revocation=transfer_revocation, publication_crashes=publication_crashes)
+            if publication_crashes:
+                names = ('native_publication_crashes.py', 'native_publication_breakpoint.py')
+                command([*scp, *(script.with_name(name) for name in names), f'testuser@{vm.ip}:'], timeout=30)
             try:
                 if native_recovery or transfer_revocation:
                     from native_recovery_host import run_native_recovery

@@ -264,7 +264,7 @@ def fallback_home(window):
     window.locate(HOME.name, region='445x65+120+10')
 
 
-def prepare_save_dialog(window, name, destination):
+def prepare_save_dialog(window, name, destination, *, filename=None):
     window.click('Save ' + name)
     window.dialog('Save attachment')
     # Qt's Linux fallback dialog presents a filename field and uses the same
@@ -289,15 +289,16 @@ def prepare_save_dialog(window, name, destination):
                        input=text.encode(), stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=True, timeout=5)
 
-    copy_for_dialog(destination.name)
+    expected_filename = destination.name if filename is None else filename
+    copy_for_dialog(expected_filename)
     window.key('ctrl+v')
     window.key('ctrl+a')
     copy_for_dialog('Unchanged')
     window.key('ctrl+c')
     time.sleep(0.15)
     observed = execute('xclip', '-selection', 'clipboard', '-o').decode()
-    if observed != destination.name:
-        raise RuntimeError('Save dialog did not retain the exact synthetic basename')
+    if observed != expected_filename:
+        raise RuntimeError('Save dialog did not retain the exact synthetic filename input')
 
 
 def save_file(window, name, destination, *, timeout=45):
@@ -539,19 +540,15 @@ def unlock_identity(window, name, password):
     window.key('Return')
 
 
-def restart_member(member, *, abrupt=False):
-    member.activate()
-    arm = DESKTOP / 'restart-member'
-    if abrupt:
-        expected = (HOME / 'cords-package/bin/Cords').resolve()
-        if Path(f'/proc/{member.pid}/exe').resolve() != expected:
-            raise RuntimeError('The active member is not the verified packaged executable')
-        member.active()
-        arm.write_text(f'SIGKILL {member.pid}\n', encoding='ascii')
-        os.kill(int(member.pid), signal.SIGKILL)
-    else:
-        arm.touch()
-        member.key('Alt+F4')
+def arm_member_crash(member):
+    expected = (HOME / 'cords-package/bin/Cords').resolve()
+    if Path(f'/proc/{member.pid}/exe').resolve() != expected:
+        raise RuntimeError('The active member is not the verified packaged executable')
+    member.active()
+    (DESKTOP / 'restart-member').write_text(f'SIGKILL {member.pid}\n', encoding='ascii')
+
+
+def wait_member_restart(member, *, abrupt=False):
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
         pid = execute('bash', '-c', 'source "$HOME/cords-desktop/control.env"; printf %s "$MEMBER_PID"').decode()
@@ -565,6 +562,17 @@ def restart_member(member, *, abrupt=False):
             return Window(pid)
         time.sleep(0.3)
     raise RuntimeError('The packaged member process did not restart')
+
+
+def restart_member(member, *, abrupt=False):
+    if abrupt:
+        arm_member_crash(member)
+        os.kill(int(member.pid), signal.SIGKILL)
+    else:
+        (DESKTOP / 'restart-member').touch()
+        member.activate()
+        member.key('Alt+F4')
+    return wait_member_restart(member, abrupt=abrupt)
 
 
 def submit_attachment(window, fixture, marker):
@@ -863,6 +871,9 @@ def main():
     if connection.get('transfer_revocation'):
         from native_attachment_revocation import exercise
         return exercise(sys.modules[__name__], windows)
+    if connection.get('publication_crashes'):
+        from native_publication_crashes import exercise
+        return exercise(sys.modules[__name__], windows, sources[0], passwords['Alpha'])
     if connection.get('save_edges'):
         failed = filesystem_edge_cases(windows, sources[0])
         procedure = 'CORDS-NATIVE-OUTGOING-005'
