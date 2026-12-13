@@ -17,8 +17,8 @@ def prepare_override(ui, owner, route, capability):
     owner.click('$default')
     _, row = owner.locate(capability, '170x345+235+225')
     owner.click_at(420, row)
-    owner.key('End')
-    owner.key('Return')
+    owner.click('Deny')
+    owner.locate('Deny', f'116x36+359+{row - 18}')
     _, send_row = owner.locate('Send messages', '170x345+235+225')
     return 352, send_row + 41
 
