@@ -1,9 +1,8 @@
 //! Compose deployment using the repository's PostgreSQL and Cords OCI topology.
-use super::{DeploymentSession, HostInventory};
+use super::{Access, DeploymentSession, HostInventory, privileged, run};
 use crate::client::Client;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_protocol::{ServerOrigin, messaging::encode};
-use russh::ChannelMsg;
 use serde_json::{Value, json};
 use std::{fmt, time::Duration};
 use uuid::Uuid;
@@ -123,13 +122,6 @@ impl Prerequisites {
         };
         Some((engine, compose.then_some(plugin)))
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Access {
-    Direct,
-    PasswordlessSudo,
-    Sudo,
 }
 
 pub struct DockerPlan {
@@ -704,63 +696,4 @@ fn bootstrap_from_logs(logs: &[u8]) -> Result<(String, Option<Zeroizing<String>>
         identity.context("No persistent Cords server identity was reported")?,
         code,
     ))
-}
-
-async fn privileged(
-    session: &DeploymentSession,
-    access: Access,
-    sudo: &str,
-    command: &str,
-    error: &str,
-) -> Result<Zeroizing<Vec<u8>>> {
-    if access == Access::Direct {
-        return run(session, command, &[], error).await;
-    }
-    // Expand the project path with the SSH user's HOME, independently of sudo.
-    let command = command.replace("$HOME", "${CORDS_DEPLOYMENT_HOME}");
-    let escaped = command.replace('\'', "'\"'\"'");
-    let flags = if access == Access::Sudo {
-        "-k -S -p ''"
-    } else {
-        "-n"
-    };
-    let command = format!("sudo {flags} -- env CORDS_DEPLOYMENT_HOME=\"$HOME\" sh -c '{escaped}'");
-    let input = Zeroizing::new(if access == Access::Sudo {
-        format!("{sudo}\n")
-    } else {
-        String::new()
-    });
-    run(session, &command, input.as_bytes(), error).await
-}
-
-async fn run(
-    session: &DeploymentSession,
-    command: &str,
-    input: &[u8],
-    error: &str,
-) -> Result<Zeroizing<Vec<u8>>> {
-    tokio::time::timeout(Duration::from_secs(360), async {
-        let mut channel = session.0.channel_open_session().await?;
-        channel.exec(true, command).await?;
-        if !input.is_empty() {
-            channel.data(input).await?;
-        }
-        channel.eof().await?;
-        let mut output = Zeroizing::new(Vec::new());
-        let mut status = None;
-        while let Some(message) = channel.wait().await {
-            match message {
-                ChannelMsg::Data { data } if output.len() + data.len() <= 512 * 1024 => {
-                    output.extend_from_slice(&data)
-                }
-                ChannelMsg::Data { .. } => bail!("Remote command output exceeded 512 KiB"),
-                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-                _ => (),
-            }
-        }
-        ensure!(status == Some(0), "{error}");
-        Ok(output)
-    })
-    .await
-    .context("The remote operation timed out; review the existing deployment before retrying")?
 }
