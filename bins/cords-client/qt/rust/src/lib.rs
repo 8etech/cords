@@ -250,6 +250,7 @@ pub mod ffi {
         distribution: String,
         distribution_like: String,
         distribution_version: String,
+        native_status: String,
         root: bool,
         docker: bool,
         compose: bool,

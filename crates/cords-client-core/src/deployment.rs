@@ -1,5 +1,6 @@
 //! Deployment operations shared by desktop and other frontends.
 pub mod docker;
+pub mod native;
 use anyhow::{Context as _, Result, bail, ensure};
 use russh::{
     ChannelMsg, client,
@@ -216,6 +217,7 @@ pub struct HostInventory {
     pub distribution: String,
     pub distribution_like: String,
     pub distribution_version: String,
+    pub distribution_codename: String,
     pub root: bool,
     pub docker: bool,
     pub compose: bool,
@@ -272,6 +274,7 @@ impl HostInventory {
             distribution,
             distribution_like: field("ID_LIKE"),
             distribution_version: field("VERSION_ID"),
+            distribution_codename: field("VERSION_CODENAME"),
             root: uid == 0,
             docker,
             compose,

@@ -1177,6 +1177,23 @@ impl Worker {
                             inventory.distribution_like.clone();
                         self.view.deployment.distribution_version =
                             inventory.distribution_version.clone();
+                        use cords_client_core::deployment::native::Backend;
+                        self.view.deployment.native_status = match Backend::select(&inventory) {
+                            Ok(backend) => match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                backend.probe(&session),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => format!(
+                                    "{} is available. Native installation is pending for this build.",
+                                    backend.postgres_package()
+                                ),
+                                Ok(Err(error)) => error.to_string(),
+                                Err(_) => "The native compatibility check timed out.".into(),
+                            },
+                            Err(error) => error.to_string(),
+                        };
                         self.view.deployment.root = inventory.root;
                         self.view.deployment.docker = inventory.docker;
                         self.view.deployment.compose = inventory.compose;

@@ -1273,7 +1273,7 @@ Item {
                     RadioButton { text: "Native installation"; enabled: false }
                     CordsLabel {
                         Layout.fillWidth: true
-                        text: "Native installation is unavailable in this build."
+                        text: createServer.preflight.nativeStatus || "Test the SSH connection to check native compatibility."
                     }
                 }
                 }

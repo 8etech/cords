@@ -80,6 +80,7 @@ void Controller::apply(const cords::Snapshot &s) {
             {"previous", qs(s.deployment.previous)}, {"architecture", qs(s.deployment.architecture)},
             {"distribution", qs(s.deployment.distribution)}, {"distributionLike", qs(s.deployment.distribution_like)},
             {"distributionVersion", qs(s.deployment.distribution_version)}, {"root", s.deployment.root},
+            {"nativeStatus", qs(s.deployment.native_status)},
             {"docker", s.deployment.docker}, {"compose", s.deployment.compose},
             {"dockerAccess", s.deployment.docker_access}, {"passwordlessSudo", s.deployment.passwordless_sudo},
             {"sudoVerified", s.deployment.sudo_verified}, {"planId", qs(s.deployment.plan_id)},
