@@ -87,13 +87,13 @@ private slots:
         QTRY_VERIFY(join->property("opened").toBool());
         QVERIFY(capture("join-server"));
     }
-    void liveDockerDeploymentWorkflow() {
-        const auto fixturePath = qEnvironmentVariable("CORDS_QT_DOCKER_FIXTURE");
-        if (fixturePath.isEmpty()) QSKIP("Explicit disposable Docker fixture not selected");
+    void liveServerDeploymentWorkflow() {
+        const auto fixturePath = qEnvironmentVariable("CORDS_QT_DEPLOYMENT_FIXTURE");
+        if (fixturePath.isEmpty()) QSKIP("Explicit disposable deployment fixture not selected");
         QFile fixture(fixturePath);
         QVERIFY(fixture.open(QIODevice::ReadOnly));
         const auto values = QJsonDocument::fromJson(fixture.readAll()).object();
-        QCOMPARE(values["purpose"].toString(), QStringLiteral("confirmed-disposable-docker"));
+        QCOMPARE(values["purpose"].toString(), QStringLiteral("confirmed-disposable-server"));
         const auto state = values["state"].toString();
         const auto artifacts = values["artifacts"].toString();
         QVERIFY(!state.isEmpty() && !QFileInfo::exists(state));
@@ -138,7 +138,15 @@ private slots:
         QCOMPARE(preflight().value("architecture").toString(), values["architecture"].toString());
         QVERIFY(create->setProperty("reviewRequested", true));
         const auto native = values["native"].toBool();
-        if (native) QVERIFY2(preflight().value("nativeAvailable").toBool(), qPrintable(preflight().value("nativeStatus").toString()));
+        if (native) {
+            QVERIFY2(preflight().value("nativeAvailable").toBool(), qPrintable(preflight().value("nativeStatus").toString()));
+            auto *advanced = create->findChild<QObject *>("deploymentAdvanced");
+            auto *nativeMethod = create->findChild<QObject *>("nativeInstallationMethod");
+            QVERIFY(advanced && nativeMethod && QMetaObject::invokeMethod(advanced, "click"));
+            QTRY_VERIFY(nativeMethod->property("visible").toBool());
+            QVERIFY(QMetaObject::invokeMethod(nativeMethod, "click"));
+            QVERIFY(nativeMethod->property("checked").toBool());
+        }
         controller.prepareDeployment(native ? "Cords native fixture" : "Cords Docker fixture",
             values["origin"].toString(), values["digest"].toString(), native);
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 30000);
@@ -147,14 +155,14 @@ private slots:
         QVERIFY(preflight().value("planSummary").toString().contains(values["origin"].toString()));
         auto *install = create->findChild<QObject *>("confirmDeploymentInstallation");
         QVERIFY(install && install->property("visible").toBool());
-        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("docker-review.png")));
+        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("deployment-review.png")));
         QVERIFY(QMetaObject::invokeMethod(install, "click"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 600000);
         QVERIFY2(preflight().value("finished").toBool(), qPrintable(controller.state().value("error").toString()));
         QCOMPARE(controller.state().value("origin").toString(), values["origin"].toString());
         QCOMPARE(controller.state().value("admission").toString(), QStringLiteral("active"));
         QCOMPARE(controller.servers()->rowCount(), 1);
-        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("docker-complete.png")));
+        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("deployment-complete.png")));
         QVERIFY(QMetaObject::invokeMethod(create, "close"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 10000);
         for (bool isPublic : {true, false}) {
@@ -204,17 +212,17 @@ private slots:
         QFile account(QDir(artifacts).filePath("fixture-account"));
         QVERIFY(account.open(QIODevice::WriteOnly));
         QVERIFY(account.write(controller.state().value("account").toString().toUtf8()) > 0);
-        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("docker-open-server.png")));
+        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("deployment-open-server.png")));
         controller.lockAccount();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && !controller.state().value("unlocked").toBool(), 45000);
     }
-    void liveDockerDeploymentReconnect() {
-        const auto fixturePath = qEnvironmentVariable("CORDS_QT_DOCKER_FIXTURE");
-        if (fixturePath.isEmpty()) QSKIP("Explicit disposable Docker fixture not selected");
+    void liveServerDeploymentReconnect() {
+        const auto fixturePath = qEnvironmentVariable("CORDS_QT_DEPLOYMENT_FIXTURE");
+        if (fixturePath.isEmpty()) QSKIP("Explicit disposable deployment fixture not selected");
         QFile fixture(fixturePath);
         QVERIFY(fixture.open(QIODevice::ReadOnly));
         const auto values = QJsonDocument::fromJson(fixture.readAll()).object();
-        QCOMPARE(values["purpose"].toString(), QStringLiteral("confirmed-disposable-docker"));
+        QCOMPARE(values["purpose"].toString(), QStringLiteral("confirmed-disposable-server"));
         QFile account(QDir(values["artifacts"].toString()).filePath("fixture-account"));
         QVERIFY(account.open(QIODevice::ReadOnly));
         const auto accountId = QString::fromUtf8(account.readAll());
@@ -229,7 +237,7 @@ private slots:
         QCOMPARE(controller.servers()->rowCount(), 1);
         const auto route = controller.state().value("route").toString();
         QVERIFY(!route.isEmpty());
-        const auto message = QStringLiteral("Fixture message after Docker recreation");
+        const auto message = QStringLiteral("Fixture message after restarting the server");
         controller.sendMessage(route, message);
         const auto lastMessage = [&] {
             return controller.messages()->get(controller.messages()->rowCount() - 1);

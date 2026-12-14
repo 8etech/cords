@@ -1267,7 +1267,11 @@ Item {
                             deploymentImage.text, nativeMethod.checked);
                     }
                 }
-                CordsCheck { id: showDeploymentAdvanced; text: "Advanced" }
+                CordsCheck {
+                    id: showDeploymentAdvanced
+                    objectName: "deploymentAdvanced"
+                    text: "Advanced"
+                }
                 ColumnLayout {
                     Layout.fillWidth: true
                     visible: showDeploymentAdvanced.checked
@@ -1280,6 +1284,7 @@ Item {
                     }
                     RadioButton {
                         id: nativeMethod
+                        objectName: "nativeInstallationMethod"
                         ButtonGroup.group: deploymentMethods
                         text: "Native installation"
                         enabled: !!createServer.preflight.nativeAvailable

@@ -62,6 +62,13 @@ impl Backend {
         }
     }
 
+    #[must_use]
+    pub fn verified_for(self, host: &HostInventory) -> bool {
+        self == Self::Debian13
+            && matches!(host.architecture.as_str(), "x86_64" | "amd64")
+            && Self::select(host).ok() == Some(self)
+    }
+
     const fn postgres_bin(self) -> &'static str {
         match self {
             Self::Debian13 => "/usr/lib/postgresql/17/bin",
@@ -70,15 +77,19 @@ impl Backend {
     }
 
     fn prerequisite_command(self) -> String {
-        let postgres = self.postgres_package();
+        let packages = self.packages();
         match self {
             Self::Debian13 => format!(
-                "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove {postgres} skopeo umoci"
+                "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove {packages}"
             ),
             Self::OpenSuseTumbleweed => {
-                format!("zypper --non-interactive install --no-recommends {postgres} skopeo umoci")
+                format!("zypper --non-interactive install --no-recommends {packages}")
             }
         }
+    }
+
+    fn packages(self) -> String {
+        format!("{} skopeo umoci", self.postgres_package())
     }
 
     /// Check the prerequisites of the selected installer without changing host
@@ -86,7 +97,7 @@ impl Backend {
     ///
     /// # Errors
     /// Returns a reason when the host lacks systemd, a compatible glibc, or an
-    /// available PostgreSQL package in its configured package sources.
+    /// available required package in its configured package sources.
     pub async fn probe(self, session: &DeploymentSession) -> Result<()> {
         let runtime = run(
             session,
@@ -113,17 +124,18 @@ impl Backend {
             "The native installer requires systemd"
         );
 
-        let package = self.postgres_package();
-        let command = match self {
-            Self::Debian13 => format!(
-                "LC_ALL=C apt-cache policy {package} | grep -Eq '^[[:space:]]*Candidate:[[:space:]]*[0-9]'"
-            ),
-            Self::OpenSuseTumbleweed => format!(
-                "LC_ALL=C zypper --non-interactive --no-refresh search --type package --match-exact {package} >/dev/null"
-            ),
+        let packages = self.packages();
+        let query = match self {
+            Self::Debian13 => {
+                "LC_ALL=C apt-cache policy \"$package\" | grep -Eq '^[[:space:]]*Candidate:[[:space:]]*[0-9]'"
+            }
+            Self::OpenSuseTumbleweed => {
+                "LC_ALL=C zypper --non-interactive --no-refresh search --type package --match-exact \"$package\" >/dev/null"
+            }
         };
+        let command = format!("set -e; for package in {packages}; do {query}; done");
         let unavailable = format!(
-            "The configured package sources do not report {package}. Verify package availability on the host."
+            "The configured package sources must report all of these packages: {packages}. Check the host's package metadata."
         );
         run(session, &command, &[], &unavailable).await?;
         Ok(())
@@ -431,7 +443,7 @@ ProtectSystem=strict
 PrivateTmp=true
 ExecStartPre=/bin/sh -c 'test -s {pg_state}/PG_VERSION || exec {pg_bin}/initdb -D {pg_state} --auth-local=peer --auth-host=scram-sha-256 --no-instructions'
 ExecStart={pg_bin}/postgres -D {pg_state} -k {socket} -c listen_addresses=
-ExecStartPost=/usr/bin/timeout 35 /bin/sh -c 'until {pg_bin}/pg_isready -q -h {socket}; do sleep 1; done'
+ExecStartPost=/usr/bin/timeout 35 /bin/sh -c 'until {pg_bin}/pg_isready -q -h {socket} -d postgres; do sleep 1; done'
 Restart=on-failure
 "#
         );
@@ -526,6 +538,10 @@ mod tests {
                     "{architecture}\n1000\nno\nno\nnone\nno\n{release}"
                 ))?;
                 assert_eq!(Backend::select(&host)?, backend);
+                assert_eq!(
+                    backend.verified_for(&host),
+                    architecture == "x86_64" && backend == Backend::Debian13,
+                );
             }
         }
         Ok(())

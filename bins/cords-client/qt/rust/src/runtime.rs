@@ -1185,9 +1185,10 @@ impl Worker {
                             .await
                             {
                                 Ok(Ok(())) => {
-                                    let available = cfg!(debug_assertions)
-                                        && std::env::var_os("CORDS_DEV_NATIVE_INSTALL")
-                                            .is_some_and(|value| value == "1");
+                                    let available = backend.verified_for(&inventory)
+                                        || (cfg!(debug_assertions)
+                                            && std::env::var_os("CORDS_DEV_NATIVE_INSTALL")
+                                                .is_some_and(|value| value == "1"));
                                     self.view.deployment.native_available = available;
                                     if available {
                                         format!("{} is available for native installation.", backend.postgres_package())

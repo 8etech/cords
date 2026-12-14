@@ -45,7 +45,15 @@ mod tests {
         })
         .join("\n");
         assert!(compose_only.contains("--no-remove"));
-        assert!(!compose_only.contains("docker.io") && !compose_only.contains("systemctl"));
+        assert!(!compose_only.contains("docker.io"));
+        assert!(!compose_only.contains("docker-cli"));
+        assert!(!compose_only.contains("systemctl"));
+        let debian_engine = prerequisite_commands(Prerequisites::Debian {
+            engine: true,
+            compose: false,
+        })
+        .join("\n");
+        assert!(debian_engine.contains("docker.io docker-cli"));
         Ok(())
     }
 
@@ -101,7 +109,7 @@ mod tests {
         assert!(summary.contains("docker.io"));
         assert!(summary.contains("docker-compose-plugin"));
         assert!(summary.contains("docker-compose-v2"));
-        assert!(summary.contains("Enable and start the Docker system service."));
+        assert!(summary.contains("Enable and start the Docker system service if it is inactive."));
         Ok(())
     }
 }
@@ -114,13 +122,15 @@ enum Prerequisites {
 }
 
 impl Prerequisites {
-    fn missing_packages(self) -> Option<(bool, Option<&'static str>)> {
-        let (engine, compose, plugin) = match self {
+    fn missing_packages(self) -> Option<(Option<&'static str>, Option<&'static str>)> {
+        let (engine, compose, engine_packages, plugin) = match self {
             Self::Existing => return None,
-            Self::Debian { engine, compose } => (engine, compose, "docker-compose"),
-            Self::Ubuntu { engine, compose } => (engine, compose, "docker-compose-v2"),
+            Self::Debian { engine, compose } => {
+                (engine, compose, "docker.io docker-cli", "docker-compose")
+            }
+            Self::Ubuntu { engine, compose } => (engine, compose, "docker.io", "docker-compose-v2"),
         };
-        Some((engine, compose.then_some(plugin)))
+        Some((engine.then_some(engine_packages), compose.then_some(plugin)))
     }
 }
 
@@ -268,9 +278,14 @@ impl DockerPlan {
         let (host, port, user) = &self.target;
         let prerequisites = if let Some((engine, compose)) = self.install.missing_packages() {
             let mut changes = vec!["Refresh the APT package index.".into()];
-            if engine {
-                changes
-                    .push("Install docker.io. Enable and start the Docker system service.".into());
+            if let Some(packages) = engine {
+                changes.push(format!(
+                    "Install {}. Enable and start the Docker system service if it is inactive.",
+                    packages
+                        .split_ascii_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                ));
             }
             if let Some(fallback) = compose {
                 changes.push(format!(
@@ -625,11 +640,10 @@ fn prerequisite_commands(install: Prerequisites) -> Vec<String> {
         return Vec::new();
     };
     let mut commands = vec!["apt-get update".into()];
-    if engine {
-        commands.push(
-            "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends docker.io"
-                .into(),
-        );
+    if let Some(packages) = engine {
+        commands.push(format!(
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends {packages}"
+        ));
     }
     if let Some(plugin) = compose {
         commands.push(format!(
@@ -640,8 +654,11 @@ else DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-
 fi; fi"
         ));
     }
-    if engine {
-        commands.push("systemctl enable --now docker".into());
+    if engine.is_some() {
+        commands.push(
+            "if ! systemctl is-active --quiet docker; then systemctl enable --now docker; fi"
+                .into(),
+        );
     }
     commands
 }
