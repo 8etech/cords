@@ -157,6 +157,79 @@ pub(crate) fn evidence(
     })
 }
 
+/// Probe a local listener using the certificate name from the advertised HTTPS URL.
+pub(crate) async fn local_healthcheck(
+    url: &str,
+    ca: Option<&Path>,
+    address: std::net::SocketAddr,
+) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio_rustls::{
+        TlsConnector,
+        rustls::{self, RootCertStore, pki_types::ServerName},
+    };
+
+    let url = reqwest::Url::parse(url).context("Invalid readiness URL")?;
+    anyhow::ensure!(
+        url.scheme() == "https"
+            && url.path() == "/health/ready"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Use an HTTPS readiness URL ending in /health/ready",
+    );
+    let host = url.host_str().context("The readiness URL has no host")?;
+    let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
+        .context("Invalid readiness certificate name")?;
+    let mut roots = RootCertStore::empty();
+    if let Some(path) = ca {
+        for certificate in CertificateDer::pem_file_iter(path)? {
+            roots.add(certificate?)?;
+        }
+    } else {
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    }
+    anyhow::ensure!(
+        !roots.is_empty(),
+        "No trust anchors for the readiness certificate"
+    );
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let stream = tokio::net::TcpStream::connect(address).await?;
+        let mut stream = TlsConnector::from(Arc::new(config))
+            .connect(name, stream)
+            .await?;
+        let authority = url
+            .port()
+            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+        stream
+            .write_all(
+                format!(
+                    "GET /health/ready HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let reader = BufReader::new(stream);
+        let mut response = Vec::new();
+        use tokio::io::AsyncReadExt as _;
+        reader.take(128).read_until(b'\n', &mut response).await?;
+        anyhow::ensure!(
+            response.starts_with(b"HTTP/1.1 204 ") && response.ends_with(b"\r\n"),
+            "The HTTPS readiness endpoint did not return 204"
+        );
+        Ok(())
+    })
+    .await
+    .context("The local HTTPS readiness check timed out")?
+}
+
 pub(crate) fn load(data_dir: &Path, origin_host: &str, settings: &Settings) -> Result<TlsAcceptor> {
     let managed = data_dir.join("tls-identity.pem");
     let default_export = data_dir.join("tls-certificate.pem");
@@ -400,7 +473,7 @@ mod tests {
     async fn serves_only_tls_and_reuses_generated_identity() -> Result<()> {
         let data = tempfile::tempdir()?;
         let settings = Settings::default();
-        let acceptor = load(data.path(), "localhost", &settings)?;
+        let acceptor = load(data.path(), "127.0.0.1", &settings)?;
         let identity = data.path().join("tls-identity.pem");
         let original = Zeroizing::new(std::fs::read(&identity)?);
         load(data.path(), "localhost", &settings)?;
@@ -430,6 +503,13 @@ mod tests {
         let public = data.path().join("tls-certificate.pem");
         assert!(!std::fs::read_to_string(&public)?.contains("PRIVATE KEY"));
         crate::healthcheck(&url, Some(&public)).await?;
+        local_healthcheck("https://localhost/health/ready", Some(&public), address).await?;
+        local_healthcheck("https://127.0.0.1/health/ready", Some(&public), address).await?;
+        assert!(
+            local_healthcheck("https://other.example/health/ready", Some(&public), address)
+                .await
+                .is_err()
+        );
         task.abort();
         Ok(())
     }

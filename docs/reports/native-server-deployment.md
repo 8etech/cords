@@ -161,6 +161,11 @@ installation of these files, and packaged functional acceptance for this
 mode remain open. The [wizard operator guide](../server-deployment.md)
 documents the already verified deployment paths.
 
+The server's local readiness probe now accepts an explicit socket address
+while validating the HTTPS name in the URL. The local TLS test exercises
+DNS and IP SANs, rejects a different name, and retains the existing
+plaintext rejection and persistent identity checks.
+
 To reproduce the live direct HTTPS regression, create an isolated unclaimed
 Cords server with a generated self-signed certificate. Set
 `CORDS_DEPLOYMENT_HTTPS_FIXTURE` to a private directory containing its HTTPS

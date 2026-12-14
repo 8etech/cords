@@ -68,6 +68,17 @@ Provide the PEM leaf certificate first, then intermediates, and keep the
 private key readable only by the service identity. The wizard's certificate
 file integration remains in progress.
 
+When the backend certificate covers a DNS name or IP other than the local
+listener address, probe the backend socket while verifying the certificate
+against its own name. For example:
+
+```sh
+cords-server healthcheck --url https://cords.example.org/health/ready \
+  --connect-to 127.0.0.1:4848 --ca /etc/cords/tls/backend-ca.pem
+```
+
+Omit `--ca` when the backend uses a CA trusted by the host.
+
 For TLS passthrough, point the proxy at the reviewed backend port and forward
 the TLS connection intact. For TLS termination, give the proxy a certificate
 trusted by the desktop and configure a TLS 1.3 HTTPS upstream that verifies

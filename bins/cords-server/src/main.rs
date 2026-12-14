@@ -71,6 +71,9 @@ enum Command {
         /// Trust this PEM certificate or CA bundle for the readiness check.
         #[arg(long)]
         ca: Option<PathBuf>,
+        /// Probe this socket while validating the DNS name or IP in the HTTPS URL.
+        #[arg(long)]
+        connect_to: Option<SocketAddr>,
     },
 }
 
@@ -205,7 +208,15 @@ async fn load_server_identity(
 #[allow(clippy::too_many_lines)] // Keep the administrative command dispatch visible together.
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Command::Healthcheck { url, ca } = &cli.command {
+    if let Command::Healthcheck {
+        url,
+        ca,
+        connect_to,
+    } = &cli.command
+    {
+        if let Some(socket) = connect_to {
+            return tls::local_healthcheck(url, ca.as_deref(), *socket).await;
+        }
         return healthcheck(url, ca.as_deref()).await;
     }
 
