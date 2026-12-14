@@ -140,7 +140,47 @@ impl SqliteStore {
     /// # Errors
     /// Returns [`StorageError`] if migrations cannot be loaded or applied.
     pub async fn migrate(&self, path: &Path) -> Result<(), StorageError> {
-        Migrator::new(path).await?.run(&self.pool).await?;
+        use sqlx::migrate::{Migrate as _, Migration};
+
+        let mut migrator = Migrator::new(path).await?;
+        let mut connection = self.pool.acquire().await?;
+        connection.ensure_migrations_table().await?;
+        let applied: std::collections::BTreeMap<_, _> = connection
+            .list_applied_migrations()
+            .await?
+            .into_iter()
+            .map(|entry| (entry.version, entry.checksum))
+            .collect();
+        for migration in migrator.migrations.to_mut() {
+            let lf = migration.sql.replace("\r\n", "\n");
+            // Git on Windows historically checked migrations out using CRLF.
+            // Keep the stored checksum and accept only the exact newline
+            // variant. SQLx still rejects every other modification.
+            let canonical = Migration::new(
+                migration.version,
+                migration.description.clone(),
+                migration.migration_type,
+                lf.into(),
+                migration.no_tx,
+            );
+            *migration = canonical;
+            if let Some(prior) = applied.get(&migration.version)
+                && prior != &migration.checksum
+                && !migration.sql.contains('\r')
+            {
+                let crlf = Migration::new(
+                    migration.version,
+                    migration.description.clone(),
+                    migration.migration_type,
+                    migration.sql.replace('\n', "\r\n").into(),
+                    migration.no_tx,
+                );
+                if &crlf.checksum == prior {
+                    migration.checksum = crlf.checksum;
+                }
+            }
+        }
+        migrator.run_direct(&mut *connection).await?;
         Ok(())
     }
 
@@ -173,6 +213,46 @@ pub enum StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sqlite_packaged_migrations_accept_only_the_exact_windows_newline_variant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("cords.db");
+        let store =
+            SqliteStore::connect(&format!("sqlite://{}?mode=rwc", database.display())).await?;
+        let migration = directory.path().join("1_fixture.sql");
+        let sql =
+            "CREATE TABLE fixture (id INTEGER PRIMARY KEY);\nINSERT INTO fixture VALUES (42);\n";
+        std::fs::write(&migration, sql.replace('\n', "\r\n"))?;
+        Migrator::new(directory.path())
+            .await?
+            .run(store.pool())
+            .await?;
+        let digest: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version=1")
+                .fetch_one(store.pool())
+                .await?;
+        std::fs::write(&migration, sql)?;
+        store.migrate(directory.path()).await?;
+        let current: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version=1")
+                .fetch_one(store.pool())
+                .await?;
+        assert_eq!(digest, current);
+        let id: i64 = sqlx::query_scalar("SELECT id FROM fixture")
+            .fetch_one(store.pool())
+            .await?;
+        assert_eq!(id, 42);
+        std::fs::write(&migration, sql.replace("42", "43"))?;
+        assert!(matches!(
+            store.migrate(directory.path()).await,
+            Err(StorageError::Migration(
+                sqlx::migrate::MigrateError::VersionMismatch(1)
+            ))
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn sqlite_migration_and_health_are_functional() -> Result<(), Box<dyn std::error::Error>>
