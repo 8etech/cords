@@ -1282,7 +1282,8 @@ impl Worker {
                     if let Ok(mut slot) = output.lock() { *slot = Some(view.clone()); }
                     Ok(())
                 })).await;
-                if result.is_ok() {
+                if let Ok(identity) = &result {
+                    self.view.deployment.plan_summary.clone_from(identity);
                     self.view.deployment.finished = true;
                     self.view.deployment.stage = "Server created and opened".into();
                     self.view.deployment.plan_id.clear();

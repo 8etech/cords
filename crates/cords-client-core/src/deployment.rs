@@ -136,6 +136,55 @@ impl Options {
         }
         review
     }
+
+    async fn verify_and_enroll(
+        &self,
+        client: &mut Client,
+        origin: &ServerOrigin,
+        certificate: &[u8],
+        server_id: &str,
+        code: Option<&str>,
+        mut stage: impl FnMut(Stage) -> Result<()>,
+    ) -> Result<String> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+        let certificate_der = CertificateDer::from_pem_slice(certificate)
+            .context("The SSH session did not supply a valid public certificate")?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(&certificate_der)
+            .map_err(|_| anyhow::anyhow!("The SSH-verified TLS certificate could not be read"))?;
+        let backend_key = cords_protocol::messaging::hash(parsed.public_key().raw);
+        let trust = (!self.terminating_proxy).then(|| certificate.to_vec());
+        let preview = client
+            .inspect_join_with_pem(origin.as_str(), trust)
+            .await
+            .context(
+                "The public HTTPS endpoint is unreachable or failed certificate verification",
+            )?;
+        ensure!(
+            preview.server_id == server_id,
+            "The HTTPS endpoint presents a different Cords signing identity"
+        );
+        ensure!(
+            self.terminating_proxy || preview.tls_public_key == backend_key,
+            "The HTTPS endpoint presents a different TLS public key from the SSH-verified server"
+        );
+        stage(Stage::EnrollOwner)?;
+        client.enroll_deployed_server(&preview, code).await?;
+        let owner = client.status().account_id;
+        Ok(format!(
+            "Server-reported name: {}\nServer-reported description: {}\nVerified owner account: {}\nCords signing fingerprint (matched over SSH): {}\nBackend TLS fingerprint (obtained over SSH): {}\nPublic TLS fingerprint: {}\n{}",
+            preview.server_name,
+            preview.description.as_deref().unwrap_or(""),
+            owner,
+            preview.server_id,
+            backend_key,
+            preview.tls_public_key,
+            if self.terminating_proxy {
+                preview.certificate_trust
+            } else {
+                "Public TLS fingerprint matched the backend over SSH"
+            },
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -231,7 +280,7 @@ impl Plan {
         confirmation: &str,
         sudo: &str,
         stage: impl FnMut(Stage) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         match self {
             Self::Docker(plan) => {
                 docker::apply(session, client, plan, confirmation, sudo, stage).await

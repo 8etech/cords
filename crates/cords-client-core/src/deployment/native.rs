@@ -267,7 +267,7 @@ impl NativePlan {
         confirmation: &str,
         sudo: &str,
         mut stage: impl FnMut(Stage) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let (host, port, user) = &self.target;
         ensure!(
             confirmation == self.id && session.target() == (host.as_str(), *port, user.as_str()),
@@ -396,20 +396,15 @@ trap - EXIT"#,
         )
         .await?;
         let (server, code) = bootstrap_from_logs(&logs)?;
-        let certificate = (!self.options.terminating_proxy).then(|| certificate.to_vec());
-        let preview = client
-            .inspect_join_with_pem(self.origin.as_str(), certificate)
-            .await
-            .context(
-                "The public HTTPS endpoint is unreachable or failed certificate verification",
-            )?;
-        ensure!(
-            preview.server_id == server,
-            "The HTTPS endpoint presents a different Cords signing identity"
-        );
-        stage(Stage::EnrollOwner)?;
-        client
-            .enroll_deployed_server(&preview, code.as_ref().map(|value| value.as_str()))
+        self.options
+            .verify_and_enroll(
+                client,
+                &self.origin,
+                &certificate,
+                &server,
+                code.as_deref().map(String::as_str),
+                stage,
+            )
             .await
     }
 }

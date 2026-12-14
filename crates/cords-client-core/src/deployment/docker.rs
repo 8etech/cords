@@ -585,7 +585,7 @@ pub async fn apply(
     confirmation: &str,
     sudo: &str,
     mut stage: impl FnMut(Stage) -> Result<()>,
-) -> Result<()> {
+) -> Result<String> {
     plan.authorize(session.target(), confirmation, sudo)?;
     let directory = format!("$HOME/.local/share/cords-deployments/{}", plan.project);
     let image = &plan.image;
@@ -684,18 +684,15 @@ pub async fn apply(
     )
     .await?;
     let (server_id, code) = bootstrap_from_logs(&logs)?;
-    let certificate = (!plan.options.terminating_proxy).then(|| certificate.to_vec());
-    let preview = client
-        .inspect_join_with_pem(plan.origin.as_str(), certificate)
-        .await
-        .context("The public HTTPS endpoint is unreachable or failed certificate verification")?;
-    ensure!(
-        preview.server_id == server_id,
-        "The HTTPS endpoint Cords identity differs from the deployed instance"
-    );
-    stage(Stage::EnrollOwner)?;
-    client
-        .enroll_deployed_server(&preview, code.as_ref().map(|value| value.as_str()))
+    plan.options
+        .verify_and_enroll(
+            client,
+            &plan.origin,
+            &certificate,
+            &server_id,
+            code.as_deref().map(String::as_str),
+            stage,
+        )
         .await
 }
 
