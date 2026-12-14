@@ -1,5 +1,5 @@
 //! Compose deployment using the repository's PostgreSQL and Cords OCI topology.
-use super::{Access, DeploymentSession, HostInventory, privileged, run};
+use super::{Access, DeploymentSession, HostInventory, Stage, privileged, run};
 use crate::client::Client;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_protocol::{ServerOrigin, messaging::encode};
@@ -302,15 +302,15 @@ impl DockerPlan {
     }
 }
 
-struct Registry {
+pub(super) struct Registry {
     repository: String,
-    key: String,
+    pub(super) key: String,
     ca: Option<reqwest::Certificate>,
-    development: bool,
+    pub(super) development: bool,
 }
 
 impl Registry {
-    fn load() -> Result<Self> {
+    pub(super) fn load() -> Result<Self> {
         #[cfg(debug_assertions)]
         if let Ok(repository) = std::env::var("CORDS_DEV_OCI_REPOSITORY") {
             let (authority, path) = repository
@@ -368,7 +368,11 @@ impl Registry {
     }
 }
 
-async fn resolve_image(registry: &Registry, input: &str, platform: &str) -> Result<String> {
+pub(super) async fn resolve_image(
+    registry: &Registry,
+    input: &str,
+    platform: &str,
+) -> Result<String> {
     use std::fmt::Write as _;
     let requested = input.trim();
     let reference = if requested.is_empty() {
@@ -491,30 +495,6 @@ fn render_compose(
         "volumes": { "server-data": {}, "postgres-data": {} }
     });
     Ok(Zeroizing::new(serde_json::to_string(&document)?))
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Stage {
-    VerifyImage,
-    Prerequisites,
-    WriteConfiguration,
-    StartServices,
-    VerifyReadiness,
-    EnrollOwner,
-}
-
-impl Stage {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::VerifyImage => "Verifying the Cords release signature",
-            Self::Prerequisites => "Preparing Docker and Compose",
-            Self::WriteConfiguration => "Writing private deployment configuration",
-            Self::StartServices => "Starting PostgreSQL and Cords",
-            Self::VerifyReadiness => "Verifying HTTPS and Cords server identity",
-            Self::EnrollOwner => "Enrolling this account as server owner",
-        }
-    }
 }
 
 /// Apply the exact plan reviewed in the UI. Cancellation takes effect between stages.
@@ -666,7 +646,7 @@ fi; fi"
     commands
 }
 
-fn bootstrap_from_logs(logs: &[u8]) -> Result<(String, Option<Zeroizing<String>>)> {
+pub(super) fn bootstrap_from_logs(logs: &[u8]) -> Result<(String, Option<Zeroizing<String>>)> {
     let mut identity = None;
     let mut code = None;
     for line in logs.split(|byte| *byte == b'\n') {

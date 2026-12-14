@@ -1085,6 +1085,7 @@ Item {
             requested = false;
             reviewRequested = false;
             cancelRequested = false;
+            dockerMethod.checked = true;
         }
         onClosed: {
             sshSecret.clear();
@@ -1262,15 +1263,28 @@ Item {
                     primary: true
                     onClicked: {
                         createServer.reviewRequested = true;
-                        shell.desktop.prepareDockerDeployment(serverDisplayName.text, deploymentOrigin.text, deploymentImage.text);
+                        shell.desktop.prepareDeployment(serverDisplayName.text, deploymentOrigin.text,
+                            deploymentImage.text, nativeMethod.checked);
                     }
                 }
                 CordsCheck { id: showDeploymentAdvanced; text: "Advanced" }
                 ColumnLayout {
                     Layout.fillWidth: true
                     visible: showDeploymentAdvanced.checked
-                    RadioButton { text: "Docker (Recommended)"; checked: true }
-                    RadioButton { text: "Native installation"; enabled: false }
+                    ButtonGroup { id: deploymentMethods }
+                    RadioButton {
+                        id: dockerMethod
+                        ButtonGroup.group: deploymentMethods
+                        text: "Docker (Recommended)"
+                        checked: true
+                    }
+                    RadioButton {
+                        id: nativeMethod
+                        ButtonGroup.group: deploymentMethods
+                        text: "Native installation"
+                        enabled: !!createServer.preflight.nativeAvailable
+                        onEnabledChanged: if (!enabled) dockerMethod.checked = true
+                    }
                     CordsLabel {
                         Layout.fillWidth: true
                         text: createServer.preflight.nativeStatus || "Test the SSH connection to check native compatibility."
@@ -1310,12 +1324,12 @@ Item {
                     CordsButton {
                         visible: !!createServer.preflight.planId && !shell.desktop.busy
                         enabled: !createServer.preflight.planNeedsPassword || installSudoPassword.text.length > 0
-                        objectName: "confirmDockerInstallation"
+                        objectName: "confirmDeploymentInstallation"
                         text: createServer.preflight.stage ? "Confirm and retry this installation" : "Confirm and install on host"
                         primary: true
                         onClicked: {
                             createServer.cancelRequested = false;
-                            shell.desktop.applyDockerDeployment(createServer.preflight.planId, installSudoPassword.text);
+                            shell.desktop.applyDeployment(createServer.preflight.planId, installSudoPassword.text);
                             installSudoPassword.clear();
                         }
                     }
@@ -1325,7 +1339,7 @@ Item {
                         enabled: !createServer.cancelRequested
                         onClicked: {
                             createServer.cancelRequested = true;
-                            shell.desktop.cancelDockerDeployment();
+                            shell.desktop.cancelDeployment();
                         }
                     }
                 }

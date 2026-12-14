@@ -50,9 +50,9 @@ public:
     Q_INVOKABLE void confirmDeploymentHost(QString fingerprint);
     Q_INVOKABLE void verifyDeploymentSudo(QString password);
     Q_INVOKABLE void closeDeploymentPreflight();
-    Q_INVOKABLE void prepareDockerDeployment(QString name, QString origin, QString image);
-    Q_INVOKABLE void applyDockerDeployment(QString confirmation, QString password);
-    Q_INVOKABLE void cancelDockerDeployment();
+    Q_INVOKABLE void prepareDeployment(QString name, QString origin, QString image, bool native);
+    Q_INVOKABLE void applyDeployment(QString confirmation, QString password);
+    Q_INVOKABLE void cancelDeployment();
     Q_INVOKABLE void selectServer(QString server);
     Q_INVOKABLE void authenticate();
     Q_INVOKABLE void claimOwnership(QString code);

@@ -1,6 +1,13 @@
-//! Read-only compatibility checks for distribution-specific native installers.
-use super::{DeploymentSession, HostInventory, run};
+//! Distribution-specific native deployment using verified Cords OCI artifacts.
+use super::{
+    Access, DeploymentSession, HostInventory, Stage,
+    docker::{Registry, bootstrap_from_logs, resolve_image},
+    privileged, run,
+};
+use crate::client::Client;
 use anyhow::{Context as _, Result, bail, ensure};
+use cords_protocol::ServerOrigin;
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -55,6 +62,25 @@ impl Backend {
         }
     }
 
+    const fn postgres_bin(self) -> &'static str {
+        match self {
+            Self::Debian13 => "/usr/lib/postgresql/17/bin",
+            Self::OpenSuseTumbleweed => "/usr/lib/postgresql17/bin",
+        }
+    }
+
+    fn prerequisite_command(self) -> String {
+        let postgres = self.postgres_package();
+        match self {
+            Self::Debian13 => format!(
+                "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove {postgres} skopeo umoci"
+            ),
+            Self::OpenSuseTumbleweed => {
+                format!("zypper --non-interactive install --no-recommends {postgres} skopeo umoci")
+            }
+        }
+    }
+
     /// Check the prerequisites of the selected installer without changing host
     /// packages or refreshing repositories.
     ///
@@ -101,6 +127,377 @@ impl Backend {
         );
         run(session, &command, &[], &unavailable).await?;
         Ok(())
+    }
+}
+
+pub struct NativePlan {
+    id: String,
+    target: (String, u16, String),
+    backend: Backend,
+    access: Access,
+    origin: ServerOrigin,
+    port: u16,
+    name: String,
+    image: String,
+    registry: Registry,
+    architecture: &'static str,
+}
+
+impl std::fmt::Debug for NativePlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativePlan")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativePlan {
+    /// Build a review plan without modifying the target.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible prerequisites or an unavailable artifact.
+    pub async fn new(
+        session: &DeploymentSession,
+        host: &HostInventory,
+        name: &str,
+        origin: &str,
+        image: &str,
+    ) -> Result<Self> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 100 && !name.contains(char::is_control),
+            "Enter a server display name of 1 to 100 characters",
+        );
+        let backend = Backend::select(host)?;
+        backend.probe(session).await?;
+        let architecture = match host.architecture.as_str() {
+            "x86_64" | "amd64" => "amd64",
+            "aarch64" | "arm64" => "arm64",
+            _ => bail!("Native installation requires AMD64 or ARM64"),
+        };
+        let origin = ServerOrigin::parse(origin).context("Enter a bare HTTPS server origin")?;
+        let port = origin
+            .join("/")?
+            .port_or_known_default()
+            .context("Missing HTTPS port")?;
+        let registry = Registry::load()?;
+        let image = resolve_image(&registry, image, &format!("linux/{architecture}")).await?;
+        let access = if host.root {
+            Access::Direct
+        } else if host.passwordless_sudo {
+            Access::PasswordlessSudo
+        } else {
+            Access::Sudo
+        };
+        let (hostname, ssh_port, username) = session.target();
+        Ok(Self {
+            id: Uuid::now_v7().simple().to_string(),
+            target: (hostname.into(), ssh_port, username.into()),
+            backend,
+            access,
+            origin,
+            port,
+            name: name.into(),
+            image,
+            registry,
+            architecture,
+        })
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn needs_password(&self) -> bool {
+        self.access == Access::Sudo
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let (host, port, user) = &self.target;
+        format!(
+            "{} on {}\nSSH: {user}@{host}:{port}\nSigned image: {} (linux/{})\nUse the host package manager to ensure {}, skopeo, and umoci are installed. The PostgreSQL package may initialize its packaged default service.\nInstall dedicated Cords and PostgreSQL systemd services, with separate persistent data directories and a private PostgreSQL socket. Publish HTTPS on port {}.",
+            self.name,
+            self.origin,
+            self.image,
+            self.architecture,
+            self.backend.postgres_package(),
+            self.port,
+        )
+    }
+
+    /// Apply the reviewed plan over the same authenticated SSH target.
+    ///
+    /// # Errors
+    /// Returns an error if confirmation, artifact verification, installation,
+    /// readiness checks or owner enrollment fails.
+    pub async fn apply(
+        &self,
+        session: &DeploymentSession,
+        client: &mut Client,
+        confirmation: &str,
+        sudo: &str,
+        mut stage: impl FnMut(Stage) -> Result<()>,
+    ) -> Result<()> {
+        let (host, port, user) = &self.target;
+        ensure!(
+            confirmation == self.id && session.target() == (host.as_str(), *port, user.as_str()),
+            "Review and confirm this installation first",
+        );
+        ensure!(
+            !self.needs_password() || (!sudo.is_empty() && !sudo.contains(['\r', '\n', '\0'])),
+            "Enter your sudo password",
+        );
+        let image = &self.image;
+        let transparency = if self.registry.development {
+            " --insecure-ignore-tlog"
+        } else {
+            ""
+        };
+        stage(Stage::VerifyImage)?;
+        run(
+            session,
+            &format!("command -v cosign >/dev/null && cosign verify --key /dev/stdin{transparency} '{image}'"),
+            self.registry.key.as_bytes(),
+            "Install Cosign on the host and verify the selected Cords image signature",
+        ).await?;
+
+        stage(Stage::Prerequisites)?;
+        privileged(
+            session,
+            self.access,
+            sudo,
+            &self.backend.prerequisite_command(),
+            "The host package manager could not install the native prerequisites",
+        )
+        .await?;
+
+        let project = format!("cords-{}", self.id);
+        let workspace = format!("$HOME/.local/share/cords-deployments/{project}");
+        stage(Stage::WriteConfiguration)?;
+        let unpack = format!(
+            r#"set -eu
+umask 077
+directory="{workspace}"
+mkdir -p -- "$directory"
+scratch=$(mktemp -d "$directory/oci.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+skopeo --override-os linux --override-arch {} copy --quiet --preserve-digests 'docker://{image}' "oci:$scratch/image:cords"
+umoci unpack --rootless --image "$scratch/image:cords" "$scratch/bundle"
+test -x "$scratch/bundle/rootfs/usr/local/bin/cords-server"
+test -d "$scratch/bundle/rootfs/opt/cords/migrations/postgres"
+printf '%s\n' "${{scratch##*/}}"
+trap - EXIT"#,
+            self.architecture
+        );
+        let scratch = run(
+            session,
+            &unpack,
+            &[],
+            "Could not unpack the verified Cords image",
+        )
+        .await?;
+        let scratch = std::str::from_utf8(&scratch)?.trim();
+        ensure!(
+            scratch.strip_prefix("oci.").is_some_and(
+                |suffix| suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            ),
+            "The remote unpack directory is invalid",
+        );
+        let files = SystemdFiles::new(self, &project)?;
+        let install = files.install_command(&format!("{workspace}/{scratch}/bundle/rootfs"), image);
+        let installed = privileged(
+            session,
+            self.access,
+            sudo,
+            &install,
+            "Could not install the dedicated native service files",
+        )
+        .await;
+        let cleanup = format!("rm -rf -- \"{workspace}/{scratch}\"");
+        let discarded = run(
+            session,
+            &cleanup,
+            &[],
+            "Could not clean the temporary image files",
+        )
+        .await;
+        installed?;
+        discarded?;
+
+        stage(Stage::StartServices)?;
+        privileged(
+            session,
+            self.access,
+            sudo,
+            &format!("systemctl daemon-reload && systemctl enable --now {project}.service"),
+            "Could not start the native Cords service",
+        )
+        .await?;
+
+        stage(Stage::VerifyReadiness)?;
+        let readiness = format!(
+            "for attempt in $(seq 1 30); do if '/opt/cords-deployments/{project}/cords-server' healthcheck --url 'https://localhost:{}/health/ready' --ca '/var/lib/cords-deployments/{project}/server/tls-certificate.pem' >/dev/null 2>&1; then exit 0; fi; sleep 2; done; exit 1",
+            self.port,
+        );
+        privileged(
+            session,
+            self.access,
+            sudo,
+            &readiness,
+            "Native Cords did not become ready over HTTPS",
+        )
+        .await?;
+        let certificate = privileged(
+            session,
+            self.access,
+            sudo,
+            &format!("cat '/var/lib/cords-deployments/{project}/server/tls-certificate.pem'"),
+            "Could not retrieve the public Cords certificate over SSH",
+        )
+        .await?;
+        let logs = privileged(
+            session,
+            self.access,
+            sudo,
+            &format!("journalctl --no-pager --output=cat --lines=200 --unit={project}.service"),
+            "Could not retrieve the persistent Cords identity over SSH",
+        )
+        .await?;
+        let (server, code) = bootstrap_from_logs(&logs)?;
+        let preview = client
+            .inspect_join_with_pem(self.origin.as_str(), Some(certificate.to_vec()))
+            .await
+            .context("The HTTPS endpoint does not present the SSH-verified native certificate")?;
+        ensure!(
+            preview.server_id == server,
+            "The HTTPS endpoint presents a different Cords signing identity"
+        );
+        stage(Stage::EnrollOwner)?;
+        client
+            .enroll_deployed_server(&preview, code.as_ref().map(|value| value.as_str()))
+            .await
+    }
+}
+
+struct SystemdFiles {
+    project: String,
+    service_user: String,
+    config: String,
+    postgres_unit: String,
+    server_unit: String,
+}
+
+impl SystemdFiles {
+    fn new(plan: &NativePlan, project: &str) -> Result<Self> {
+        let service_user = format!("cords-{}", &plan.id[..26]);
+        let pg_bin = plan.backend.postgres_bin();
+        let pg_state = format!("/var/lib/cords-deployments/{project}/postgres");
+        let socket = format!("/run/{project}");
+        let display_name = serde_json::to_string(&plan.name)?.replace('$', "\\u0024");
+        let config = format!(
+            r#"[server]
+listen = "0.0.0.0:{}"
+public_origin = {}
+name = {}
+join_policy = "moderator_approval"
+data_dir = "/var/lib/cords-deployments/{project}/server"
+
+[database]
+url = "postgresql://localhost/postgres?host={socket}&user={service_user}"
+migrations_dir = "/opt/cords-deployments/{project}/migrations"
+"#,
+            plan.port,
+            serde_json::to_string(plan.origin.as_str())?,
+            display_name,
+        );
+        let postgres_unit = format!(
+            r#"[Unit]
+Description=Cords private PostgreSQL instance
+PartOf={project}.service
+
+[Service]
+User={service_user}
+StateDirectory=cords-deployments/{project}/postgres
+StateDirectoryMode=0700
+RuntimeDirectory={project}
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+ExecStartPre=/bin/sh -c 'test -s {pg_state}/PG_VERSION || exec {pg_bin}/initdb -D {pg_state} --auth-local=peer --auth-host=scram-sha-256 --no-instructions'
+ExecStart={pg_bin}/postgres -D {pg_state} -k {socket} -c listen_addresses=
+ExecStartPost=/usr/bin/timeout 35 /bin/sh -c 'until {pg_bin}/pg_isready -q -h {socket}; do sleep 1; done'
+Restart=on-failure
+"#
+        );
+        let bind_capability = if plan.port < 1024 {
+            "AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"
+        } else {
+            "CapabilityBoundingSet=\n"
+        };
+        let server_unit = format!(
+            r#"[Unit]
+Description=Cords server
+After=network-online.target {project}-postgres.service
+Requires={project}-postgres.service
+
+[Service]
+User={service_user}
+StateDirectory=cords-deployments/{project}/server
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+{bind_capability}ExecStart=/opt/cords-deployments/{project}/cords-server --config /etc/cords-deployments/{project}/server.toml serve --migrate
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+"#
+        );
+        Ok(Self {
+            project: project.into(),
+            service_user,
+            config,
+            postgres_unit,
+            server_unit,
+        })
+    }
+
+    fn install_command(&self, rootfs: &str, image: &str) -> String {
+        let project = &self.project;
+        let user = &self.service_user;
+        let line = |value: &str| value.replace('\'', "'\"'\"'");
+        let config = line(&self.config);
+        let postgres = line(&self.postgres_unit);
+        let server = line(&self.server_unit);
+        format!(
+            r#"set -eu
+umask 022
+root=/opt/cords-deployments/{project}
+conf=/etc/cords-deployments/{project}
+install -d -m 0755 "$root" "$conf" "$root/migrations"
+if test -f "$root/artifact"; then
+  test "$(cat "$root/artifact")" = '{image}'
+else
+  ! id '{user}' >/dev/null 2>&1
+  (set -C; printf '%s\n' '{image}' > "$root/artifact")
+fi
+if ! id '{user}' >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin '{user}'
+fi
+install -m 0755 "{rootfs}/usr/local/bin/cords-server" "$root/cords-server"
+install -m 0644 "{rootfs}/opt/cords/migrations/postgres/"*.sql "$root/migrations/"
+printf '%s' '{config}' > "$conf/server.toml"
+printf '%s' '{postgres}' > /etc/systemd/system/{project}-postgres.service
+printf '%s' '{server}' > /etc/systemd/system/{project}.service"#,
+        )
     }
 }
 

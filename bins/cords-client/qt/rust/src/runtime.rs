@@ -7,9 +7,8 @@ use cords_client_core::{
     accounts::{AccountRegistry, AccountSummary, assess_password},
     client::{Client, JoinIdentity},
     deployment::{
-        ConnectionTest, DeploymentSession, HostInventory, HostKeyReview, SshAuthentication,
-        SshEndpoint,
-        docker::{self, DockerPlan},
+        ConnectionTest, DeploymentSession, HostInventory, HostKeyReview, Method, Plan,
+        SshAuthentication, SshEndpoint,
     },
 };
 use cords_protocol::{
@@ -45,8 +44,8 @@ pub(super) enum Command {
     ConfirmDeploymentHost(String),
     VerifyDeploymentSudo(Zeroizing<String>),
     CloseDeploymentPreflight,
-    PrepareDockerDeployment(String, String, String),
-    ApplyDockerDeployment(String, Zeroizing<String>, Arc<AtomicBool>),
+    PrepareDeployment(Method, String, String, String),
+    ApplyDeployment(String, Zeroizing<String>, Arc<AtomicBool>),
     SelectServer(String),
     Authenticate,
     Claim(Zeroizing<String>),
@@ -358,7 +357,7 @@ pub(super) struct Worker {
     deployment_host_review: Option<(String, HostKeyReview)>,
     deployment_session: Option<DeploymentSession>,
     deployment_inventory: Option<HostInventory>,
-    docker_plan: Option<DockerPlan>,
+    deployment_plan: Option<Plan>,
     view: ffi::Snapshot,
     output: Arc<Mutex<Option<ffi::Snapshot>>>,
     last_activity: Instant,
@@ -428,7 +427,7 @@ impl Worker {
             deployment_host_review: None,
             deployment_session: None,
             deployment_inventory: None,
-            docker_plan: None,
+            deployment_plan: None,
             view: empty_snapshot(),
             output,
             last_activity: Instant::now(),
@@ -1014,7 +1013,7 @@ impl Worker {
         self.view = empty_snapshot();
         self.deployment_session = None;
         self.deployment_inventory = None;
-        self.docker_plan = None;
+        self.deployment_plan = None;
         self.recoveries.clear();
         self.view.completed = completed;
         self.view.accounts = accounts;
@@ -1064,8 +1063,8 @@ impl Worker {
                     | Command::ConfirmDeploymentHost(..)
                     | Command::VerifyDeploymentSudo(..)
                     | Command::CloseDeploymentPreflight
-                    | Command::PrepareDockerDeployment(..)
-                    | Command::ApplyDockerDeployment(..)
+                    | Command::PrepareDeployment(..)
+                    | Command::ApplyDeployment(..)
                     | Command::SelectServer(..)
                     | Command::Preferences(..)
                     | Command::Password(..)
@@ -1156,7 +1155,7 @@ impl Worker {
                 self.deployment_host_review = None;
                 self.deployment_session = None;
                 self.deployment_inventory = None;
-                self.docker_plan = None;
+                self.deployment_plan = None;
                 self.view.deployment = ffi::DeploymentPreflight::default();
                 match client
                     .test_deployment_connection(&endpoint, authentication)
@@ -1185,10 +1184,17 @@ impl Worker {
                             )
                             .await
                             {
-                                Ok(Ok(())) => format!(
-                                    "{} is available. Native installation is pending for this build.",
-                                    backend.postgres_package()
-                                ),
+                                Ok(Ok(())) => {
+                                    let available = cfg!(debug_assertions)
+                                        && std::env::var_os("CORDS_DEV_NATIVE_INSTALL")
+                                            .is_some_and(|value| value == "1");
+                                    self.view.deployment.native_available = available;
+                                    if available {
+                                        format!("{} is available for native installation.", backend.postgres_package())
+                                    } else {
+                                        format!("{} is available. Native installation is pending for this build.", backend.postgres_package())
+                                    }
+                                }
                                 Ok(Err(error)) => error.to_string(),
                                 Err(_) => "The native compatibility check timed out.".into(),
                             },
@@ -1231,11 +1237,11 @@ impl Worker {
                 self.deployment_session = None;
                 self.deployment_host_review = None;
                 self.deployment_inventory = None;
-                self.docker_plan = None;
+                self.deployment_plan = None;
                 self.view.deployment = ffi::DeploymentPreflight::default();
             }
-            Command::PrepareDockerDeployment(name, origin, image) => {
-                self.docker_plan = None;
+            Command::PrepareDeployment(method, name, origin, image) => {
+                self.deployment_plan = None;
                 self.view.deployment.plan_id.clear();
                 self.view.deployment.plan_summary.clear();
                 self.view.deployment.stage.clear();
@@ -1248,24 +1254,28 @@ impl Worker {
                     .deployment_inventory
                     .as_ref()
                     .context("Host prerequisites are unavailable")?;
-                let plan = DockerPlan::new(session, inventory, &name, &origin, &image).await?;
+                ensure!(
+                    method != Method::Native || self.view.deployment.native_available,
+                    "Native installation is unavailable for this host"
+                );
+                let plan = Plan::new(method, session, inventory, &name, &origin, &image).await?;
                 self.view.deployment.plan_id = plan.id().into();
                 self.view.deployment.plan_summary = plan.summary();
                 self.view.deployment.plan_needs_password = plan.needs_password();
-                self.docker_plan = Some(plan);
+                self.deployment_plan = Some(plan);
             }
-            Command::ApplyDockerDeployment(confirmation, password, cancellation) => {
+            Command::ApplyDeployment(confirmation, password, cancellation) => {
                 let session = self
                     .deployment_session
                     .as_ref()
                     .context("Test the SSH connection first")?;
                 let plan = self
-                    .docker_plan
+                    .deployment_plan
                     .as_ref()
                     .context("Review the installation plan first")?;
                 let output = self.output.clone();
                 let view = &mut self.view;
-                let result = Box::pin(docker::apply(session, client, plan, &confirmation, &password, |stage| {
+                let result = Box::pin(plan.apply(session, client, &confirmation, &password, |stage| {
                     ensure!(!cancellation.load(Ordering::Acquire), "Deployment stopped before the next operation. Retry uses the same project and keeps its data.");
                     view.deployment.stage = stage.label().into();
                     if let Ok(mut slot) = output.lock() { *slot = Some(view.clone()); }
@@ -1275,7 +1285,7 @@ impl Worker {
                     self.view.deployment.finished = true;
                     self.view.deployment.stage = "Server created and opened".into();
                     self.view.deployment.plan_id.clear();
-                    self.docker_plan = None;
+                    self.deployment_plan = None;
                     self.deployment_session = None;
                     self.reset_server_views();
                 }

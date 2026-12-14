@@ -1,6 +1,7 @@
 //! Deployment operations shared by desktop and other frontends.
 pub mod docker;
 pub mod native;
+use crate::client::Client;
 use anyhow::{Context as _, Result, bail, ensure};
 use russh::{
     ChannelMsg, client,
@@ -13,6 +14,110 @@ use std::{
     time::Duration,
 };
 use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Docker,
+    Native,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    VerifyImage,
+    Prerequisites,
+    WriteConfiguration,
+    StartServices,
+    VerifyReadiness,
+    EnrollOwner,
+}
+
+impl Stage {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VerifyImage => "Verifying the Cords release signature",
+            Self::Prerequisites => "Preparing host prerequisites",
+            Self::WriteConfiguration => "Writing private deployment configuration",
+            Self::StartServices => "Starting PostgreSQL and Cords",
+            Self::VerifyReadiness => "Verifying HTTPS and Cords server identity",
+            Self::EnrollOwner => "Enrolling this account as server owner",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Plan {
+    Docker(docker::DockerPlan),
+    Native(native::NativePlan),
+}
+
+impl Plan {
+    /// Prepare the selected backend for review.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported prerequisites or an unavailable artifact.
+    pub async fn new(
+        method: Method,
+        session: &DeploymentSession,
+        inventory: &HostInventory,
+        name: &str,
+        origin: &str,
+        image: &str,
+    ) -> Result<Self> {
+        match method {
+            Method::Docker => docker::DockerPlan::new(session, inventory, name, origin, image)
+                .await
+                .map(Self::Docker),
+            Method::Native => native::NativePlan::new(session, inventory, name, origin, image)
+                .await
+                .map(Self::Native),
+        }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Docker(plan) => plan.id(),
+            Self::Native(plan) => plan.id(),
+        }
+    }
+
+    #[must_use]
+    pub fn needs_password(&self) -> bool {
+        match self {
+            Self::Docker(plan) => plan.needs_password(),
+            Self::Native(plan) => plan.needs_password(),
+        }
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Docker(plan) => plan.summary(),
+            Self::Native(plan) => plan.summary(),
+        }
+    }
+
+    /// Execute the approved plan using the backend chosen during review.
+    ///
+    /// # Errors
+    /// Returns an error if confirmation or any deployment stage fails.
+    pub async fn apply(
+        &self,
+        session: &DeploymentSession,
+        client: &mut Client,
+        confirmation: &str,
+        sudo: &str,
+        stage: impl FnMut(Stage) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Docker(plan) => {
+                docker::apply(session, client, plan, confirmation, sudo, stage).await
+            }
+            Self::Native(plan) => plan.apply(session, client, confirmation, sudo, stage).await,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SshEndpoint {
