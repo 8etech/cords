@@ -187,8 +187,8 @@ private slots:
                     return controller.messages()->get(controller.messages()->rowCount() - 1);
                 };
                 QTRY_COMPARE_WITH_TIMEOUT(lastMessage().value("body").toString(), attachmentMessage, 45000);
+                QTRY_VERIFY_WITH_TIMEOUT(lastMessage().value("attachments").toList().size() == 1, 45000);
                 const auto received = lastMessage().value("attachments").toList();
-                QCOMPARE(received.size(), 1);
                 QCOMPARE(received.first().toMap().value("id").toString(), attachment);
                 QFile saved(QDir(artifacts).filePath("saved.txt"));
                 controller.saveAttachment(route, lastMessage().value("id").toString(), attachment,
@@ -202,6 +202,37 @@ private slots:
         QVERIFY(account.open(QIODevice::WriteOnly));
         QVERIFY(account.write(controller.state().value("account").toString().toUtf8()) > 0);
         QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("docker-open-server.png")));
+        controller.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && !controller.state().value("unlocked").toBool(), 45000);
+    }
+    void liveDockerDeploymentReconnect() {
+        const auto fixturePath = qEnvironmentVariable("CORDS_QT_DOCKER_FIXTURE");
+        if (fixturePath.isEmpty()) QSKIP("Explicit disposable Docker fixture not selected");
+        QFile fixture(fixturePath);
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        const auto values = QJsonDocument::fromJson(fixture.readAll()).object();
+        QCOMPARE(values["purpose"].toString(), QStringLiteral("confirmed-disposable-docker"));
+        QFile account(QDir(values["artifacts"].toString()).filePath("fixture-account"));
+        QVERIFY(account.open(QIODevice::ReadOnly));
+        const auto accountId = QString::fromUtf8(account.readAll());
+        QVERIFY(!accountId.isEmpty());
+        Controller controller(values["state"].toString(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.state().isEmpty(), 10000);
+        controller.unlockAccount(accountId, "Disposable Docker owner vault 84176!");
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 60000);
+        QVERIFY2(controller.state().value("unlocked").toBool(), qPrintable(controller.state().value("error").toString()));
+        QCOMPARE(controller.state().value("origin").toString(), values["origin"].toString());
+        QCOMPARE(controller.state().value("admission").toString(), QStringLiteral("active"));
+        QCOMPARE(controller.servers()->rowCount(), 1);
+        const auto route = controller.state().value("route").toString();
+        QVERIFY(!route.isEmpty());
+        const auto message = QStringLiteral("Fixture message after Docker recreation");
+        controller.sendMessage(route, message);
+        const auto lastMessage = [&] {
+            return controller.messages()->get(controller.messages()->rowCount() - 1);
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(lastMessage().value("body").toString(), message, 45000);
+        QTRY_COMPARE_WITH_TIMEOUT(lastMessage().value("transmission").toString(), QStringLiteral("Accepted by server"), 45000);
         controller.lockAccount();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && !controller.state().value("unlocked").toBool(), 45000);
     }
