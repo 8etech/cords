@@ -271,6 +271,10 @@ pub mod ffi {
         terminating_proxy: bool,
         names: String,
         organization: String,
+        certificate_path: String,
+        key_path: String,
+        ca_path: String,
+        upstream_name: String,
     }
     #[derive(Clone, Debug)]
     struct Snapshot {
@@ -874,7 +878,9 @@ impl Desktop {
             &transport.names,
             &transport.organization,
         )?;
-        self.submit(Command::PrepareDeployment(method, name, origin, image, options))
+        self.submit(Command::PrepareDeployment(method, name, origin, image, options, [
+            transport.certificate_path, transport.key_path, transport.ca_path, transport.upstream_name,
+        ]))
     }
 
     pub fn apply_deployment(&self, confirmation: String, password: String) -> Result<()> {

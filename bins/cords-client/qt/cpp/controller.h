@@ -52,7 +52,9 @@ public:
     Q_INVOKABLE void closeDeploymentPreflight();
     Q_INVOKABLE void prepareDeployment(QString name, QString origin, QString image, bool native,
                                       int backendPort = 0, bool terminatingProxy = false,
-                                      QString names = QString(), QString organization = QString());
+                                      QString names = QString(), QString organization = QString(),
+                                      QUrl certificate = QUrl(), QUrl privateKey = QUrl(),
+                                      QUrl ca = QUrl(), QString upstreamName = QString());
     Q_INVOKABLE void applyDeployment(QString confirmation, QString password);
     Q_INVOKABLE void cancelDeployment();
     Q_INVOKABLE void selectServer(QString server);

@@ -29,6 +29,8 @@ pub struct Options {
     terminating_proxy: bool,
     sans: Vec<String>,
     organization: String,
+    administrator: Option<certificate::CertificateFiles>,
+    backend_name: Option<String>,
 }
 
 impl Options {
@@ -92,6 +94,8 @@ impl Options {
             terminating_proxy,
             sans,
             organization: organization.into(),
+            administrator: None,
+            backend_name: None,
         })
     }
 
@@ -101,7 +105,33 @@ impl Options {
             .context("Missing HTTPS port")
     }
 
-    fn certificate_config(&self) -> Result<String> {
+    /// Use the selected certificate and validate the name used on the backend.
+    pub fn with_certificate(
+        mut self,
+        files: certificate::CertificateFiles,
+        origin: &str,
+        upstream_name: &str,
+    ) -> Result<Self> {
+        let url = ServerOrigin::parse(origin)?.join("/")?;
+        let name = if self.terminating_proxy {
+            upstream_name.trim()
+        } else {
+            url.host_str()
+                .context("Missing HTTPS hostname")?
+                .trim_matches(['[', ']'])
+        };
+        files.verify_hostname(name)?;
+        self.backend_name = Some(name.to_owned());
+        self.administrator = Some(files);
+        Ok(self)
+    }
+
+    fn certificate_config(&self, directory: &str) -> Result<String> {
+        if self.administrator.is_some() {
+            return Ok(format!(
+                "\n[server.tls]\ncertificate = \"{directory}/chain.pem\"\nprivate_key = \"{directory}/key.pem\"\n"
+            ));
+        }
         if self.sans.is_empty() && self.organization.is_empty() {
             return Ok(String::new());
         }
@@ -118,6 +148,14 @@ impl Options {
 
     fn review(&self) -> String {
         let mut review = String::new();
+        if let Some(files) = &self.administrator {
+            review.push_str(&format!(
+                "\nAdministrator-provided certificate. {}",
+                files.description()
+            ));
+        } else {
+            review.push_str("\nAutomatically generate a persistent self-signed certificate.");
+        }
         if self.terminating_proxy {
             review.push_str("\nUse the existing reverse proxy's public certificate. Its upstream must use HTTPS and trust the Cords backend certificate.");
         } else if self.backend_port.is_some() {
@@ -138,6 +176,52 @@ impl Options {
         review
     }
 
+    fn readiness_args(&self, port: u16, directory: &str) -> Vec<String> {
+        let mut args = vec!["healthcheck".into()];
+        if let (Some(files), Some(name)) = (&self.administrator, &self.backend_name) {
+            let host = if name.contains(':') {
+                format!("[{name}]")
+            } else {
+                name.clone()
+            };
+            args.extend([
+                "--url".into(),
+                format!("https://{host}/health/ready"),
+                "--connect-to".into(),
+                format!("127.0.0.1:{port}"),
+            ]);
+            if files.ca().is_some() {
+                args.extend(["--ca".into(), format!("{directory}/admin-tls/ca.pem")]);
+            } else if files.self_signed() {
+                args.extend(["--ca".into(), format!("{directory}/admin-tls/chain.pem")]);
+            }
+        } else {
+            args.extend([
+                "--url".into(),
+                format!("https://localhost:{port}/health/ready"),
+                "--ca".into(),
+                format!("{directory}/tls-certificate.pem"),
+            ]);
+        }
+        args
+    }
+
+    async fn stage_certificate(&self, session: &DeploymentSession, workspace: &str) -> Result<()> {
+        if let Some(files) = &self.administrator {
+            let inbox = format!("{workspace}/certificate-inbox");
+            for (name, bytes) in [
+                ("chain.pem", Some(files.chain())),
+                ("key.pem", Some(files.private_key())),
+                ("ca.pem", files.ca()),
+            ] {
+                if let Some(bytes) = bytes {
+                    docker::write_config(session, &inbox, name, "0600", bytes).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn verify_and_enroll(
         &self,
         client: &mut Client,
@@ -153,7 +237,16 @@ impl Options {
         let (_, parsed) = x509_parser::parse_x509_certificate(&certificate_der)
             .map_err(|_| anyhow::anyhow!("The SSH-verified TLS certificate could not be read"))?;
         let backend_key = cords_protocol::messaging::hash(parsed.public_key().raw);
-        let trust = (!self.terminating_proxy).then(|| certificate.to_vec());
+        let trust = if self.terminating_proxy {
+            None
+        } else if let Some(files) = &self.administrator {
+            files
+                .ca()
+                .map(<[u8]>::to_vec)
+                .or_else(|| files.self_signed().then(|| certificate.to_vec()))
+        } else {
+            Some(certificate.to_vec())
+        };
         let preview = client
             .inspect_join_with_pem(origin.as_str(), trust)
             .await
@@ -186,6 +279,44 @@ impl Options {
             },
         ))
     }
+}
+
+fn certificate_install_script(input: &str, output: &str, owner: &str) -> String {
+    format!(
+        r#"set -eu
+umask 077
+install -d -m 0700 -o '{owner}' "{output}"
+for name in chain.pem key.pem ca.pem; do
+    src="{input}/$name"
+    dst="{output}/$name"
+    if ! test -f "$src"; then
+        test "$name" = ca.pem && continue
+        exit 1
+    fi
+    tmp=$(mktemp "{output}/.certificate.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    install -m 0600 -o '{owner}' "$src" "$tmp"
+    if ! ln -- "$tmp" "$dst" 2>/dev/null; then
+        test ! -L "$dst" && cmp -s -- "$tmp" "$dst"
+    fi
+    rm -f -- "$tmp"
+    trap - EXIT
+done"#
+    )
+}
+
+async fn clear_certificate_inbox(session: &DeploymentSession, workspace: &str) -> Result<()> {
+    let command = format!(
+        "set -e; inbox=\"{workspace}/certificate-inbox\"; rm -f -- \"$inbox/chain.pem\" \"$inbox/key.pem\" \"$inbox/ca.pem\"; rmdir -- \"$inbox\""
+    );
+    run(
+        session,
+        &command,
+        &[],
+        "Could not remove temporary certificate files",
+    )
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]

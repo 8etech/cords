@@ -245,12 +245,18 @@ void Controller::closeDeploymentPreflight() {
     submit([&] { m_desktop->close_deployment_preflight(); });
 }
 void Controller::prepareDeployment(QString name, QString origin, QString image, bool native,
-                                   int backendPort, bool terminatingProxy, QString names, QString organization) {
+                                   int backendPort, bool terminatingProxy, QString names, QString organization,
+                                   QUrl certificate, QUrl privateKey, QUrl ca, QString upstreamName) {
     submit([&] {
         if (backendPort < 0 || backendPort > 65535)
             throw std::runtime_error("Enter an HTTPS upstream port between 1 and 65535");
+        for (const auto &file : {certificate, privateKey, ca}) {
+            if (!file.isEmpty() && !file.isLocalFile())
+                throw std::runtime_error("Select a local certificate or key file");
+        }
         cords::DeploymentTransport transport{
-            static_cast<uint16_t>(backendPort), terminatingProxy, rs(names), rs(organization)
+            static_cast<uint16_t>(backendPort), terminatingProxy, rs(names), rs(organization),
+            rs(certificate.toLocalFile()), rs(privateKey.toLocalFile()), rs(ca.toLocalFile()), rs(upstreamName)
         };
         m_desktop->prepare_deployment(rs(name), rs(origin), rs(image), native,
             std::move(transport));

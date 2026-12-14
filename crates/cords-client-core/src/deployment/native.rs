@@ -251,7 +251,18 @@ impl NativePlan {
             self.architecture,
             self.backend.packages(),
             self.port,
-            self.options.review(),
+            format!(
+                "{}{}",
+                self.options.review(),
+                if self.options.administrator.is_some() {
+                    format!(
+                        "\nCertificate files will be stored at /var/lib/cords-deployments/cords-{}/server/admin-tls.",
+                        self.id
+                    )
+                } else {
+                    String::new()
+                }
+            ),
         )
     }
 
@@ -303,6 +314,7 @@ impl NativePlan {
 
         let project = format!("cords-{}", self.id);
         let workspace = format!("$HOME/.local/share/cords-deployments/{project}");
+        let data = format!("/var/lib/cords-deployments/{project}/server");
         stage(Stage::WriteConfiguration)?;
         let unpack = format!(
             r#"set -eu
@@ -353,6 +365,23 @@ trap - EXIT"#,
         .await;
         installed?;
         discarded?;
+        if self.options.administrator.is_some() {
+            self.options.stage_certificate(session, &workspace).await?;
+            let script = super::certificate_install_script(
+                &format!("{workspace}/certificate-inbox"),
+                &format!("{data}/admin-tls"),
+                &files.service_user,
+            );
+            privileged(
+                session,
+                self.access,
+                sudo,
+                &script,
+                "Could not install the certificate in the native Cords state directory",
+            )
+            .await?;
+            super::clear_certificate_inbox(session, &workspace).await?;
+        }
 
         stage(Stage::StartServices)?;
         privileged(
@@ -367,9 +396,15 @@ trap - EXIT"#,
         .await?;
 
         stage(Stage::VerifyReadiness)?;
+        let args = self
+            .options
+            .readiness_args(self.port, &data)
+            .into_iter()
+            .map(|arg| format!("'{}'", arg.replace('\'', "'\"'\"'")))
+            .collect::<Vec<_>>()
+            .join(" ");
         let readiness = format!(
-            "for attempt in $(seq 1 30); do if '/opt/cords-deployments/{project}/cords-server' healthcheck --url 'https://localhost:{}/health/ready' --ca '/var/lib/cords-deployments/{project}/server/tls-certificate.pem' >/dev/null 2>&1; then exit 0; fi; sleep 2; done; exit 1",
-            self.port,
+            "for attempt in $(seq 1 30); do if '/opt/cords-deployments/{project}/cords-server' {args} >/dev/null 2>&1; then exit 0; fi; sleep 2; done; exit 1",
         );
         privileged(
             session,
@@ -441,7 +476,9 @@ migrations_dir = "/opt/cords-deployments/{project}/migrations"
             serde_json::to_string(plan.origin.as_str())?,
             display_name,
         );
-        config.push_str(&plan.options.certificate_config()?);
+        config.push_str(&plan.options.certificate_config(&format!(
+            "/var/lib/cords-deployments/{project}/server/admin-tls"
+        ))?);
         let postgres_unit = format!(
             r#"[Unit]
 Description=Cords private PostgreSQL instance

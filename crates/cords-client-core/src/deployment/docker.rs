@@ -83,7 +83,7 @@ mod tests {
             options.listener(&ServerOrigin::parse("https://server.example")?)?,
             5555
         );
-        let tls = options.certificate_config()?;
+        let tls = options.certificate_config("/var/lib/cords/admin-tls")?;
         assert!(tls.starts_with("\n[server.tls]\n"));
         assert!(
             tls.contains("subject_alt_names = [\"192.0.2.1\",\"2001:db8::1\",\"server.example\"]")
@@ -92,7 +92,7 @@ mod tests {
         assert!(Options::new(0, true, "", "").is_err());
         assert!(Options::new(0, false, "https://server.example", "").is_err());
 
-        let compose = render_compose(
+        let mut compose = render_compose(
             "image@sha256:digest",
             "linux/amd64",
             "https://server.example",
@@ -101,6 +101,13 @@ mod tests {
             "fixture-secret",
             true,
         )?;
+        if options.administrator.is_some() {
+            let mut doc: Value = serde_json::from_str(&compose)?;
+            let mut health = vec!["CMD".into(), "cords-server".into()];
+            health.extend(options.readiness_args(4848, "/var/lib/cords"));
+            doc["services"]["cords-server"]["healthcheck"]["test"] = json!(health);
+            compose = Zeroizing::new(serde_json::to_string(&doc)?);
+        }
         let doc: Value = serde_json::from_str(&compose)?;
         assert_eq!(
             doc["services"]["cords-server"]["volumes"][1],
@@ -268,7 +275,7 @@ impl DockerPlan {
         };
         let project = format!("cords-{id}");
         let password = Zeroizing::new(encode(cords_crypto::protection::random_key().as_ref()));
-        let tls = options.certificate_config()?;
+        let tls = options.certificate_config("/var/lib/cords/admin-tls")?;
         let server_config = (!tls.is_empty())
             .then(|| format!("{}{tls}", include_str!("../../../../deploy/server.toml")));
         let compose = render_compose(
@@ -362,7 +369,15 @@ impl DockerPlan {
             self.image,
             self.platform,
             self.port,
-            self.options.review(),
+            format!(
+                "{}{}",
+                self.options.review(),
+                if self.options.administrator.is_some() {
+                    "\nCertificate files will be stored in the Cords data volume at /var/lib/cords/admin-tls."
+                } else {
+                    ""
+                }
+            ),
             prerequisites,
             if self.development_image {
                 "explicitly configured development key"
@@ -662,6 +677,19 @@ pub async fn apply(
     privileged(session, plan.access, sudo, &format!(
         "test \"$({docker} image inspect --format '{{{{ index .Config.Labels \"chat.cords.native-https\" }}}}' '{image}')\" = 'v1'"
     ), "The selected signed release does not advertise native HTTPS support").await?;
+    if plan.options.administrator.is_some() {
+        privileged(session, plan.access, sudo, &format!(
+            "test \"$({docker} image inspect --format '{{{{ index .Config.Labels \"chat.cords.local-https-readiness\" }}}}' '{image}')\" = 'v1'"
+        ), "Select a Cords image that supports administrator certificate readiness checks").await?;
+        plan.options.stage_certificate(session, &directory).await?;
+        let install =
+            super::certificate_install_script("/input", "/var/lib/cords/admin-tls", "4848");
+        let install = install.replace('\'', "'\"'\"'");
+        privileged(session, plan.access, sudo, &format!(
+            "{compose} run --rm -T --no-deps --user 0 --volume \"{directory}/certificate-inbox:/input:ro\" --entrypoint /bin/sh cords-server -c '{install}'"
+        ), "Could not install the certificate into the persistent Cords volume").await?;
+        super::clear_certificate_inbox(session, &directory).await?;
+    }
     privileged(session, plan.access, sudo, &format!("{compose} up -d --no-build --wait --wait-timeout 150"),
         "Compose could not start the project. Check the selected host port, image availability, disk space, and Docker service state").await?;
     stage(Stage::VerifyReadiness)?;
@@ -696,7 +724,7 @@ pub async fn apply(
         .await
 }
 
-async fn write_config(
+pub(super) async fn write_config(
     session: &DeploymentSession,
     directory: &str,
     name: &str,

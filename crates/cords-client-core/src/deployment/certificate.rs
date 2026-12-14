@@ -16,6 +16,8 @@ pub struct CertificateFiles {
     chain: Vec<u8>,
     key: Zeroizing<Vec<u8>>,
     ca: Option<Vec<u8>>,
+    description: String,
+    self_signed: bool,
 }
 
 impl fmt::Debug for CertificateFiles {
@@ -83,7 +85,55 @@ impl CertificateFiles {
             )
             .context("The selected CA bundle does not validate the server certificate chain")?;
         }
-        Ok(Self { chain, key, ca })
+        use x509_parser::extensions::GeneralName;
+        let names = leaf_certificate
+            .subject_alternative_name()?
+            .map(|extension| {
+                extension
+                    .value
+                    .general_names
+                    .iter()
+                    .filter_map(|name| match name {
+                        GeneralName::DNSName(dns) => Some((*dns).to_owned()),
+                        GeneralName::IPAddress(bytes) => match *bytes {
+                            [a, b, c, d] => {
+                                Some(std::net::Ipv4Addr::new(*a, *b, *c, *d).to_string())
+                            }
+                            bytes => <[u8; 16]>::try_from(bytes)
+                                .ok()
+                                .map(|ip| std::net::Ipv6Addr::from(ip).to_string()),
+                        },
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let description = format!(
+            "Valid through {}. DNS names and IP addresses: {}. {} certificate(s) in the chain.",
+            leaf_certificate.validity().not_after,
+            names,
+            certificates.len()
+        );
+        let self_signed =
+            certificates.len() == 1 && leaf_certificate.subject() == leaf_certificate.issuer();
+        Ok(Self {
+            chain,
+            key,
+            ca,
+            description,
+            self_signed,
+        })
+    }
+
+    #[must_use]
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    #[must_use]
+    pub fn self_signed(&self) -> bool {
+        self.self_signed
     }
 
     /// Check the name the client or reverse proxy will use for the backend.

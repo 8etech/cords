@@ -44,7 +44,7 @@ pub(super) enum Command {
     ConfirmDeploymentHost(String),
     VerifyDeploymentSudo(Zeroizing<String>),
     CloseDeploymentPreflight,
-    PrepareDeployment(Method, String, String, String, Options),
+    PrepareDeployment(Method, String, String, String, Options, [String; 4]),
     ApplyDeployment(String, Zeroizing<String>, Arc<AtomicBool>),
     SelectServer(String),
     Authenticate,
@@ -1241,7 +1241,7 @@ impl Worker {
                 self.deployment_plan = None;
                 self.view.deployment = ffi::DeploymentPreflight::default();
             }
-            Command::PrepareDeployment(method, name, origin, image, options) => {
+            Command::PrepareDeployment(method, name, origin, image, mut options, [certificate, key, ca, upstream_name]) => {
                 self.deployment_plan = None;
                 self.view.deployment.plan_id.clear();
                 self.view.deployment.plan_summary.clear();
@@ -1274,6 +1274,16 @@ impl Worker {
                     .deployment_plan
                     .as_ref()
                     .context("Review the installation plan first")?;
+                if !certificate.is_empty() || !key.is_empty() {
+                    ensure!(!certificate.is_empty() && !key.is_empty(), "Select a certificate chain and matching private key");
+                    let files = tokio::task::spawn_blocking(move || {
+                        let ca = (!ca.is_empty()).then(|| PathBuf::from(ca));
+                        cords_client_core::deployment::certificate::CertificateFiles::load(
+                            std::path::Path::new(&certificate), std::path::Path::new(&key), ca.as_deref(),
+                        )
+                    }).await??;
+                    options = options.with_certificate(files, &origin, &upstream_name)?;
+                }
                 let output = self.output.clone();
                 let view = &mut self.view;
                 let result = Box::pin(plan.apply(session, client, &confirmation, &password, |stage| {

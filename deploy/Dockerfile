@@ -18,6 +18,7 @@ ARG VCS_REF=unknown
 ARG VERSION=0.1.0
 LABEL org.opencontainers.image.title="Cords Server" \
       chat.cords.native-https="v1" \
+      chat.cords.local-https-readiness="v1" \
       org.opencontainers.image.source="https://github.com/firebadnofire/cords" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.version="${VERSION}" \

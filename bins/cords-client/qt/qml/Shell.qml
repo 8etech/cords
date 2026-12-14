@@ -1098,6 +1098,11 @@ Item {
             if (!shell.desktop.busy)
                 shell.desktop.closeDeploymentPreflight();
         }
+            certificateMode.currentIndex = 0;
+            certificateChain.file = "";
+            certificateKey.file = "";
+            certificateCa.file = "";
+            certificateUpstream.clear();
         FileDialog {
             id: chooseSshKey
             title: "Choose an SSH private key"
@@ -1116,6 +1121,43 @@ Item {
             implicitHeight: Math.min(createForm.implicitHeight, 530)
             ColumnLayout {
                 id: createForm
+        component DeploymentCertificateFile: ColumnLayout {
+            id: selection
+            required property string label
+            property url file: ""
+            FileDialog {
+                id: picker
+                title: selection.label
+                fileMode: FileDialog.OpenFile
+                onAccepted: selection.file = selectedFile
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                CordsButton {
+                    Layout.fillWidth: true
+                    text: selection.label
+                    onClicked: picker.open()
+                    DropArea {
+                        anchors.fill: parent
+                        onDropped: drop => {
+                            if (drop.hasUrls && drop.urls.length === 1)
+                                selection.file = drop.urls[0];
+                        }
+                    }
+                }
+                CordsButton {
+                    visible: selection.file.toString().length > 0
+                    text: "Clear"
+                    onClicked: selection.file = ""
+                }
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: selection.file.toString().length > 0
+                text: selection.file.toString()
+                textFormat: Text.PlainText
+            }
+        }
                 width: createScroll.availableWidth
                 spacing: 10
                 ColumnLayout {
@@ -1272,8 +1314,17 @@ Item {
                         shell.desktop.prepareDeployment(serverDisplayName.text, deploymentOrigin.text,
                             deploymentImage.text, nativeMethod.checked,
                             deploymentRouting.currentIndex === 0 ? 0 : Number(backendHttpsPort.text),
+                             && (certificateMode.currentIndex === 0
+                                 || (certificateChain.file.toString().length > 0
+                                     && certificateKey.file.toString().length > 0
+                                     && (deploymentRouting.currentIndex !== 1 || certificateUpstream.text.trim().length > 0)))
                             deploymentRouting.currentIndex === 1,
-                            certificateNames.text, certificateOrganization.text);
+                            certificateMode.currentIndex === 0 ? certificateNames.text : "",
+                            certificateMode.currentIndex === 0 ? certificateOrganization.text : "",
+                            certificateMode.currentIndex === 1 ? certificateChain.file : "",
+                            certificateMode.currentIndex === 1 ? certificateKey.file : "",
+                            certificateMode.currentIndex === 1 ? certificateCa.file : "",
+                            certificateUpstream.text);
                     }
                 }
                 CordsCheck {
@@ -1325,14 +1376,45 @@ Item {
                         help: "Separate names and addresses with commas. The public server name is included automatically."
                     }
                     CordsField {
+                    CordsComboBox {
+                        id: certificateMode
+                        Layout.fillWidth: true
+                        model: ["Automatically generate a certificate (Recommended)", "Use my own certificate"]
+                    }
+                    DeploymentCertificateFile {
+                        id: certificateChain
+                        Layout.fillWidth: true
+                        visible: certificateMode.currentIndex === 1
+                        label: "Choose or drop the certificate chain"
+                    }
+                    DeploymentCertificateFile {
+                        id: certificateKey
+                        Layout.fillWidth: true
+                        visible: certificateMode.currentIndex === 1
+                        label: "Choose or drop the private key"
+                    }
+                    DeploymentCertificateFile {
+                        id: certificateCa
+                        Layout.fillWidth: true
+                        visible: certificateMode.currentIndex === 1
+                        label: "Choose or drop the CA bundle (optional)"
+                    }
+                    CordsField {
+                        id: certificateUpstream
+                        Layout.fillWidth: true
+                        visible: certificateMode.currentIndex === 1 && deploymentRouting.currentIndex === 1
+                        placeholderText: "Certificate DNS name or IP used by the proxy"
+                    }
                         id: certificateOrganization
                         Layout.fillWidth: true
+                        visible: certificateMode.currentIndex === 0
                         placeholderText: "Certificate organization (optional)"
                     }
                 }
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
+                        visible: certificateMode.currentIndex === 0
                     visible: createServer.reviewing
                     CordsLabel {
                         Layout.fillWidth: true
