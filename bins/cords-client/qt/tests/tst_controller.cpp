@@ -87,6 +87,97 @@ private slots:
         QTRY_VERIFY(join->property("opened").toBool());
         QVERIFY(capture("join-server"));
     }
+    void liveDockerDeploymentWorkflow() {
+        const auto fixturePath = qEnvironmentVariable("CORDS_QT_DOCKER_FIXTURE");
+        if (fixturePath.isEmpty()) QSKIP("Explicit disposable Docker fixture not selected");
+        QFile fixture(fixturePath);
+        QVERIFY(fixture.open(QIODevice::ReadOnly));
+        const auto values = QJsonDocument::fromJson(fixture.readAll()).object();
+        QCOMPARE(values["purpose"].toString(), QStringLiteral("confirmed-disposable-docker"));
+        const auto state = values["state"].toString();
+        const auto artifacts = values["artifacts"].toString();
+        QVERIFY(!state.isEmpty() && !QFileInfo::exists(state));
+        QVERIFY(!artifacts.isEmpty() && QDir().mkpath(artifacts));
+        Controller controller(state, QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.state().isEmpty(), 10000);
+        controller.createAccount("Docker fixture owner", "Disposable Docker owner vault 84176!", false);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 60000);
+        QVERIFY2(controller.state().value("unlocked").toBool(), qPrintable(controller.state().value("error").toString()));
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));
+        QQuickWindow window;
+        QScopedPointer<QObject> shell(component.createWithInitialProperties({{"desktop", QVariant::fromValue(&controller)}}));
+        QVERIFY2(shell, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(shell.data());
+        QVERIFY(item);
+        item->setParentItem(window.contentItem());
+        window.resize(1180, 760);
+        item->setSize(window.size());
+        window.show();
+        auto *add = shell->findChild<QObject *>("addServerDialog");
+        auto *create = shell->findChild<QObject *>("createServerDialog");
+        auto *addAction = shell->findChild<QObject *>("addServerAction");
+        QVERIFY(add && create && addAction && QMetaObject::invokeMethod(addAction, "click"));
+        QTRY_VERIFY(add->property("opened").toBool());
+        auto *createAction = add->findChild<QObject *>("createServerAction");
+        QVERIFY(createAction && QMetaObject::invokeMethod(createAction, "click"));
+        QTRY_VERIFY(create->property("opened").toBool());
+        const auto preflight = [&] { return controller.state().value("deployment").toMap(); };
+        const auto testConnection = [&] {
+            controller.testDeployment(values["host"].toString(), values["port"].toInt(22),
+                values["username"].toString(), 0, QUrl::fromLocalFile(values["key"].toString()), {});
+        };
+        testConnection();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 55000);
+        QVERIFY2(!preflight().value("fingerprint").toString().isEmpty(), qPrintable(controller.state().value("error").toString()));
+        QCOMPARE(preflight().value("fingerprint").toString(), values["fingerprint"].toString());
+        controller.confirmDeploymentHost(values["fingerprint"].toString());
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 10000);
+        testConnection();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 55000);
+        QCOMPARE(preflight().value("architecture").toString(), values["architecture"].toString());
+        QVERIFY(create->setProperty("reviewRequested", true));
+        controller.prepareDockerDeployment("Cords Docker fixture", values["origin"].toString(), values["digest"].toString());
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 30000);
+        QVERIFY2(!preflight().value("planId").toString().isEmpty(), qPrintable(controller.state().value("error").toString()));
+        QVERIFY(preflight().value("planSummary").toString().contains(values["digest"].toString()));
+        QVERIFY(preflight().value("planSummary").toString().contains(values["origin"].toString()));
+        auto *install = create->findChild<QObject *>("confirmDockerInstallation");
+        QVERIFY(install && install->property("visible").toBool());
+        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("docker-review.png")));
+        QVERIFY(QMetaObject::invokeMethod(install, "click"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 600000);
+        QVERIFY2(preflight().value("finished").toBool(), qPrintable(controller.state().value("error").toString()));
+        QCOMPARE(controller.state().value("origin").toString(), values["origin"].toString());
+        QCOMPARE(controller.state().value("admission").toString(), QStringLiteral("active"));
+        QCOMPARE(controller.servers()->rowCount(), 1);
+        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("docker-complete.png")));
+        QVERIFY(QMetaObject::invokeMethod(create, "close"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 10000);
+        for (bool isPublic : {true, false}) {
+            const auto channel = isPublic ? QStringLiteral("Fixture public") : QStringLiteral("Fixture encrypted");
+            controller.createChannel(channel, isPublic);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 45000);
+            QString route;
+            for (int i = 0; i < controller.channels()->rowCount(); ++i) {
+                const auto row = controller.channels()->get(i);
+                if (row.value("name").toString() == channel) route = row.value("id").toString();
+            }
+            QVERIFY2(!route.isEmpty(), qPrintable(controller.state().value("error").toString()));
+            controller.selectChannel(route);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 45000);
+            const auto message = channel + " message";
+            controller.sendMessage(route, message);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && controller.messages()->rowCount() > 0, 45000);
+            QCOMPARE(controller.messages()->get(controller.messages()->rowCount() - 1).value("body").toString(), message);
+        }
+        QFile account(QDir(artifacts).filePath("fixture-account"));
+        QVERIFY(account.open(QIODevice::WriteOnly));
+        QVERIFY(account.write(controller.state().value("account").toString().toUtf8()) > 0);
+        QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("docker-open-server.png")));
+        controller.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && !controller.state().value("unlocked").toBool(), 45000);
+    }
 #ifdef Q_OS_LINUX
     void ambiguousFallbackSavePathIsRejected() {
         QTemporaryDir state;
