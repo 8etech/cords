@@ -10,7 +10,6 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const RELEASE_REPOSITORY: &str = "ghcr.io/firebadnofire/cords";
-const MANIFESTS: &str = "https://ghcr.io/v2/firebadnofire/cords/manifests";
 const RELEASE_KEY: &str = include_str!("../../../../.forgejo/release-keys/cosign.pub");
 const BOOTSTRAP_CODE_LENGTH: usize = 43;
 
@@ -72,6 +71,8 @@ mod tests {
             target: ("fixture.example".into(), 2222, "operator".into()),
             origin: ServerOrigin::parse("https://fixture.example:4848")?,
             image: "fixture-image".into(),
+            image_key: RELEASE_KEY.into(),
+            development_image: false,
             platform: "linux/amd64",
             docker_endpoint: "unix:///var/run/docker.sock".into(),
             server_name: "Fixture".into(),
@@ -117,6 +118,8 @@ pub struct DockerPlan {
     target: (String, u16, String),
     origin: ServerOrigin,
     image: String,
+    image_key: String,
+    development_image: bool,
     platform: &'static str,
     docker_endpoint: String,
     server_name: String,
@@ -187,7 +190,8 @@ impl DockerPlan {
         } else {
             Access::Sudo
         };
-        let image = resolve_image(image, platform).await?;
+        let registry = Registry::load()?;
+        let image = resolve_image(&registry, image, platform).await?;
         let id = Uuid::now_v7().simple().to_string();
         let docker_endpoint = if access == Access::Direct {
             inventory
@@ -207,6 +211,8 @@ impl DockerPlan {
             target: (host.into(), ssh_port, user.into()),
             origin,
             image,
+            image_key: registry.key,
+            development_image: registry.development,
             platform,
             docker_endpoint,
             server_name: name.into(),
@@ -254,7 +260,7 @@ impl DockerPlan {
             "Refresh the OS package index and install the missing Docker or Compose packages. Start and enable Docker only if installing the engine."
         };
         format!(
-            "{} on {}\nSSH: {}@{}:{}\nImage: {} ({})\nHTTPS: port {} on all host interfaces\n{}\nVerify the image with Cosign and the Cords release key. Create project {} and private configuration under ~/.local/share/cords-deployments, with separate persistent Cords and PostgreSQL volumes.",
+            "{} on {}\nSSH: {}@{}:{}\nImage: {} ({})\nHTTPS: port {} on all host interfaces\n{}\nVerify the image with Cosign and the {}. Create project {} and private configuration under ~/.local/share/cords-deployments, with separate persistent Cords and PostgreSQL volumes.",
             self.server_name,
             self.origin,
             user,
@@ -264,19 +270,90 @@ impl DockerPlan {
             self.platform,
             self.port,
             prerequisites,
+            if self.development_image {
+                "explicitly configured development key"
+            } else {
+                "Cords release key"
+            },
             self.project
         )
     }
 }
 
-async fn resolve_image(input: &str, platform: &str) -> Result<String> {
+struct Registry {
+    repository: String,
+    key: String,
+    ca: Option<reqwest::Certificate>,
+    development: bool,
+}
+
+impl Registry {
+    fn load() -> Result<Self> {
+        #[cfg(debug_assertions)]
+        if let Ok(repository) = std::env::var("CORDS_DEV_OCI_REPOSITORY") {
+            let (authority, path) = repository
+                .split_once('/')
+                .context("Enter the development registry and repository path")?;
+            let authority = ServerOrigin::parse(&format!("https://{authority}"))?;
+            ensure!(
+                authority
+                    .as_str()
+                    .strip_prefix("https://")
+                    .is_some_and(|normalized| {
+                        normalized
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".:-[]".contains(&b))
+                    })
+                    && path.split('/').all(|segment| {
+                        !segment.is_empty()
+                            && segment != "."
+                            && segment != ".."
+                            && segment.bytes().all(|b| {
+                                b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                            })
+                    }),
+                "Invalid development registry repository"
+            );
+            let repository = format!(
+                "{}/{path}",
+                authority.as_str().trim_start_matches("https://")
+            );
+            let key = std::fs::read_to_string(
+                std::env::var_os("CORDS_DEV_OCI_SIGNING_PUB")
+                    .context("A development verification public key is required")?,
+            )?;
+            ensure!(
+                !key.contains("PRIVATE KEY") && key.starts_with("-----BEGIN PUBLIC KEY-----"),
+                "The development OCI key must be a PEM public key"
+            );
+            let ca = std::fs::read(
+                std::env::var_os("CORDS_DEV_OCI_TLS_CA")
+                    .context("A development registry TLS CA is required")?,
+            )?;
+            return Ok(Self {
+                repository,
+                key,
+                ca: Some(reqwest::Certificate::from_pem(&ca)?),
+                development: true,
+            });
+        }
+        Ok(Self {
+            repository: RELEASE_REPOSITORY.into(),
+            key: RELEASE_KEY.into(),
+            ca: None,
+            development: false,
+        })
+    }
+}
+
+async fn resolve_image(registry: &Registry, input: &str, platform: &str) -> Result<String> {
     use std::fmt::Write as _;
     let requested = input.trim();
     let reference = if requested.is_empty() {
         "latest".into()
     } else {
         let input = requested
-            .strip_prefix(RELEASE_REPOSITORY)
+            .strip_prefix(&registry.repository)
             .and_then(|value| value.strip_prefix('@'))
             .unwrap_or(requested);
         let hex = input
@@ -288,28 +365,42 @@ async fn resolve_image(input: &str, platform: &str) -> Result<String> {
         );
         format!("sha256:{}", hex.to_ascii_lowercase())
     };
-    let http = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let token: Value = http
-        .get("https://ghcr.io/token")
-        .query(&[
-            ("service", "ghcr.io"),
-            ("scope", "repository:firebadnofire/cords:pull"),
-        ])
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(ca) = &registry.ca {
+        builder = builder.add_root_certificate(ca.clone());
+    }
+    let http = builder.build()?;
+    let (host, path) = registry
+        .repository
+        .split_once('/')
+        .context("Invalid release repository")?;
+    let mut request = http.get(format!("https://{host}/v2/{path}/manifests/{reference}"))
+        .header(reqwest::header::ACCEPT, "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json");
+    if !registry.development {
+        let token: Value = http
+            .get("https://ghcr.io/token")
+            .query(&[
+                ("service", "ghcr.io"),
+                ("scope", "repository:firebadnofire/cords:pull"),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        request = request.bearer_auth(
+            token["token"]
+                .as_str()
+                .context("The registry did not provide anonymous Cords image access")?,
+        );
+    }
+    let mut response = request
         .send()
         .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let token = token["token"]
-        .as_str()
-        .context("The registry did not provide anonymous Cords image access")?;
-    let mut response = http.get(format!("{MANIFESTS}/{reference}"))
-        .header(reqwest::header::ACCEPT, "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json")
-        .bearer_auth(token).send().await?.error_for_status()
+        .error_for_status()
         .context("The requested Cords container release is unavailable")?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -338,7 +429,7 @@ async fn resolve_image(input: &str, platform: &str) -> Result<String> {
         reference == "latest" || resolved == reference,
         "Registry manifest digest does not match the requested Cords release"
     );
-    Ok(format!("{RELEASE_REPOSITORY}@{resolved}"))
+    Ok(format!("{}@{resolved}", registry.repository))
 }
 
 fn render_compose(
@@ -420,12 +511,18 @@ pub async fn apply(
     let directory = format!("$HOME/.local/share/cords-deployments/{}", plan.project);
     let image = &plan.image;
     stage(Stage::VerifyImage)?;
-    let verify =
-        format!("command -v cosign >/dev/null && cosign verify --key /dev/stdin '{image}'");
+    let transparency = if plan.development_image {
+        " --insecure-ignore-tlog"
+    } else {
+        ""
+    };
+    let verify = format!(
+        "command -v cosign >/dev/null && cosign verify --key /dev/stdin{transparency} '{image}'"
+    );
     run(
         session,
         &verify,
-        RELEASE_KEY.as_bytes(),
+        plan.image_key.as_bytes(),
         "Install Cosign on the host and verify that the selected image is signed by Cords",
     )
     .await?;
