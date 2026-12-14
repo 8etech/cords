@@ -1,5 +1,173 @@
 # Native server deployment implementation and acceptance
 
+## Docker wizard and HTTPS continuity
+
+| Check | Current result |
+| --- | --- |
+| Docker workflow implementation | `47456f729a6d17097af0501890a6668128ef264d` adds release-digest and platform selection, Cosign verification, explicit host-change confirmation, prerequisite installation paths, isolated Compose configuration, TLS readiness and identity checks, and owner enrollment. The wizard reports progress, stops at operation boundaries, and retries the same project while the review remains open. |
+| Docker AMD64, existing prerequisites | **PASS** in a disposable Ubuntu 24.04 VM using the existing cloud-init infrastructure. The native Qt test applied the confirmed, signed-image deployment using existing Docker and Compose with passwordless sudo. SSH key verification, HTTPS readiness, owner enrollment, sidebar integration, public and encrypted messaging, and encrypted attachment save with byte comparison passed. |
+| Docker ARM64, emulated | **PASS** on a QEMU-system Debian 13 ARM64 guest using the signed ARM64 digest. Earlier attempts exposed Debian's separate `docker-cli` package and Compose 2.26's log formatting. `fa68f09` and `bf1a5e8` address those failures. The final run passed enrollment, messaging, attachment byte comparison, and an authenticated send after container recreation. Physical ARM64 acceptance remains pending. |
+| Prerequisite installation | **PASS** for Ubuntu 24.04 AMD64 from a second clean disposable VM with neither Docker nor Compose present. The confirmed wizard installed `docker.io` `29.1.3-0ubuntu3~24.04.2` and `docker-compose-v2` `2.40.3+ds1-0ubuntu1~24.04.1`, started Docker, and passed the same owner, messaging, and attachment checks. Debian 13 and the Compose-only live installation paths remain unverified. |
+| Native Debian 13 AMD64 | **PASS** in a clean disposable Debian 13 VM. The `e5bebd3` desktop fixture deployed the signed Linux artifact, installed PostgreSQL 17.12, Skopeo, and umoci, and started the dedicated systemd units. Owner enrollment, sidebar integration, public and encrypted messaging, and attachment round trip passed. The guest had no Docker installation. |
+| Native Debian 13 ARM64, emulated | **PASS** for the approved development fixture in the QEMU-system Debian guest. Verified native service deployment, owner enrollment, public and encrypted messaging, attachment byte comparison, both persistent fingerprints after service restart, and a new accepted encrypted send. Raspberry Pi OS hardware acceptance remains pending. |
+| Native openSUSE Tumbleweed AMD64 | **PASS** on disposable snapshot `20261210` with SELinux enforcing. `1c54056` adds persistent labels for the dedicated PostgreSQL data and socket paths. Enrollment, messaging, and attachment byte comparison passed. Both services and cryptographic identities persisted after restart. The Native option is enabled on the verified AMD64 snapshot. |
+| Signed TLS rotation | `de97b13` adds operator authorization, server-published proof and client persistence. Tests reject gaps, rollback, invalid signatures, and expired authorization. A live desktop-bridge run followed an authorized replacement after the Linux server and Windows bridge both restarted. |
+| Direct HTTPS integration | The `641f2406b2a947c362024128106a2db190b4cbc1` native bridge test joined using an imported self-signed certificate, enrolled the owner, sent public and encrypted messages, uploaded and downloaded an attachment, and sent again after both restarts. The fixture used Linux AMD64 with unprivileged, loopback-only PostgreSQL 18.3 in WSL. It did not use Docker. |
+| Desktop installation review | The Windows Qt controller test opened Create or Join and exercised the production review UI with synthetic state. The screenshot is labeled as fixture evidence and did not trigger a host change. |
+| SSH key and privilege regression | A local synthetic SSH server accepted actual password and OpenSSH authentication, including a protected OpenSSH key, and protected PPK v2 and v3 keys. It rejected unknown or changed host keys before user authentication and checked the separate sudo input. Platform agent acceptance and all privilege modes during a real Docker install remain pending. |
+
+The ordinary client, protocol and server suite passed 53 tests from the archived
+Docker revision. The first live native run exposed a worker stack overflow in
+the development build. `641f240` increased the worker's stack reservation and
+boxed the Docker future. The fixture then passed, including HTTPS reconnection
+after signed rotation and attachment byte comparison.
+
+### Fresh development artifacts
+
+| Artifact | Source | SHA-256 |
+| --- | --- | --- |
+| `cords-641f240-windows-amd64-dev.zip` | `641f240` | `6ab6a7d83c5ab5996f30875ac978379bceffac60cdfe0c4e79d9e030c2ec339b` |
+| `Cords.exe` in the ZIP | `641f240` | `00c2a18b193c62084537cd076742dd70b00f7f6bae292020fbca7958d8d7f4ba` |
+| `cords-server-47456f7-linux-amd64-dev.tar.gz` | `47456f7` | `c4732478dca02a84b3b98bfc3d45c6a4cd6349a0e2d091fa3ccc720d08c18506` |
+| `cords-server` in the tarball | `47456f7` | `31bb514b3b613d3e4bd1deda3186fc0b5d28c37eb49f039725b4598639267d28` |
+| `cords-9758433-windows-amd64-dev.zip` | `9758433` | `1a7e209e39d03892e947c4cc787bcbc8b02592723d53e758c6ad1de395779` |
+| `Cords.exe` in the `9758433` ZIP | `9758433` | `f9a3e96c75cfe0062f0e2f0725a0a9b8a9a9a74e51cb1d8a6842d5f6f0d91f98` |
+| `cords-784c58e-linux-amd64-dev.tar.gz` | `784c58e` | `ff7229737188bb548f49d46a1f69a5b2273a37d969cd5bcb651a1bc837a3b583` |
+| `Cords` executable in the Linux desktop tarball | `784c58e` | `73d2869c262b67e2d38089bddc2365712f460768d861a4b47e3ab2969f901b9a` |
+| `cords-e5bebd3-linux-amd64-dev.tar.gz` | `e5bebd3` | `abdfc2c866795f430fba76327b74b3ec1e0632c37d03cb657be2e5625be7e1ee` |
+| `Cords` executable for the native Debian test | `e5bebd3` | `2cd9d4269b4d7c528c525c12b3b6bf50e94c25e6d46d5324b73795ab20acba71` |
+| `cords-e832774-linux-amd64-dev.tar.gz` | `e832774` | `0f791365613179f45326f0d5f408bfe66d864fa6fbe194ced107991728548d4b` |
+| `Cords` executable for the proxy tests | `e832774` | `4e52e52204a428c44ad0f158b7f46d0aaee7798570de3110c23d523cea0aa232` |
+
+Artifacts and screenshots are under `D:/codex-build/cords-native-deployment-47456f7`.
+The Linux tarball is an unsigned local development build with configuration and
+migrations. It cannot satisfy the wizard's signed OCI artifact requirement.
+
+The installed `9758433` package reopened the live direct HTTPS fixture after
+server TLS rotation and displayed the encrypted channel, attachment, and a
+message sent after reconnecting. The screenshot is
+`screenshots/packaged-live-reconnect-9758433.png`. The packaged restart
+verified the SQLite migration fix for LF and CRLF checkouts.
+
+Revision `784c58e5a963bf5263d9258934dd72a0009857a6` builds development
+OCI artifacts with `scripts/build-development-oci.sh`. Its debug deployment
+client accepts a designated registry, scoped CA, and development public
+signing key through environment variables. The disposable VM hosts the HTTPS
+registry on loopback and holds the dedicated private signing key. The build
+script records each source revision, platform, immutable image digest, and
+verification result. The Windows desktop package from this revision built
+successfully. Deployment acceptance uses the Linux package inside the VM
+because workstation SSH forwarding was rejected.
+
+The AMD64 development index is
+`localhost:5443/cords-development@sha256:539126ce97b2433a582325c1072fdcb93830ed6ae39c00a5267b9f90fbe10708`.
+It contains the runnable manifest
+`sha256:01e9b2737b2931386148a9aeb5ebb18c9fc0790217377c32ac96b8eb88a796cc`
+and build provenance. The initial BuildKit push selected HTTP for the
+loopback registry. The successful retry exported the same cached image as an
+OCI archive, preserved the digests during the HTTPS upload, and verified the
+index from the registry using Cosign and the dedicated development public key.
+For direct BuildKit pushes, configure `http = false` and the registry CA in
+the registry section of `buildkitd.toml`.
+
+The ARM64 development index is
+`192.168.122.89:5443/cords-development@sha256:ae672333c96a8991cbecf1493a728c12f40a8b2264e7abfebe3574b10c27c879`.
+Its runnable manifest is
+`sha256:6cf1f5e00e303f6fb4c0560866eb71556d55b2a29bf15ea75b7f826ee9309ffe`.
+The same `784c58e` source archive was cross-compiled with Rust 1.97.1 and Zig
+0.15.2 using `cargo zigbuild --locked --release --target
+aarch64-unknown-linux-gnu.2.36 --bin cords-server`. The resulting AArch64
+binary had SHA-256
+`5b04a0327e3a54c4662bb2adac6849af59412422fd2caf96d670717134cc0ede`.
+The maximum referenced glibc symbol version was 2.34. The unchanged
+repository Dockerfile used a BuildKit `builder` named context containing that
+binary at `source/target/release/cords-server` and the same revision's
+migrations at `source/migrations/postgres`. The development registry received
+the OCI archive over HTTPS with preserved digests before Cosign signing and
+verification. The slower emulated compilation was cancelled after this image
+passed signature verification and its user-mode startup check.
+
+The Linux package started with its packaged Qt xcb plugin after the Ubuntu
+guest installed `libxcb-shape0`. The empty account listing was a packaged
+startup smoke test. The current Qt controller test `liveServerDeploymentWorkflow`
+requires the private `CORDS_QT_DEPLOYMENT_FIXTURE` JSON and an isolated account
+directory. It exercises the production chooser and installation confirmation
+with real SSH, then checks sidebar enrollment, public and encrypted messages,
+and an encrypted attachment round trip.
+
+In the AMD64 Docker run, forcing recreation of the Cords container preserved
+the TLS public key and Cords signing key. Requests over TLS 1.2 and plaintext
+failed. The installed Linux desktop package reopened the encrypted channel
+and displayed both its messages and attachment. A separate restarted Qt
+controller sent an encrypted message that the server accepted after the
+recreation. See `screenshots/docker-review.png`, `screenshots/docker-complete.png`,
+and `screenshots/packaged-docker-reconnect.png`.
+
+The native installer reuses the SSH confirmation, privilege handling, artifact
+selection, HTTPS identity verification, and owner enrollment used by Docker.
+It verifies the image signature, uses Skopeo and umoci to extract the server
+binary and migrations, and installs dedicated Cords and PostgreSQL systemd
+units. PostgreSQL for Cords uses a private Unix socket and separate persistent
+state. The package manager can initialize its distribution-default PostgreSQL
+service during initial package installation, which appears in the plan review.
+On Debian 13 AMD64, restarting the Cords systemd unit kept both persistent
+identities and the application data. The installed package reopened the
+encrypted channel and the restarted Qt controller sent another message that
+the server accepted. See `screenshots/native-debian-amd64/native-packaged-reconnect.png`.
+
+The physical ARM64 reference remains read-only. Both ARM64 deployment results
+used a Debian 13 ARM64 guest under QEMU system emulation, with the ARM64
+kernel and a separately verified ARM64 Cosign binary. The captured Qt tests
+and review screens are under `screenshots/arm64-docker-verified`,
+`screenshots/arm64-native-verified`, and `screenshots/native-tumbleweed-retry`.
+
+Revision `e832774` adds optional certificate DNS names, IP addresses, and
+organization, plus explicit direct HTTPS, HTTPS reverse proxy, and TLS
+passthrough choices. Revision `2093540` shows the verified Cords signing
+fingerprint, backend and public TLS fingerprints, and the owner account after
+creation. Direct and passthrough deployments compare the public TLS key
+against the SSH-obtained certificate. Terminating proxies use separate public
+certificate validation and still require the Cords signing fingerprint match.
+
+Both reverse-proxy modes passed with `e832774` on disposable AMD64 Ubuntu.
+TLS passthrough forwarded the project's own certificate. The terminating
+Nginx fixture served a distinct certificate trusted by the desktop OS and
+verified the Cords certificate on its TLS 1.3 upstream. Both live Qt runs
+completed owner enrollment, sent public and encrypted messages, and saved
+an encrypted attachment with exact byte comparison. The generated backend
+certificate contained the requested DNS name, IPv4 and IPv6 SANs, and
+organization.
+Review and enrollment evidence is under `screenshots/proxy-passthrough` and
+`screenshots/proxy-termination`. The current client-core and Cords server
+unit suites passed 32 tests, and the Qt Rust bridge checked successfully.
+The `2093540` direct Docker fixture also completed with matching TLS
+fingerprints visible in `screenshots/deployment-identity/deployment-complete.png`.
+A negative fixture used the trusted terminating proxy while it deliberately
+forwarded to a different Cords signing identity. The wizard rejected the
+endpoint and the new local account's sidebar stayed empty.
+
+The first delivery still relies on the server configuration for
+administrator-provided certificate and key files. The GUI provisions
+self-signed backend certificates. Physical ARM64 and Raspberry Pi OS
+acceptance, openSUSE ARM64 acceptance, and complete live coverage of all SSH
+and privilege modes remain pending. Production acceptance remains withheld.
+
+To reproduce the live direct HTTPS regression, create an isolated unclaimed
+Cords server with a generated self-signed certificate. Set
+`CORDS_DEPLOYMENT_HTTPS_FIXTURE` to a private directory containing its HTTPS
+origin in `origin`, public certificate in `server.pem`, and one-time bootstrap
+secret in `claim`. Run
+`cargo test -p cords-qt-bridge --test deployment_https --locked -- --ignored`.
+For rotation coverage, set `CORDS_DEPLOYMENT_ROTATE_FIXTURE` and have the fixture
+authorize and install the new TLS key when the test writes `rotate-request`.
+Write `rotation-ready` after HTTPS readiness returns. Keep the original public
+certificate in `server.pem` so the fixture tests the existing trust pin.
+
+Previously approval-gated procedures remain **BLOCKED** and unattempted. No
+reference host was modified. Production acceptance remains withheld.
+
+## Earlier preflight checkpoint
+
 The server HTTPS foundation is in `5757483`. Native identity review and deployment
 preflight are in `e90403c4a61affe863e3b1226ab69fe4f1fcaa26`. The deployment
 milestone and production acceptance remain open.
@@ -22,8 +190,8 @@ milestone and production acceptance remain open.
 | Reference host | Read-only result |
 | --- | --- |
 | `192.168.86.54` | OpenSSH with strict host verification reported openSUSE Tumbleweed `20261210`, `ID_LIKE="opensuse suse"`, AMD64, glibc 2.44, and systemd 262. RPM reported no installed PostgreSQL 17 or 18 server package. This establishes the distribution reference and leaves native package availability and deployment unverified. |
-| `192.168.86.41` | The workstation has no trusted SSH key for this address. No connection was attempted. |
-| `mainsrv.archuser.org` | The configured account was denied public-key authentication. Distribution and architecture remain unverified. |
+| `192.168.86.41` | Read-only SSH from the trusted reference host reported Debian 13.6, ARM64, glibc 2.41 with a Raspberry Pi package revision, OpenSSL 3.5.7, and systemd 257 on a Raspberry Pi 4 Model B. The Debian trixie arm64 cache offers PostgreSQL 17.12. The observed `os-release` identifies Debian, and the package ABI and hardware evidence support testing this system through the Debian backend. |
+| `mainsrv.archuser.org` | Read-only SSH from the trusted reference host reported Debian 13.7, AMD64, glibc 2.41, OpenSSL 3.5.10, and systemd 257. The Debian trixie amd64 cache offers PostgreSQL 17.12. |
 
 ## Reproduction
 

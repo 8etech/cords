@@ -160,6 +160,14 @@ private slots:
         QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("deployment-review.png")));
         QVERIFY(QMetaObject::invokeMethod(install, "click"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 600000);
+        if (values["expectIdentityFailure"].toBool()) {
+            QVERIFY(!preflight().value("finished").toBool());
+            const auto error = controller.state().value("error").toString();
+            QVERIFY2(error.contains("different Cords signing identity"), qPrintable(error));
+            QCOMPARE(controller.servers()->rowCount(), 0);
+            QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("deployment-identity-mismatch.png")));
+            return;
+        }
         const auto proxyReady = values["proxyReady"].toString();
         if (!preflight().value("finished").toBool() && !proxyReady.isEmpty()) {
             QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(proxyReady), 60000);
