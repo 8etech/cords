@@ -1091,6 +1091,11 @@ Item {
             backendHttpsPort.text = "4848";
             certificateNames.clear();
             certificateOrganization.clear();
+            certificateMode.currentIndex = 0;
+            certificateChain.file = "";
+            certificateKey.file = "";
+            certificateCa.file = "";
+            certificateUpstream.clear();
         }
         onClosed: {
             sshSecret.clear();
@@ -1098,11 +1103,6 @@ Item {
             if (!shell.desktop.busy)
                 shell.desktop.closeDeploymentPreflight();
         }
-            certificateMode.currentIndex = 0;
-            certificateChain.file = "";
-            certificateKey.file = "";
-            certificateCa.file = "";
-            certificateUpstream.clear();
         FileDialog {
             id: chooseSshKey
             title: "Choose an SSH private key"
@@ -1114,13 +1114,6 @@ Item {
                 }
             }
         }
-        contentItem: ScrollView {
-            id: createScroll
-            clip: true
-            contentWidth: availableWidth
-            implicitHeight: Math.min(createForm.implicitHeight, 530)
-            ColumnLayout {
-                id: createForm
         component DeploymentCertificateFile: ColumnLayout {
             id: selection
             required property string label
@@ -1158,6 +1151,13 @@ Item {
                 textFormat: Text.PlainText
             }
         }
+        contentItem: ScrollView {
+            id: createScroll
+            clip: true
+            contentWidth: availableWidth
+            implicitHeight: Math.min(createForm.implicitHeight, 530)
+            ColumnLayout {
+                id: createForm
                 width: createScroll.availableWidth
                 spacing: 10
                 ColumnLayout {
@@ -1307,6 +1307,10 @@ Item {
                     enabled: !shell.desktop.busy && serverDisplayName.text.trim().length > 0
                              && deploymentOrigin.text.trim().length > 0
                              && (deploymentRouting.currentIndex === 0 || backendHttpsPort.acceptableInput)
+                             && (certificateMode.currentIndex === 0
+                                 || (certificateChain.file.toString().length > 0
+                                     && certificateKey.file.toString().length > 0
+                                     && (deploymentRouting.currentIndex !== 1 || certificateUpstream.text.trim().length > 0)))
                     text: "Review installation"
                     primary: true
                     onClicked: {
@@ -1314,10 +1318,6 @@ Item {
                         shell.desktop.prepareDeployment(serverDisplayName.text, deploymentOrigin.text,
                             deploymentImage.text, nativeMethod.checked,
                             deploymentRouting.currentIndex === 0 ? 0 : Number(backendHttpsPort.text),
-                             && (certificateMode.currentIndex === 0
-                                 || (certificateChain.file.toString().length > 0
-                                     && certificateKey.file.toString().length > 0
-                                     && (deploymentRouting.currentIndex !== 1 || certificateUpstream.text.trim().length > 0)))
                             deploymentRouting.currentIndex === 1,
                             certificateMode.currentIndex === 0 ? certificateNames.text : "",
                             certificateMode.currentIndex === 0 ? certificateOrganization.text : "",
@@ -1369,13 +1369,6 @@ Item {
                         validator: IntValidator { bottom: 1; top: 65535 }
                         inputMethodHints: Qt.ImhDigitsOnly
                     }
-                    CordsField {
-                        id: certificateNames
-                        Layout.fillWidth: true
-                        placeholderText: "Additional certificate DNS names and IP addresses"
-                        help: "Separate names and addresses with commas. The public server name is included automatically."
-                    }
-                    CordsField {
                     CordsComboBox {
                         id: certificateMode
                         Layout.fillWidth: true
@@ -1405,16 +1398,23 @@ Item {
                         visible: certificateMode.currentIndex === 1 && deploymentRouting.currentIndex === 1
                         placeholderText: "Certificate DNS name or IP used by the proxy"
                     }
-                        id: certificateOrganization
-                        Layout.fillWidth: true
+                    CordsField {
+                        id: certificateNames
                         visible: certificateMode.currentIndex === 0
+                        Layout.fillWidth: true
+                        placeholderText: "Additional certificate DNS names and IP addresses"
+                        help: "Separate names and addresses with commas. The public server name is included automatically."
+                    }
+                    CordsField {
+                        id: certificateOrganization
+                        visible: certificateMode.currentIndex === 0
+                        Layout.fillWidth: true
                         placeholderText: "Certificate organization (optional)"
                     }
                 }
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
-                        visible: certificateMode.currentIndex === 0
                     visible: createServer.reviewing
                     CordsLabel {
                         Layout.fillWidth: true
