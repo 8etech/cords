@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn confirmation_is_bound_to_the_reviewed_target_and_plan() -> Result<()> {
-        let plan = DockerPlan {
+        let mut plan = DockerPlan {
             id: "fixture-plan".into(),
             project: "cords-fixture-plan".into(),
             target: ("fixture.example".into(), 2222, "operator".into()),
@@ -94,6 +94,15 @@ mod tests {
         assert!(plan.authorize(exact, plan.id(), "two\nlines").is_err());
         assert!(plan.authorize(exact, plan.id(), "").is_err());
         plan.authorize(exact, plan.id(), "test-only")?;
+        plan.install = Prerequisites::Ubuntu {
+            engine: true,
+            compose: true,
+        };
+        let summary = plan.summary();
+        assert!(summary.contains("docker.io"));
+        assert!(summary.contains("docker-compose-plugin"));
+        assert!(summary.contains("docker-compose-v2"));
+        assert!(summary.contains("Enable and start the Docker system service."));
         Ok(())
     }
 }
@@ -103,6 +112,17 @@ enum Prerequisites {
     Existing,
     Debian { engine: bool, compose: bool },
     Ubuntu { engine: bool, compose: bool },
+}
+
+impl Prerequisites {
+    fn missing_packages(self) -> Option<(bool, Option<&'static str>)> {
+        let (engine, compose, plugin) = match self {
+            Self::Existing => return None,
+            Self::Debian { engine, compose } => (engine, compose, "docker-compose"),
+            Self::Ubuntu { engine, compose } => (engine, compose, "docker-compose-v2"),
+        };
+        Some((engine, compose.then_some(plugin)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,10 +274,20 @@ impl DockerPlan {
     #[must_use]
     pub fn summary(&self) -> String {
         let (host, port, user) = &self.target;
-        let prerequisites = if self.install == Prerequisites::Existing {
-            "Use the existing Docker Engine and Compose."
+        let prerequisites = if let Some((engine, compose)) = self.install.missing_packages() {
+            let mut changes = vec!["Refresh the APT package index.".into()];
+            if engine {
+                changes
+                    .push("Install docker.io. Enable and start the Docker system service.".into());
+            }
+            if let Some(fallback) = compose {
+                changes.push(format!(
+                    "If Compose is still missing, install docker-compose-plugin when available, otherwise {fallback}."
+                ));
+            }
+            changes.join("\n")
         } else {
-            "Refresh the OS package index and install the missing Docker or Compose packages. Start and enable Docker only if installing the engine."
+            "Use the existing Docker Engine and Compose.".into()
         };
         format!(
             "{} on {}\nSSH: {}@{}:{}\nImage: {} ({})\nHTTPS: port {} on all host interfaces\n{}\nVerify the image with Cosign and the {}. Create project {} and private configuration under ~/.local/share/cords-deployments, with separate persistent Cords and PostgreSQL volumes.",
@@ -619,10 +649,8 @@ if ! ln -- "$tmp" "$dir/compose.json" 2>/dev/null; then cmp -s -- "$tmp" "$dir/c
 }
 
 fn prerequisite_commands(install: Prerequisites) -> Vec<String> {
-    let (engine, compose, plugin) = match install {
-        Prerequisites::Existing => return Vec::new(),
-        Prerequisites::Debian { engine, compose } => (engine, compose, "docker-compose"),
-        Prerequisites::Ubuntu { engine, compose } => (engine, compose, "docker-compose-v2"),
+    let Some((engine, compose)) = install.missing_packages() else {
+        return Vec::new();
     };
     let mut commands = vec!["apt-get update".into()];
     if engine {
@@ -631,7 +659,7 @@ fn prerequisite_commands(install: Prerequisites) -> Vec<String> {
                 .into(),
         );
     }
-    if compose {
+    if let Some(plugin) = compose {
         commands.push(format!(
             "if ! docker compose version >/dev/null 2>&1; then
 if apt-cache show docker-compose-plugin >/dev/null 2>&1; then
