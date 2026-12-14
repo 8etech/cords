@@ -89,7 +89,12 @@ impl Backend {
     }
 
     fn packages(self) -> String {
-        format!("{} skopeo umoci", self.postgres_package())
+        let policy = if self == Self::OpenSuseTumbleweed {
+            " policycoreutils-python-utils"
+        } else {
+            ""
+        };
+        format!("{} skopeo umoci{policy}", self.postgres_package())
     }
 
     /// Check the prerequisites of the selected installer without changing host
@@ -230,13 +235,18 @@ impl NativePlan {
     #[must_use]
     pub fn summary(&self) -> String {
         let (host, port, user) = &self.target;
+        let labels = if self.backend == Backend::OpenSuseTumbleweed {
+            " When SELinux is active, label this instance's PostgreSQL data and socket directories."
+        } else {
+            ""
+        };
         format!(
-            "{} on {}\nSSH: {user}@{host}:{port}\nSigned image: {} (linux/{})\nUse the host package manager to ensure {}, skopeo, and umoci are installed. The PostgreSQL package may initialize its packaged default service.\nInstall dedicated Cords and PostgreSQL systemd services, with separate persistent data directories and a private PostgreSQL socket. Publish HTTPS on port {}.",
+            "{} on {}\nSSH: {user}@{host}:{port}\nSigned image: {} (linux/{})\nUse the host package manager to ensure these packages are installed: {}. The PostgreSQL package may initialize its packaged default service.\nInstall dedicated Cords and PostgreSQL systemd services, with separate persistent data directories and a private PostgreSQL socket. Publish HTTPS on port {}.{labels}",
             self.name,
             self.origin,
             self.image,
             self.architecture,
-            self.backend.postgres_package(),
+            self.backend.packages(),
             self.port,
         )
     }
@@ -345,7 +355,9 @@ trap - EXIT"#,
             session,
             self.access,
             sudo,
-            &format!("systemctl daemon-reload && systemctl enable --now {project}.service"),
+            &format!(
+                "set -e; systemctl daemon-reload; systemctl reset-failed {project}-postgres.service {project}.service 2>/dev/null || true; systemctl enable --now {project}.service"
+            ),
             "Could not start the native Cords service",
         )
         .await?;
@@ -398,6 +410,7 @@ trap - EXIT"#,
 struct SystemdFiles {
     project: String,
     service_user: String,
+    selinux: bool,
     config: String,
     postgres_unit: String,
     server_unit: String,
@@ -476,6 +489,7 @@ WantedBy=multi-user.target
         Ok(Self {
             project: project.into(),
             service_user,
+            selinux: plan.backend == Backend::OpenSuseTumbleweed,
             config,
             postgres_unit,
             server_unit,
@@ -489,6 +503,23 @@ WantedBy=multi-user.target
         let config = line(&self.config);
         let postgres = line(&self.postgres_unit);
         let server = line(&self.server_unit);
+        let labels = if self.selinux {
+            format!(
+                r#"if test -r /sys/fs/selinux/enforce; then
+  database=/var/lib/cords-deployments/{project}/postgres
+  socket=/run/{project}
+  install -d -m 0700 -o '{user}' -g '{user}' "$database" "$socket"
+  semanage fcontext -a -t postgresql_db_t "$database(/.*)?" ||
+    semanage fcontext -m -t postgresql_db_t "$database(/.*)?"
+  semanage fcontext -a -t postgresql_var_run_t "$socket(/.*)?" ||
+    semanage fcontext -m -t postgresql_var_run_t "$socket(/.*)?"
+  restorecon -R -- "$database" "$socket"
+fi
+"#
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"set -eu
 umask 022
@@ -502,9 +533,9 @@ else
   (set -C; printf '%s\n' '{image}' > "$root/artifact")
 fi
 if ! id '{user}' >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin '{user}'
+  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin '{user}'
 fi
-install -m 0755 "{rootfs}/usr/local/bin/cords-server" "$root/cords-server"
+{labels}install -m 0755 "{rootfs}/usr/local/bin/cords-server" "$root/cords-server"
 install -m 0644 "{rootfs}/opt/cords/migrations/postgres/"*.sql "$root/migrations/"
 printf '%s' '{config}' > "$conf/server.toml"
 printf '%s' '{postgres}' > /etc/systemd/system/{project}-postgres.service
