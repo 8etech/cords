@@ -1,5 +1,5 @@
 //! Compose deployment using the repository's PostgreSQL and Cords OCI topology.
-use super::{Access, DeploymentSession, HostInventory, Stage, privileged, run};
+use super::{Access, DeploymentSession, HostInventory, Options, Stage, privileged, run};
 use crate::client::Client;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_protocol::{ServerOrigin, messaging::encode};
@@ -25,6 +25,7 @@ mod tests {
             "Price $5",
             4848,
             "fixture-secret",
+            false,
         )?;
         let value: Value = serde_json::from_str(&compose)?;
         let postgres = &value["services"]["postgres"];
@@ -71,6 +72,44 @@ mod tests {
     }
 
     #[test]
+    fn custom_certificate_metadata_uses_the_native_tls_configuration() -> Result<()> {
+        let options = Options::new(
+            5555,
+            true,
+            "Server.Example, 192.0.2.1, 2001:db8::1",
+            "Org \"Lab\"",
+        )?;
+        assert_eq!(
+            options.listener(&ServerOrigin::parse("https://server.example")?)?,
+            5555
+        );
+        let tls = options.certificate_config()?;
+        assert!(tls.starts_with("\n[server.tls]\n"));
+        assert!(
+            tls.contains("subject_alt_names = [\"192.0.2.1\",\"2001:db8::1\",\"server.example\"]")
+        );
+        assert!(tls.contains("organization = \"Org \\\"Lab\\\"\""));
+        assert!(Options::new(0, true, "", "").is_err());
+        assert!(Options::new(0, false, "https://server.example", "").is_err());
+
+        let compose = render_compose(
+            "image@sha256:digest",
+            "linux/amd64",
+            "https://server.example",
+            "Fixture",
+            5555,
+            "fixture-secret",
+            true,
+        )?;
+        let doc: Value = serde_json::from_str(&compose)?;
+        assert_eq!(
+            doc["services"]["cords-server"]["volumes"][1],
+            "./server.toml:/opt/cords/server.toml:ro"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn confirmation_is_bound_to_the_reviewed_target_and_plan() -> Result<()> {
         let mut plan = DockerPlan {
             id: "fixture-plan".into(),
@@ -87,6 +126,8 @@ mod tests {
             access: Access::Sudo,
             install: Prerequisites::Existing,
             compose: Zeroizing::new(String::new()),
+            options: Options::default(),
+            server_config: None,
         };
         let exact = ("fixture.example", 2222, "operator");
         assert!(plan.authorize(exact, "stale-plan", "test-only").is_err());
@@ -149,6 +190,8 @@ pub struct DockerPlan {
     access: Access,
     install: Prerequisites,
     compose: Zeroizing<String>,
+    options: Options,
+    server_config: Option<String>,
 }
 
 impl fmt::Debug for DockerPlan {
@@ -170,6 +213,7 @@ impl DockerPlan {
         name: &str,
         origin: &str,
         image: &str,
+        options: Options,
     ) -> Result<Self> {
         let name = name.trim();
         ensure!(
@@ -177,8 +221,7 @@ impl DockerPlan {
             "Enter a server display name of 1 to 100 characters"
         );
         let origin = ServerOrigin::parse(origin).context("Enter a bare HTTPS server origin")?;
-        let url = origin.join("/")?;
-        let port = url.port_or_known_default().context("Missing HTTPS port")?;
+        let port = options.listener(&origin)?;
         let platform = match inventory.architecture.as_str() {
             "x86_64" | "amd64" => "linux/amd64",
             "aarch64" | "arm64" => "linux/arm64",
@@ -225,7 +268,18 @@ impl DockerPlan {
         };
         let project = format!("cords-{id}");
         let password = Zeroizing::new(encode(cords_crypto::protection::random_key().as_ref()));
-        let compose = render_compose(&image, platform, origin.as_str(), name, port, &password)?;
+        let tls = options.certificate_config()?;
+        let server_config = (!tls.is_empty())
+            .then(|| format!("{}{tls}", include_str!("../../../../deploy/server.toml")));
+        let compose = render_compose(
+            &image,
+            platform,
+            origin.as_str(),
+            name,
+            port,
+            &password,
+            server_config.is_some(),
+        )?;
         let (host, ssh_port, user) = session.target();
         Ok(Self {
             id,
@@ -242,6 +296,8 @@ impl DockerPlan {
             access,
             install,
             compose,
+            options,
+            server_config,
         })
     }
 
@@ -297,7 +353,7 @@ impl DockerPlan {
             "Use the existing Docker Engine and Compose.".into()
         };
         format!(
-            "{} on {}\nSSH: {}@{}:{}\nImage: {} ({})\nHTTPS: port {} on all host interfaces\n{}\nVerify the image with Cosign and the {}. Create project {} and private configuration under ~/.local/share/cords-deployments, with separate persistent Cords and PostgreSQL volumes.",
+            "{} on {}\nSSH: {}@{}:{}\nImage: {} ({})\nHTTPS: port {} on all host interfaces{}\n{}\nVerify the image with Cosign and the {}. Create project {} and private configuration under ~/.local/share/cords-deployments, with separate persistent Cords and PostgreSQL volumes.",
             self.server_name,
             self.origin,
             user,
@@ -306,6 +362,7 @@ impl DockerPlan {
             self.image,
             self.platform,
             self.port,
+            self.options.review(),
             prerequisites,
             if self.development_image {
                 "explicitly configured development key"
@@ -480,10 +537,15 @@ fn render_compose(
     name: &str,
     port: u16,
     password: &str,
+    custom_tls: bool,
 ) -> Result<Zeroizing<String>> {
     // JSON is a valid Compose document. Literal dollar signs in user input
     // must survive Compose interpolation.
     let name = name.replace('$', "$$");
+    let mut server_mounts = vec!["server-data:/var/lib/cords"];
+    if custom_tls {
+        server_mounts.push("./server.toml:/opt/cords/server.toml:ro");
+    }
     let document = json!({
         "services": {
             "postgres": {
@@ -502,7 +564,7 @@ fn render_compose(
                     "CORDS_DATABASE__URL": format!("postgres://cords:{password}@postgres:5432/cords"),
                 },
                 "depends_on": { "postgres": { "condition": "service_healthy" } },
-                "volumes": ["server-data:/var/lib/cords"], "ports": [format!("{port}:4848")],
+                "volumes": server_mounts, "ports": [format!("{port}:4848")],
                 "healthcheck": { "test": ["CMD", "cords-server", "healthcheck", "--ca",
                     "/var/lib/cords/tls-certificate.pem"], "interval": "5s", "timeout": "4s", "retries": 24 },
             }
@@ -566,21 +628,22 @@ pub async fn apply(
     )
     .await?;
     stage(Stage::WriteConfiguration)?;
-    let configure = format!(
-        r#"set -eu
-umask 077
-dir="{directory}"
-mkdir -p -- "$dir"
-tmp=$(mktemp "$dir/compose.XXXXXXXX")
-trap 'rm -f -- "$tmp"' EXIT
-cat > "$tmp"
-if ! ln -- "$tmp" "$dir/compose.json" 2>/dev/null; then cmp -s -- "$tmp" "$dir/compose.json"; fi"#
-    );
-    run(
+    if let Some(config) = &plan.server_config {
+        write_config(
+            session,
+            &directory,
+            "server.toml",
+            "0644",
+            config.as_bytes(),
+        )
+        .await?;
+    }
+    write_config(
         session,
-        &configure,
+        &directory,
+        "compose.json",
+        "0600",
         plan.compose.as_bytes(),
-        "The deployment directory could not be written or contains a different configuration",
     )
     .await?;
     stage(Stage::StartServices)?;
@@ -621,12 +684,11 @@ if ! ln -- "$tmp" "$dir/compose.json" 2>/dev/null; then cmp -s -- "$tmp" "$dir/c
     )
     .await?;
     let (server_id, code) = bootstrap_from_logs(&logs)?;
+    let certificate = (!plan.options.terminating_proxy).then(|| certificate.to_vec());
     let preview = client
-        .inspect_join_with_pem(plan.origin.as_str(), Some(certificate.to_vec()))
+        .inspect_join_with_pem(plan.origin.as_str(), certificate)
         .await
-        .context(
-            "The HTTPS origin is unreachable or does not present the SSH-verified certificate",
-        )?;
+        .context("The public HTTPS endpoint is unreachable or failed certificate verification")?;
     ensure!(
         preview.server_id == server_id,
         "The HTTPS endpoint Cords identity differs from the deployed instance"
@@ -635,6 +697,34 @@ if ! ln -- "$tmp" "$dir/compose.json" 2>/dev/null; then cmp -s -- "$tmp" "$dir/c
     client
         .enroll_deployed_server(&preview, code.as_ref().map(|value| value.as_str()))
         .await
+}
+
+async fn write_config(
+    session: &DeploymentSession,
+    directory: &str,
+    name: &str,
+    mode: &str,
+    contents: &[u8],
+) -> Result<()> {
+    let command = format!(
+        r#"set -eu
+umask 077
+dir="{directory}"
+mkdir -p -- "$dir"
+tmp=$(mktemp "$dir/.{name}.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp"
+chmod {mode} "$tmp"
+if ! ln -- "$tmp" "$dir/{name}" 2>/dev/null; then cmp -s -- "$tmp" "$dir/{name}"; fi"#
+    );
+    run(
+        session,
+        &command,
+        contents,
+        "The deployment directory could not be written or contains a different configuration",
+    )
+    .await?;
+    Ok(())
 }
 
 fn prerequisite_commands(install: Prerequisites) -> Vec<String> {

@@ -264,6 +264,14 @@ pub mod ffi {
         stage: String,
         finished: bool,
     }
+
+    #[derive(Debug)]
+    struct DeploymentTransport {
+        backend_port: u16,
+        terminating_proxy: bool,
+        names: String,
+        organization: String,
+    }
     #[derive(Clone, Debug)]
     struct Snapshot {
         completed: u64,
@@ -407,6 +415,7 @@ pub mod ffi {
             origin: String,
             image: String,
             native: bool,
+            transport: DeploymentTransport,
         ) -> Result<()>;
         fn apply_deployment(
             self: &Desktop,
@@ -855,10 +864,17 @@ impl Desktop {
         origin: String,
         image: String,
         native: bool,
+        transport: ffi::DeploymentTransport,
     ) -> Result<()> {
-        use cords_client_core::deployment::Method;
+        use cords_client_core::deployment::{Method, Options};
         let method = if native { Method::Native } else { Method::Docker };
-        self.submit(Command::PrepareDeployment(method, name, origin, image))
+        let options = Options::new(
+            transport.backend_port,
+            transport.terminating_proxy,
+            &transport.names,
+            &transport.organization,
+        )?;
+        self.submit(Command::PrepareDeployment(method, name, origin, image, options))
     }
 
     pub fn apply_deployment(&self, confirmation: String, password: String) -> Result<()> {

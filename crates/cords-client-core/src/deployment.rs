@@ -3,6 +3,7 @@ pub mod docker;
 pub mod native;
 use crate::client::Client;
 use anyhow::{Context as _, Result, bail, ensure};
+use cords_protocol::ServerOrigin;
 use russh::{
     ChannelMsg, client,
     keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey},
@@ -19,6 +20,122 @@ use zeroize::Zeroizing;
 pub enum Method {
     Docker,
     Native,
+}
+
+#[derive(Debug, Default)]
+pub struct Options {
+    backend_port: Option<u16>,
+    terminating_proxy: bool,
+    sans: Vec<String>,
+    organization: String,
+}
+
+impl Options {
+    /// Validate certificate metadata and the optional reverse-proxy listener.
+    ///
+    /// # Errors
+    /// Returns an explanation for invalid SANs, organization, or port settings.
+    pub fn new(
+        backend_port: u16,
+        terminating_proxy: bool,
+        names: &str,
+        organization: &str,
+    ) -> Result<Self> {
+        ensure!(
+            names.len() <= 4096,
+            "Enter at most 4096 bytes of certificate names"
+        );
+        let mut sans = Vec::new();
+        for name in names
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            if let Ok(address) = name.parse::<IpAddr>() {
+                sans.push(address.to_string());
+            } else {
+                let domain = name.strip_prefix("*.").unwrap_or(name);
+                ensure!(
+                    domain.len() <= 253
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && label.len() <= 63
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                        }),
+                    "Enter comma-separated DNS names or IP addresses for the TLS certificate",
+                );
+                sans.push(name.to_ascii_lowercase());
+            }
+        }
+        sans.sort_unstable();
+        sans.dedup();
+        ensure!(
+            sans.len() <= 32,
+            "Enter at most 32 additional certificate names"
+        );
+        let organization = organization.trim();
+        ensure!(
+            organization.chars().count() <= 100 && !organization.contains(char::is_control),
+            "Enter an optional certificate organization of at most 100 characters",
+        );
+        ensure!(
+            !terminating_proxy || backend_port != 0,
+            "Enter the HTTPS upstream port for the reverse proxy",
+        );
+        Ok(Self {
+            backend_port: (backend_port != 0).then_some(backend_port),
+            terminating_proxy,
+            sans,
+            organization: organization.into(),
+        })
+    }
+
+    fn listener(&self, origin: &ServerOrigin) -> Result<u16> {
+        self.backend_port
+            .or(origin.join("/")?.port_or_known_default())
+            .context("Missing HTTPS port")
+    }
+
+    fn certificate_config(&self) -> Result<String> {
+        if self.sans.is_empty() && self.organization.is_empty() {
+            return Ok(String::new());
+        }
+        let mut config = format!(
+            "\n[server.tls]\nsubject_alt_names = {}\n",
+            serde_json::to_string(&self.sans)?,
+        );
+        if !self.organization.is_empty() {
+            let organization = serde_json::to_string(&self.organization)?.replace('$', "\\u0024");
+            config.push_str(&format!("organization = {organization}\n"));
+        }
+        Ok(config)
+    }
+
+    fn review(&self) -> String {
+        let mut review = String::new();
+        if self.terminating_proxy {
+            review.push_str("\nUse the existing reverse proxy's public certificate. Its upstream must use HTTPS and trust the Cords backend certificate.");
+        } else if self.backend_port.is_some() {
+            review.push_str("\nThe reverse proxy must pass TLS through to Cords. Cords serves the public certificate.");
+        }
+        if !self.sans.is_empty() {
+            review.push_str(&format!(
+                "\nAdditional certificate names: {}",
+                self.sans.join(", ")
+            ));
+        }
+        if !self.organization.is_empty() {
+            review.push_str(&format!(
+                "\nCertificate organization: {}",
+                self.organization
+            ));
+        }
+        review
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,14 +180,19 @@ impl Plan {
         name: &str,
         origin: &str,
         image: &str,
+        options: Options,
     ) -> Result<Self> {
         match method {
-            Method::Docker => docker::DockerPlan::new(session, inventory, name, origin, image)
-                .await
-                .map(Self::Docker),
-            Method::Native => native::NativePlan::new(session, inventory, name, origin, image)
-                .await
-                .map(Self::Native),
+            Method::Docker => {
+                docker::DockerPlan::new(session, inventory, name, origin, image, options)
+                    .await
+                    .map(Self::Docker)
+            }
+            Method::Native => {
+                native::NativePlan::new(session, inventory, name, origin, image, options)
+                    .await
+                    .map(Self::Native)
+            }
         }
     }
 

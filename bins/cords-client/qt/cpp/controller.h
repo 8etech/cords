@@ -50,7 +50,9 @@ public:
     Q_INVOKABLE void confirmDeploymentHost(QString fingerprint);
     Q_INVOKABLE void verifyDeploymentSudo(QString password);
     Q_INVOKABLE void closeDeploymentPreflight();
-    Q_INVOKABLE void prepareDeployment(QString name, QString origin, QString image, bool native);
+    Q_INVOKABLE void prepareDeployment(QString name, QString origin, QString image, bool native,
+                                      int backendPort = 0, bool terminatingProxy = false,
+                                      QString names = QString(), QString organization = QString());
     Q_INVOKABLE void applyDeployment(QString confirmation, QString password);
     Q_INVOKABLE void cancelDeployment();
     Q_INVOKABLE void selectServer(QString server);

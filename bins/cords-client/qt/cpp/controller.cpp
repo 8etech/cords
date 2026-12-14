@@ -244,8 +244,17 @@ void Controller::inspectJoinCertificate(QString origin, QUrl certificate) {
 void Controller::closeDeploymentPreflight() {
     submit([&] { m_desktop->close_deployment_preflight(); });
 }
-void Controller::prepareDeployment(QString name, QString origin, QString image, bool native) {
-    submit([&] { m_desktop->prepare_deployment(rs(name), rs(origin), rs(image), native); });
+void Controller::prepareDeployment(QString name, QString origin, QString image, bool native,
+                                   int backendPort, bool terminatingProxy, QString names, QString organization) {
+    submit([&] {
+        if (backendPort < 0 || backendPort > 65535)
+            throw std::runtime_error("Enter an HTTPS upstream port between 1 and 65535");
+        cords::DeploymentTransport transport{
+            static_cast<uint16_t>(backendPort), terminatingProxy, rs(names), rs(organization)
+        };
+        m_desktop->prepare_deployment(rs(name), rs(origin), rs(image), native,
+            std::move(transport));
+    });
 }
 void Controller::applyDeployment(QString confirmation, QString password) {
     submit([&] { m_desktop->apply_deployment(rs(confirmation), rs(password)); });

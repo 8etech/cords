@@ -1086,6 +1086,11 @@ Item {
             reviewRequested = false;
             cancelRequested = false;
             dockerMethod.checked = true;
+            showDeploymentAdvanced.checked = false;
+            deploymentRouting.currentIndex = 0;
+            backendHttpsPort.text = "4848";
+            certificateNames.clear();
+            certificateOrganization.clear();
         }
         onClosed: {
             sshSecret.clear();
@@ -1259,12 +1264,16 @@ Item {
                     visible: deploymentOrigin.visible
                     enabled: !shell.desktop.busy && serverDisplayName.text.trim().length > 0
                              && deploymentOrigin.text.trim().length > 0
+                             && (deploymentRouting.currentIndex === 0 || backendHttpsPort.acceptableInput)
                     text: "Review installation"
                     primary: true
                     onClicked: {
                         createServer.reviewRequested = true;
                         shell.desktop.prepareDeployment(serverDisplayName.text, deploymentOrigin.text,
-                            deploymentImage.text, nativeMethod.checked);
+                            deploymentImage.text, nativeMethod.checked,
+                            deploymentRouting.currentIndex === 0 ? 0 : Number(backendHttpsPort.text),
+                            deploymentRouting.currentIndex === 1,
+                            certificateNames.text, certificateOrganization.text);
                     }
                 }
                 CordsCheck {
@@ -1293,6 +1302,32 @@ Item {
                     CordsLabel {
                         Layout.fillWidth: true
                         text: createServer.preflight.nativeStatus || "Test the SSH connection to check native compatibility."
+                    }
+                    CordsLabel { text: "HTTPS routing" }
+                    CordsComboBox {
+                        id: deploymentRouting
+                        Layout.fillWidth: true
+                        model: ["Direct HTTPS", "Reverse proxy with HTTPS upstream", "Reverse proxy with TLS passthrough"]
+                    }
+                    CordsField {
+                        id: backendHttpsPort
+                        Layout.fillWidth: true
+                        visible: deploymentRouting.currentIndex !== 0
+                        text: "4848"
+                        placeholderText: "HTTPS upstream port"
+                        validator: IntValidator { bottom: 1; top: 65535 }
+                        inputMethodHints: Qt.ImhDigitsOnly
+                    }
+                    CordsField {
+                        id: certificateNames
+                        Layout.fillWidth: true
+                        placeholderText: "Additional certificate DNS names and IP addresses"
+                        help: "Separate names and addresses with commas. The public server name is included automatically."
+                    }
+                    CordsField {
+                        id: certificateOrganization
+                        Layout.fillWidth: true
+                        placeholderText: "Certificate organization (optional)"
                     }
                 }
                 }

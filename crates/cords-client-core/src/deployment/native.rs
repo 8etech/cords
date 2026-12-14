@@ -1,6 +1,6 @@
 //! Distribution-specific native deployment using verified Cords OCI artifacts.
 use super::{
-    Access, DeploymentSession, HostInventory, Stage,
+    Access, DeploymentSession, HostInventory, Options, Stage,
     docker::{Registry, bootstrap_from_logs, resolve_image},
     privileged, run,
 };
@@ -161,6 +161,7 @@ pub struct NativePlan {
     image: String,
     registry: Registry,
     architecture: &'static str,
+    options: Options,
 }
 
 impl std::fmt::Debug for NativePlan {
@@ -183,6 +184,7 @@ impl NativePlan {
         name: &str,
         origin: &str,
         image: &str,
+        options: Options,
     ) -> Result<Self> {
         let name = name.trim();
         ensure!(
@@ -197,10 +199,7 @@ impl NativePlan {
             _ => bail!("Native installation requires AMD64 or ARM64"),
         };
         let origin = ServerOrigin::parse(origin).context("Enter a bare HTTPS server origin")?;
-        let port = origin
-            .join("/")?
-            .port_or_known_default()
-            .context("Missing HTTPS port")?;
+        let port = options.listener(&origin)?;
         let registry = Registry::load()?;
         let image = resolve_image(&registry, image, &format!("linux/{architecture}")).await?;
         let access = if host.root {
@@ -222,6 +221,7 @@ impl NativePlan {
             image,
             registry,
             architecture,
+            options,
         })
     }
 
@@ -244,13 +244,14 @@ impl NativePlan {
             ""
         };
         format!(
-            "{} on {}\nSSH: {user}@{host}:{port}\nSigned image: {} (linux/{})\nUse the host package manager to ensure these packages are installed: {}. The PostgreSQL package may initialize its packaged default service.\nInstall dedicated Cords and PostgreSQL systemd services, with separate persistent data directories and a private PostgreSQL socket. Publish HTTPS on port {}.{labels}",
+            "{} on {}\nSSH: {user}@{host}:{port}\nSigned image: {} (linux/{})\nUse the host package manager to ensure these packages are installed: {}. The PostgreSQL package may initialize its packaged default service.\nInstall dedicated Cords and PostgreSQL systemd services, with separate persistent data directories and a private PostgreSQL socket. Publish HTTPS on port {}.{labels}{}",
             self.name,
             self.origin,
             self.image,
             self.architecture,
             self.backend.packages(),
             self.port,
+            self.options.review(),
         )
     }
 
@@ -395,10 +396,13 @@ trap - EXIT"#,
         )
         .await?;
         let (server, code) = bootstrap_from_logs(&logs)?;
+        let certificate = (!self.options.terminating_proxy).then(|| certificate.to_vec());
         let preview = client
-            .inspect_join_with_pem(self.origin.as_str(), Some(certificate.to_vec()))
+            .inspect_join_with_pem(self.origin.as_str(), certificate)
             .await
-            .context("The HTTPS endpoint does not present the SSH-verified native certificate")?;
+            .context(
+                "The public HTTPS endpoint is unreachable or failed certificate verification",
+            )?;
         ensure!(
             preview.server_id == server,
             "The HTTPS endpoint presents a different Cords signing identity"
@@ -426,7 +430,7 @@ impl SystemdFiles {
         let pg_state = format!("/var/lib/cords-deployments/{project}/postgres");
         let socket = format!("/run/{project}");
         let display_name = serde_json::to_string(&plan.name)?.replace('$', "\\u0024");
-        let config = format!(
+        let mut config = format!(
             r#"[server]
 listen = "0.0.0.0:{}"
 public_origin = {}
@@ -442,6 +446,7 @@ migrations_dir = "/opt/cords-deployments/{project}/migrations"
             serde_json::to_string(plan.origin.as_str())?,
             display_name,
         );
+        config.push_str(&plan.options.certificate_config()?);
         let postgres_unit = format!(
             r#"[Unit]
 Description=Cords private PostgreSQL instance

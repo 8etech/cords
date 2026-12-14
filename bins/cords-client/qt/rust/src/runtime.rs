@@ -7,7 +7,7 @@ use cords_client_core::{
     accounts::{AccountRegistry, AccountSummary, assess_password},
     client::{Client, JoinIdentity},
     deployment::{
-        ConnectionTest, DeploymentSession, HostInventory, HostKeyReview, Method, Plan,
+        ConnectionTest, DeploymentSession, HostInventory, HostKeyReview, Method, Options, Plan,
         SshAuthentication, SshEndpoint,
     },
 };
@@ -44,7 +44,7 @@ pub(super) enum Command {
     ConfirmDeploymentHost(String),
     VerifyDeploymentSudo(Zeroizing<String>),
     CloseDeploymentPreflight,
-    PrepareDeployment(Method, String, String, String),
+    PrepareDeployment(Method, String, String, String, Options),
     ApplyDeployment(String, Zeroizing<String>, Arc<AtomicBool>),
     SelectServer(String),
     Authenticate,
@@ -1241,7 +1241,7 @@ impl Worker {
                 self.deployment_plan = None;
                 self.view.deployment = ffi::DeploymentPreflight::default();
             }
-            Command::PrepareDeployment(method, name, origin, image) => {
+            Command::PrepareDeployment(method, name, origin, image, options) => {
                 self.deployment_plan = None;
                 self.view.deployment.plan_id.clear();
                 self.view.deployment.plan_summary.clear();
@@ -1259,7 +1259,7 @@ impl Worker {
                     method != Method::Native || self.view.deployment.native_available,
                     "Native installation is unavailable for this host"
                 );
-                let plan = Plan::new(method, session, inventory, &name, &origin, &image).await?;
+                let plan = Plan::new(method, session, inventory, &name, &origin, &image, options).await?;
                 self.view.deployment.plan_id = plan.id().into();
                 self.view.deployment.plan_summary = plan.summary();
                 self.view.deployment.plan_needs_password = plan.needs_password();

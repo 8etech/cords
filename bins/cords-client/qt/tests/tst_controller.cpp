@@ -148,7 +148,9 @@ private slots:
             QVERIFY(nativeMethod->property("checked").toBool());
         }
         controller.prepareDeployment(native ? "Cords native fixture" : "Cords Docker fixture",
-            values["origin"].toString(), values["digest"].toString(), native);
+            values["origin"].toString(), values["digest"].toString(), native,
+            values["backendPort"].toInt(), values["terminatingProxy"].toBool(),
+            values["certificateNames"].toString(), values["certificateOrganization"].toString());
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 30000);
         QVERIFY2(!preflight().value("planId").toString().isEmpty(), qPrintable(controller.state().value("error").toString()));
         QVERIFY(preflight().value("planSummary").toString().contains(values["digest"].toString()));
@@ -158,6 +160,12 @@ private slots:
         QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("deployment-review.png")));
         QVERIFY(QMetaObject::invokeMethod(install, "click"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 600000);
+        const auto proxyReady = values["proxyReady"].toString();
+        if (!preflight().value("finished").toBool() && !proxyReady.isEmpty()) {
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(proxyReady), 60000);
+            QVERIFY(QMetaObject::invokeMethod(install, "click"));
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 600000);
+        }
         QVERIFY2(preflight().value("finished").toBool(), qPrintable(controller.state().value("error").toString()));
         QCOMPARE(controller.state().value("origin").toString(), values["origin"].toString());
         QCOMPARE(controller.state().value("admission").toString(), QStringLiteral("active"));
