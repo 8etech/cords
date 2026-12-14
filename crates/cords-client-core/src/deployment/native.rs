@@ -64,9 +64,12 @@ impl Backend {
 
     #[must_use]
     pub fn verified_for(self, host: &HostInventory) -> bool {
-        self == Self::Debian13
-            && matches!(host.architecture.as_str(), "x86_64" | "amd64")
+        matches!(host.architecture.as_str(), "x86_64" | "amd64")
             && Self::select(host).ok() == Some(self)
+            && match self {
+                Self::Debian13 => true,
+                Self::OpenSuseTumbleweed => host.distribution_version == "20261210",
+            }
     }
 
     const fn postgres_bin(self) -> &'static str {
@@ -569,10 +572,7 @@ mod tests {
                     "{architecture}\n1000\nno\nno\nnone\nno\n{release}"
                 ))?;
                 assert_eq!(Backend::select(&host)?, backend);
-                assert_eq!(
-                    backend.verified_for(&host),
-                    architecture == "x86_64" && backend == Backend::Debian13,
-                );
+                assert_eq!(backend.verified_for(&host), architecture == "x86_64");
             }
         }
         Ok(())

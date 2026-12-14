@@ -614,7 +614,9 @@ if ! ln -- "$tmp" "$dir/compose.json" 2>/dev/null; then cmp -s -- "$tmp" "$dir/c
         session,
         plan.access,
         sudo,
-        &format!("{compose} logs --no-color --no-log-prefix --tail 200 cords-server"),
+        &format!(
+            "set -e; id=$({compose} ps -q cords-server); case \"$id\" in ''|*[!0-9a-f]*) exit 1;; esac; {docker} logs --tail 200 \"$id\""
+        ),
         "Could not retrieve the deployed Cords server identity over SSH",
     )
     .await?;
