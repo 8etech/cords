@@ -740,7 +740,9 @@ tmp=$(mktemp "$dir/.{name}.XXXXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 cat > "$tmp"
 chmod {mode} "$tmp"
-if ! ln -- "$tmp" "$dir/{name}" 2>/dev/null; then cmp -s -- "$tmp" "$dir/{name}"; fi"#
+if ! ln -- "$tmp" "$dir/{name}" 2>/dev/null; then
+    test ! -L "$dir/{name}" && cmp -s -- "$tmp" "$dir/{name}" || exit 1
+fi"#
     );
     run(
         session,

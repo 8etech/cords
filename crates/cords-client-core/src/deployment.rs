@@ -297,7 +297,7 @@ for name in chain.pem key.pem ca.pem; do
     trap 'rm -f -- "$tmp"' EXIT
     install -m 0600 -o '{owner}' "$src" "$tmp"
     if ! ln -- "$tmp" "$dst" 2>/dev/null; then
-        test ! -L "$dst" && cmp -s -- "$tmp" "$dst"
+        test ! -L "$dst" && cmp -s -- "$tmp" "$dst" || exit 1
     fi
     rm -f -- "$tmp"
     trap - EXIT

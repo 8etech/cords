@@ -1259,6 +1259,16 @@ impl Worker {
                     method != Method::Native || self.view.deployment.native_available,
                     "Native installation is unavailable for this host"
                 );
+                if !certificate.is_empty() || !key.is_empty() {
+                    ensure!(!certificate.is_empty() && !key.is_empty(), "Select a certificate chain and matching private key");
+                    let files = tokio::task::spawn_blocking(move || {
+                        let ca = (!ca.is_empty()).then(|| PathBuf::from(ca));
+                        cords_client_core::deployment::certificate::CertificateFiles::load(
+                            std::path::Path::new(&certificate), std::path::Path::new(&key), ca.as_deref(),
+                        )
+                    }).await??;
+                    options = options.with_certificate(files, &origin, &upstream_name)?;
+                }
                 let plan = Plan::new(method, session, inventory, &name, &origin, &image, options).await?;
                 self.view.deployment.plan_id = plan.id().into();
                 self.view.deployment.plan_summary = plan.summary();
@@ -1274,16 +1284,6 @@ impl Worker {
                     .deployment_plan
                     .as_ref()
                     .context("Review the installation plan first")?;
-                if !certificate.is_empty() || !key.is_empty() {
-                    ensure!(!certificate.is_empty() && !key.is_empty(), "Select a certificate chain and matching private key");
-                    let files = tokio::task::spawn_blocking(move || {
-                        let ca = (!ca.is_empty()).then(|| PathBuf::from(ca));
-                        cords_client_core::deployment::certificate::CertificateFiles::load(
-                            std::path::Path::new(&certificate), std::path::Path::new(&key), ca.as_deref(),
-                        )
-                    }).await??;
-                    options = options.with_certificate(files, &origin, &upstream_name)?;
-                }
                 let output = self.output.clone();
                 let view = &mut self.view;
                 let result = Box::pin(plan.apply(session, client, &confirmation, &password, |stage| {
