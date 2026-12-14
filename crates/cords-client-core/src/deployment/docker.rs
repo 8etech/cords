@@ -63,6 +63,38 @@ mod tests {
         assert!(bootstrap_from_logs(b"untrusted").is_err());
         Ok(())
     }
+
+    #[test]
+    fn confirmation_is_bound_to_the_reviewed_target_and_plan() -> Result<()> {
+        let plan = DockerPlan {
+            id: "fixture-plan".into(),
+            project: "cords-fixture-plan".into(),
+            target: ("fixture.example".into(), 2222, "operator".into()),
+            origin: ServerOrigin::parse("https://fixture.example:4848")?,
+            image: "fixture-image".into(),
+            platform: "linux/amd64",
+            docker_endpoint: "unix:///var/run/docker.sock".into(),
+            server_name: "Fixture".into(),
+            port: 4848,
+            access: Access::Sudo,
+            install: Prerequisites::Existing,
+            compose: Zeroizing::new(String::new()),
+        };
+        let exact = ("fixture.example", 2222, "operator");
+        assert!(plan.authorize(exact, "stale-plan", "test-only").is_err());
+        assert!(
+            plan.authorize(("fixture.example", 22, "operator"), plan.id(), "test-only")
+                .is_err()
+        );
+        assert!(
+            plan.authorize(("fixture.example", 2222, "another"), plan.id(), "test-only")
+                .is_err()
+        );
+        assert!(plan.authorize(exact, plan.id(), "two\nlines").is_err());
+        assert!(plan.authorize(exact, plan.id(), "").is_err());
+        plan.authorize(exact, plan.id(), "test-only")?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +225,24 @@ impl DockerPlan {
     #[must_use]
     pub fn needs_password(&self) -> bool {
         self.access == Access::Sudo
+    }
+
+    fn authorize(&self, target: (&str, u16, &str), confirmation: &str, sudo: &str) -> Result<()> {
+        ensure!(
+            confirmation == self.id
+                && target
+                    == (
+                        self.target.0.as_str(),
+                        self.target.1,
+                        self.target.2.as_str()
+                    ),
+            "Review and confirm this installation first"
+        );
+        ensure!(
+            !self.needs_password() || (!sudo.is_empty() && !sudo.contains(['\r', '\n', '\0'])),
+            "Enter your sudo password"
+        );
+        Ok(())
     }
 
     #[must_use]
@@ -366,16 +416,7 @@ pub async fn apply(
     sudo: &str,
     mut stage: impl FnMut(Stage) -> Result<()>,
 ) -> Result<()> {
-    let (host, port, user) = session.target();
-    ensure!(
-        confirmation == plan.id
-            && (host, port, user) == (&*plan.target.0, plan.target.1, &*plan.target.2),
-        "Review and confirm this installation first"
-    );
-    ensure!(
-        !plan.needs_password() || (!sudo.is_empty() && !sudo.contains(['\r', '\n', '\0'])),
-        "Enter your sudo password"
-    );
+    plan.authorize(session.target(), confirmation, sudo)?;
     let directory = format!("$HOME/.local/share/cords-deployments/{}", plan.project);
     let image = &plan.image;
     stage(Stage::VerifyImage)?;

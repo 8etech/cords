@@ -426,7 +426,7 @@ mod tests {
     #[derive(Clone)]
     struct Fixture {
         auth_attempts: Arc<AtomicUsize>,
-        allowed_key: PublicKey,
+        allowed_keys: Vec<PublicKey>,
         sudo_channel: Option<ChannelId>,
         sudo_input: Vec<u8>,
     }
@@ -461,7 +461,12 @@ mod tests {
         ) -> Result<Auth, Self::Error> {
             self.auth_attempts.fetch_add(1, Ordering::Relaxed);
             Ok(
-                if user == "fixture" && key.key_data() == self.allowed_key.key_data() {
+                if user == "fixture"
+                    && self
+                        .allowed_keys
+                        .iter()
+                        .any(|allowed| key.key_data() == allowed.key_data())
+                {
                     Auth::Accept
                 } else {
                     Auth::Reject {
@@ -545,9 +550,30 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = SshEndpoint::new("127.0.0.1", listener.local_addr()?.port(), "fixture")?;
         let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let protected = [
+            (
+                "v2.ppk",
+                include_str!("../tests/fixtures/ssh/rsa-encrypted-v2.ppk"),
+                "123",
+            ),
+            (
+                "v3.ppk",
+                include_str!("../tests/fixtures/ssh/ed25519-encrypted-v3.ppk"),
+                "123",
+            ),
+            (
+                "openssh",
+                include_str!("../tests/fixtures/ssh/ed25519-openssh-encrypted"),
+                "hunter42",
+            ),
+        ];
+        let mut allowed_keys = vec![auth_key.public_key().clone()];
+        for (_, key, passphrase) in protected {
+            allowed_keys.push(decode_private_key(key, passphrase)?.public_key().clone());
+        }
         let mut fixture = Fixture {
             auth_attempts: auth_attempts.clone(),
-            allowed_key: auth_key.public_key().clone(),
+            allowed_keys,
             sudo_channel: None,
             sudo_input: Vec::new(),
         };
@@ -602,6 +628,21 @@ mod tests {
             test_connection(&endpoint, auth, Some(&first.fingerprint)).await?,
             ConnectionTest::Authenticated(_, _)
         ));
+        for (filename, contents, passphrase) in protected {
+            let path = directory.path().join(filename);
+            std::fs::write(&path, contents)?;
+            let auth = SshAuthentication::Key {
+                path,
+                passphrase: Zeroizing::new(passphrase.into()),
+            };
+            assert!(
+                matches!(
+                    test_connection(&endpoint, auth, Some(&first.fingerprint)).await?,
+                    ConnectionTest::Authenticated(_, _)
+                ),
+                "{filename} did not authenticate"
+            );
+        }
         server.abort();
         Ok(())
     }
