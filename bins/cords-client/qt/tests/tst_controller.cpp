@@ -170,6 +170,33 @@ private slots:
             controller.sendMessage(route, message);
             QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && controller.messages()->rowCount() > 0, 45000);
             QCOMPARE(controller.messages()->get(controller.messages()->rowCount() - 1).value("body").toString(), message);
+            if (!isPublic) {
+                const QByteArray contents("Synthetic encrypted Docker attachment");
+                QFile source(QDir(artifacts).filePath("fixture.txt"));
+                QVERIFY(source.open(QIODevice::WriteOnly));
+                QCOMPARE(source.write(contents), qint64(contents.size()));
+                source.close();
+                controller.stageAttachments(route, {QUrl::fromLocalFile(source.fileName())});
+                const auto drafts = [&] { return controller.state().value("attachmentDrafts").toList(); };
+                QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && drafts().size() == 1, 45000);
+                const auto attachment = drafts().first().toMap().value("id").toString();
+                QVERIFY(!attachment.isEmpty());
+                const auto attachmentMessage = QStringLiteral("Fixture encrypted attachment");
+                controller.sendWithAttachments(route, attachmentMessage, {attachment});
+                const auto lastMessage = [&] {
+                    return controller.messages()->get(controller.messages()->rowCount() - 1);
+                };
+                QTRY_COMPARE_WITH_TIMEOUT(lastMessage().value("body").toString(), attachmentMessage, 45000);
+                const auto received = lastMessage().value("attachments").toList();
+                QCOMPARE(received.size(), 1);
+                QCOMPARE(received.first().toMap().value("id").toString(), attachment);
+                QFile saved(QDir(artifacts).filePath("saved.txt"));
+                controller.saveAttachment(route, lastMessage().value("id").toString(), attachment,
+                    QUrl::fromLocalFile(saved.fileName()));
+                QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && saved.exists(), 45000);
+                QVERIFY(saved.open(QIODevice::ReadOnly));
+                QCOMPARE(saved.readAll(), contents);
+            }
         }
         QFile account(QDir(artifacts).filePath("fixture-account"));
         QVERIFY(account.open(QIODevice::WriteOnly));
