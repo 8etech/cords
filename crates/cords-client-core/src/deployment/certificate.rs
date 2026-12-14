@@ -1,0 +1,203 @@
+//! Validation of operator-supplied material before a deployment plan is applied.
+use anyhow::{Context as _, Result, ensure};
+use rustls::{
+    ServerConfig,
+    client::{verify_server_cert_signed_by_trust_anchor, verify_server_name},
+    crypto::ring,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject as _},
+    server::ParsedCertificate,
+};
+use std::{fmt, fs::File, io::Read as _, path::Path, sync::Arc};
+use zeroize::Zeroizing;
+
+const MAX_PEM_BYTES: u64 = 256 * 1024;
+
+pub struct CertificateFiles {
+    chain: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
+    ca: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for CertificateFiles {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CertificateFiles")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CertificateFiles {
+    /// Read bounded local files and validate them using the server's TLS provider.
+    ///
+    /// # Errors
+    /// Rejects unreadable files, malformed certificates and keys, and key mismatches.
+    pub fn load(chain: &Path, key: &Path, ca: Option<&Path>) -> Result<Self> {
+        let chain = public_file(chain, "certificate chain")?;
+        let key = read_pem(key, "private key")?;
+        let ca = ca
+            .map(|path| public_file(path, "CA certificate"))
+            .transpose()?;
+        let certificates = parse_certificates(&chain).context("Read the PEM certificate chain")?;
+        let private_key = PrivateKeyDer::from_pem_slice(&key)
+            .map_err(|_| anyhow::anyhow!("Select an unencrypted PEM private key"))?;
+        let provider = Arc::new(ring::default_provider());
+        ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(certificates.clone(), private_key)
+            .context("The private key must match the first certificate in the PEM chain")?;
+        if let Some(ca_pem) = &ca {
+            let mut roots = rustls::RootCertStore::empty();
+            for certificate in parse_certificates(ca_pem).context("Read the PEM CA bundle")? {
+                let (_, parsed) =
+                    x509_parser::parse_x509_certificate(&certificate).map_err(|_| {
+                        anyhow::anyhow!("The CA bundle contains an invalid certificate")
+                    })?;
+                ensure!(
+                    parsed.is_ca(),
+                    "Select a CA bundle containing only CA certificates"
+                );
+                roots
+                    .add(certificate)
+                    .context("The CA certificate cannot be used as a trust anchor")?;
+            }
+            let (leaf, intermediates) = certificates
+                .split_first()
+                .context("Select a PEM certificate chain")?;
+            verify_server_cert_signed_by_trust_anchor(
+                &ParsedCertificate::try_from(leaf)?,
+                &roots,
+                intermediates,
+                UnixTime::now(),
+                provider.signature_verification_algorithms.all,
+            )
+            .context("The selected CA bundle does not validate the server certificate chain")?;
+        }
+        Ok(Self { chain, key, ca })
+    }
+
+    /// Check the name the client or reverse proxy will use for the backend.
+    ///
+    /// # Errors
+    /// Rejects invalid host names and certificates missing the required SAN.
+    pub fn verify_hostname(&self, hostname: &str) -> Result<()> {
+        let hostname = ServerName::try_from(hostname)
+            .context("Enter a DNS name or IP address for the TLS endpoint")?;
+        let certificates = parse_certificates(&self.chain)?;
+        let leaf = certificates
+            .first()
+            .context("Select a PEM certificate chain")?;
+        verify_server_name(&ParsedCertificate::try_from(leaf)?, &hostname)
+            .context("The certificate does not cover the TLS endpoint's DNS name or IP address")
+    }
+
+    #[must_use]
+    pub fn chain(&self) -> &[u8] {
+        &self.chain
+    }
+
+    #[must_use]
+    pub fn private_key(&self) -> &[u8] {
+        &self.key
+    }
+
+    #[must_use]
+    pub fn ca(&self) -> Option<&[u8]> {
+        self.ca.as_deref()
+    }
+}
+
+fn public_file(path: &Path, kind: &str) -> Result<Vec<u8>> {
+    let bytes = read_pem(path, kind)?;
+    // Treat a mistaken selection of a bundled key as sensitive and never forward it.
+    ensure!(
+        !bytes
+            .windows(b"PRIVATE KEY".len())
+            .any(|bytes| bytes == b"PRIVATE KEY"),
+        "Select a separate {kind} file without a private key"
+    );
+    Ok(bytes.to_vec())
+}
+
+fn read_pem(path: &Path, kind: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("Could not inspect the selected {kind} file"))?;
+    ensure!(metadata.is_file(), "Select a regular {kind} file");
+    let file =
+        File::open(path).with_context(|| format!("Could not open the selected {kind} file"))?;
+    ensure!(file.metadata()?.is_file(), "Select a regular {kind} file");
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_PEM_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= MAX_PEM_BYTES,
+        "The {kind} file must contain PEM data and be at most 256 KiB"
+    );
+    Ok(bytes)
+}
+
+fn parse_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    let certificates =
+        CertificateDer::pem_slice_iter(pem).collect::<std::result::Result<Vec<_>, _>>()?;
+    ensure!(
+        !certificates.is_empty(),
+        "The file does not contain a PEM certificate"
+    );
+    Ok(certificates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_matching_pem_and_rejects_mismatch_and_private_ca_input() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chain = dir.path().join("chain.pem");
+        let key = dir.path().join("key.pem");
+        let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        std::fs::write(&chain, pair.cert.pem())?;
+        std::fs::write(&key, pair.signing_key.serialize_pem())?;
+        let input = CertificateFiles::load(&chain, &key, None)?;
+        input.verify_hostname("localhost")?;
+        assert!(input.verify_hostname("another.example").is_err());
+        assert!(!input.chain().is_empty());
+        assert!(!input.private_key().is_empty());
+        assert!(!format!("{input:?}").contains("PEM"));
+        assert!(CertificateFiles::load(&chain, &key, Some(&key)).is_err());
+        std::fs::write(&key, other.signing_key.serialize_pem())?;
+        assert!(CertificateFiles::load(&chain, &key, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validates_a_leaf_and_intermediate_against_the_selected_ca() -> Result<()> {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+        let directory = tempfile::tempdir()?;
+        let mut root_params = CertificateParams::new(vec!["root.example".into()])?;
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root_key = KeyPair::generate()?;
+        let root_cert = root_params.self_signed(&root_key)?;
+        let root = Issuer::new(root_params, root_key);
+        let mut intermediate_params = CertificateParams::new(vec!["issuer.example".into()])?;
+        intermediate_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        let intermediate_key = KeyPair::generate()?;
+        let intermediate_cert = intermediate_params.signed_by(&intermediate_key, &root)?;
+        let intermediate = Issuer::new(intermediate_params, intermediate_key);
+        let leaf_key = KeyPair::generate()?;
+        let leaf = CertificateParams::new(vec!["cords.example".into()])?
+            .signed_by(&leaf_key, &intermediate)?;
+        let chain = directory.path().join("chain.pem");
+        let key = directory.path().join("key.pem");
+        let ca = directory.path().join("ca.pem");
+        std::fs::write(&chain, format!("{}{}", leaf.pem(), intermediate_cert.pem()))?;
+        std::fs::write(&key, leaf_key.serialize_pem())?;
+        std::fs::write(&ca, root_cert.pem())?;
+        CertificateFiles::load(&chain, &key, Some(&ca))?.verify_hostname("cords.example")?;
+        std::fs::write(&chain, leaf.pem())?;
+        assert!(CertificateFiles::load(&chain, &key, Some(&ca)).is_err());
+        Ok(())
+    }
+}

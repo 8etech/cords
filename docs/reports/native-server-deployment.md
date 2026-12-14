@@ -152,6 +152,15 @@ self-signed backend certificates. Physical ARM64 and Raspberry Pi OS
 acceptance, openSUSE ARM64 acceptance, and complete live coverage of all SSH
 and privilege modes remain pending. Production acceptance remains withheld.
 
+The administrator TLS file validator now checks bounded PEM inputs, key
+matching, DNS and IP SANs, and the selected CA chain before host changes.
+Two local unit tests cover a matching and mismatched key, rejection of
+private key material in a CA input, and a signed leaf and intermediate.
+The validator is available in the Rust core. Wizard selection, persistent
+installation of these files, and packaged functional acceptance for this
+mode remain open. The [wizard operator guide](../server-deployment.md)
+documents the already verified deployment paths.
+
 To reproduce the live direct HTTPS regression, create an isolated unclaimed
 Cords server with a generated self-signed certificate. Set
 `CORDS_DEPLOYMENT_HTTPS_FIXTURE` to a private directory containing its HTTPS

@@ -9,6 +9,9 @@ supported artifact layouts:
 Cords is still a development encrypted-messaging milestone, not a production-ready release. Read
 the [current limitations](../README.md#validation-boundary) before inviting users.
 
+For installation through the native desktop, use the [Create Server guide](server-deployment.md).
+It covers the wizard's supported hosts, required privileges, persistent state, HTTPS, and recovery.
+
 ## Contents
 
 - [Choose a deployment path](#choose-a-deployment-path)
@@ -25,8 +28,8 @@ the [current limitations](../README.md#validation-boundary) before inviting user
 
 | Path             | Best fit                                                            | You provide                                                                        |
 | ---------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| OCI image        | A Linux host where Docker or Podman already manages services        | Container engine, PostgreSQL, persistent volumes and an HTTPS reverse proxy        |
-| Unpacked tarball | A Linux or macOS host where Cords should run as a normal executable | PostgreSQL, service supervision, persistent directories and an HTTPS reverse proxy |
+| OCI image        | A Linux host where Docker or Podman already manages services        | Container engine, PostgreSQL, persistent volumes, and public HTTPS routing |
+| Unpacked tarball | A Linux or macOS host where Cords should run as a normal executable | PostgreSQL, service supervision, persistent directories, and public HTTPS routing |
 
 Both paths run the same `cords-server` binary and PostgreSQL migrations. There is intentionally no
 Windows server artifact.
@@ -36,7 +39,7 @@ Windows server artifact.
 Prepare the following:
 
 - A dedicated DNS name such as `cords.example.com` pointing to the host.
-- TCP ports 80 and 443 reachable by the HTTPS reverse proxy. Do not expose PostgreSQL publicly.
+- The public HTTPS port reachable by clients. An existing reverse proxy may also need ports 80 and 443 for certificate issuance. Keep PostgreSQL private.
 - PostgreSQL 17, matching the repository's supported deployment topology.
 - Durable storage for PostgreSQL and the Cords server data directory.
 - A current Cords image release or verified source tag from the canonical

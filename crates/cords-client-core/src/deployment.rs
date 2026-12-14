@@ -1,4 +1,5 @@
 //! Deployment operations shared by desktop and other frontends.
+pub mod certificate;
 pub mod docker;
 pub mod native;
 use crate::client::Client;
