@@ -38,6 +38,19 @@ impl CertificateFiles {
             .map(|path| public_file(path, "CA certificate"))
             .transpose()?;
         let certificates = parse_certificates(&chain).context("Read the PEM certificate chain")?;
+        let (leaf, intermediates) = certificates
+            .split_first()
+            .context("Select a PEM certificate chain")?;
+        let (_, leaf_certificate) = x509_parser::parse_x509_certificate(leaf)
+            .map_err(|_| anyhow::anyhow!("The first PEM certificate is invalid"))?;
+        ensure!(
+            leaf_certificate.validity().is_valid(),
+            "The server certificate is expired or not yet valid. Check the certificate and local clock."
+        );
+        for certificate in intermediates {
+            ParsedCertificate::try_from(certificate)
+                .context("The PEM chain contains an invalid intermediate certificate")?;
+        }
         let private_key = PrivateKeyDer::from_pem_slice(&key)
             .map_err(|_| anyhow::anyhow!("Select an unencrypted PEM private key"))?;
         let provider = Arc::new(ring::default_provider());
@@ -61,9 +74,6 @@ impl CertificateFiles {
                     .add(certificate)
                     .context("The CA certificate cannot be used as a trust anchor")?;
             }
-            let (leaf, intermediates) = certificates
-                .split_first()
-                .context("Select a PEM certificate chain")?;
             verify_server_cert_signed_by_trust_anchor(
                 &ParsedCertificate::try_from(leaf)?,
                 &roots,
@@ -168,6 +178,11 @@ mod tests {
         assert!(CertificateFiles::load(&chain, &key, Some(&key)).is_err());
         std::fs::write(&key, other.signing_key.serialize_pem())?;
         assert!(CertificateFiles::load(&chain, &key, None).is_err());
+        let mut expired = rcgen::CertificateParams::new(vec!["localhost".into()])?;
+        expired.not_after = rcgen::date_time_ymd(2000, 1, 1);
+        std::fs::write(&chain, expired.self_signed(&other.signing_key)?.pem())?;
+        let error = CertificateFiles::load(&chain, &key, None).unwrap_err();
+        assert!(error.to_string().contains("expired"));
         Ok(())
     }
 

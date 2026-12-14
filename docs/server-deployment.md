@@ -20,6 +20,13 @@ review lists the host packages and explains that PostgreSQL packages may
 initialize the distribution's default service. On the verified Tumbleweed
 snapshot, the plan also lists the deployment-specific SELinux changes.
 
+On Debian, operators who already manage PostgreSQL cluster defaults can use
+`create_main_cluster = false` in `/etc/postgresql-common/createcluster.conf`
+to avoid automatic creation of a default cluster during package installation.
+This setting is system-wide. The wizard leaves that policy under the
+operator's control and uses its own private cluster.
+[Debian pg_createcluster manual](https://manpages.debian.org/trixie/postgresql-common/pg_createcluster.1.en.html)
+
 | Target | Recorded verification |
 | --- | --- |
 | Ubuntu 24.04 AMD64, Docker | Live development fixture with existing and missing prerequisites |
