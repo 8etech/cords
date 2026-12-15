@@ -1,0 +1,76 @@
+name: Deployment development checks
+
+"on":
+  push:
+    branches: [codex/persistent-deployment-recovery]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qt-linux:
+    if: github.ref == 'refs/heads/codex/persistent-deployment-recovery'
+    runs-on: ubuntu-22.04
+    container:
+      image: ghcr.io/catthehacker/ubuntu:act-22.04
+    steps:
+      - name: Checkout the development revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${FORGEJO_REF}" = refs/heads/codex/persistent-deployment-recovery
+          git init .
+          git remote add origin "${FORGEJO_SERVER_URL}/${FORGEJO_REPOSITORY}.git"
+          git fetch --depth=1 origin "${FORGEJO_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${FORGEJO_SHA}"
+
+      - name: Build, test and package the Linux desktop
+        shell: bash
+        env:
+          CONTAINER_ENGINE: docker
+          CORDS_CONTAINER_TRANSFER: copy
+          CARGO_BUILD_JOBS: '4'
+        run: |
+          set -euo pipefail
+          docker version
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          CORDS_DIST_DIR=release bash build-scripts/linux-client-tar.sh
+          git rev-parse HEAD > release/source-revision.txt
+
+      - name: Verify the artifact uploader runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          if node -e 'process.exit(process.versions.node.split(".")[0] >= 20 ? 0 : 1)'; then
+            node --version
+            exit 0
+          fi
+          case "$(uname -m)" in
+            x86_64)
+              architecture=x64
+              checksum=e798599612f4bb71333a3397ab0d095fd62214e115aea45aa858a145fc72d67e ;;
+            aarch64)
+              architecture=arm64
+              checksum=aa881151bd0f9f154a0424dd60a72e9ce10672619121658c278a24327ef46831 ;;
+            *) echo 'Unsupported Node.js runner architecture' >&2; exit 1 ;;
+          esac
+          version=v24.13.0
+          name="node-${version}-linux-${architecture}"
+          work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cords-node.XXXXXX")"
+          curl --fail --silent --show-error --location "https://nodejs.org/dist/${version}/${name}.tar.xz" -o "$work/$name.tar.xz"
+          printf '%s  %s\n' "$checksum" "$work/$name.tar.xz" | sha256sum --check
+          tar -xJf "$work/$name.tar.xz" -C "$work"
+          "$work/$name/bin/node" --version
+          printf '%s\n' "$work/$name/bin" >> "$GITHUB_PATH"
+
+      - uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: deployment-development-linux
+          path: |
+            release/*.tar.gz
+            release/*.sha256
+            release/source-revision.txt
+          if-no-files-found: error
+          retention-days: 7
