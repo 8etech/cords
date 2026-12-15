@@ -1,5 +1,54 @@
 # Native server deployment implementation and acceptance
 
+## Persistent deployment recovery
+
+`38efec1313cce9c37a17746ffe4a6dfe1aa6c6c4` adds account-vault recovery of
+an installed backend awaiting frontend verification or owner enrollment.
+`93c0e2f10b54dcf4503b4eef56fc944b1591ffa8` normalizes the SSH-retrieved
+certificate before export or persistence so extra PEM blocks are discarded.
+`d8c2526efdebf57f66cf421013dcfd989ce7cfda` keeps the Nginx export buttons
+inside the dialog at the tested window size.
+The previously accepted Linux packages and development OCI digests remain
+recorded below. These revisions changed client code.
+
+| Windows AMD64 build | Source archive SHA-256 | Package ZIP SHA-256 |
+| --- | --- | --- |
+| `38efec1` | `b8a823c853b688f54442b30d88e9e1fd6c1420f8839fb37bb06b909d7f1160c9` | `6395c6261f7fe7a63716e0e1bcf53d0e73bcb481c2210594f37c937da46e2db0` |
+| `93c0e2f` | `b0322fb5a6ce00be80d24e1f8c6a6a432ce6fa1661f3199c1160a4251ec352b8` | `432824ee0c4859142dc12252fbe6505f8cdd8032d709bbc0fa84b494f426e229` |
+| `d8c2526` | `7ac9eb405e9aee27ba804161ee3f61a5aeb3c8538a68c63a1215a192a44f72bb` | `715fee82e96f224820a973dd7f445870b3be1265465d32c51ed753bcea04317a` |
+
+| Procedure | Current evidence |
+| --- | --- |
+| Vault recovery | The repository-local regression closes and reopens a vault, verifies the saved deployment ID, SSH target, public origin, routing settings, public certificate and edited proxy address, then checks that an unavailable HTTPS endpoint prevents enrollment. Dismissing the record persists across another reopen. |
+| Enrollment behavior | Resume makes a live HTTPS readiness request and checks the saved Cords signing identity before enrollment. Direct HTTPS and passthrough also check the public TLS key. An unclaimed server requires fresh verified SSH authentication to read its original bootstrap logs. The reader tries the authenticated account's permissions first. A claimed server that already belongs to the current account needs no SSH or sudo. Resume calls neither installer. |
+| Desktop workflow | All four Windows CTest targets passed on `93c0e2f`. The controller covers Create/Join entry points, the saved-recovery UI and the Nginx example and local export. The packaged Windows app also opened the recovery fixture, rejected its deliberately offline HTTPS endpoint, and retained the checkpoint. After a full desktop restart the next package reopened the same vault, restored an edited upstream address, and copied the regenerated Nginx configuration. Windows Create and Join entry points, switching to administrator TLS, and cancelling the certificate picker were exercised in the installed package. |
+| Security boundary | The vault checkpoint contains no SSH password, key passphrase, sudo password, private key or bootstrap code. The same-session installer can still use the transient bootstrap code already read over SSH. Local dismissal performs no remote action. |
+| Default Docker and live reverse proxy recovery | **BLOCKED** for packaged end-to-end acceptance. Retain the earlier jump-host SSH timeouts and the packaged default review. The jump host became reachable and its designated builder VM started, but the guest has no DHCP lease and SSH to `192.168.122.89:22` returns `No route to host`. The libvirt DHCP service recorded permission errors for its `default.hostsfile` and `default.addnhosts`. Shared host settings were left untouched. |
+| Operational reference inspection | **BLOCKED**. Strict SSH reports that no ED25519 host key is known for `192.168.86.41`. The operator needs to verify the expected ED25519 fingerprint from a trusted source and establish the corresponding trust record before inspection. Existing trust records and proxy settings were left untouched. |
+| Attachment continuation | The current working-tree Windows Qt composer suite passed, including cancellation preserving both origin and destination drafts. This is a local regression result. Packaged attachment evidence and pending procedures remain in the existing component report. |
+| Forgejo checks | Implementation pushed to `codex/persistent-deployment-recovery` on Pubcode. This topic-branch push does not trigger the existing checks workflow. Pubcode also reports no matching online `windows-latest` runner. |
+
+Live packaged recovery with both certificate modes, default Docker enrollment,
+fresh Linux packaging, packaged certificate drag-and-drop and the independent
+physical ARM64 procedures remain pending. The Debian `UnknownIssuer` notice
+remains an unresolved historical observation. The client’s scoped TLS transport
+and background profile scheduling were reviewed. No contemporaneous request
+trace identifies the failing connection, and certificate errors remain visible.
+Previously approval-gated procedures stay **BLOCKED**. Production acceptance
+remains withheld.
+
+Linux client-core, protocol and server unit suites passed 60 tests on
+`93c0e2f`. The Windows working-tree check passed 67 Rust unit tests, and the
+separate attachment composer fixture passed. Local sanitized evidence is
+under `D:/codex-build/cords-native-deployment-47456f7/`, including
+`screenshots/recovery-93c0e2f/saved-deployment.png` and
+`fixture-nginx-export-93c0e2f.conf`. On `d8c2526`, the QML and native
+controller tests passed again. The installed application restored the
+same edited upstream and displayed all export actions inside the dialog.
+See `screenshots/recovery-d8c2526/packaged-restored-nginx.jpeg`.
+Native save dialog submission remains unverified in packaged GUI automation.
+The controller verifies local export.
+
 ## Nginx assistance and frontend recovery
 
 Product revision `3fb80485e39bc8aa50ee9985d6bb54c9fd815137`, source archive

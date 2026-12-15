@@ -179,19 +179,35 @@ server {
 ## Recover a deployment
 
 Cancellation takes effect at an operation boundary. Use the retry action in
-the same review to reuse the project and its files. Once backend readiness is
-confirmed, the review offers **Retry endpoint verification**. This retries
-the public HTTPS and Cords identity checks, then enrolls the owner and opens
-the server. It runs no installation commands and needs no sudo password.
-Closing and reopening the wizard retains this checkpoint in the current
-unlocked desktop session. After a full desktop exit, inspect the original
-project, service state, port, and data before starting another installation.
-Keep the existing volume or state directories.
-After restoring the frontend, you can use **Join a Server** with the original
-origin. Verify the expected signing identity from the authenticated SSH session
-before trusting it. If the instance is still unclaimed, use the existing
-owner bootstrap flow and retrieve the one-time code from the original
-service's private logs. Keep the code out of support transcripts.
+the same review to reuse the project and its files. Once backend readiness
+and identity have been verified, Cords records the project in the current
+account's encrypted vault. From **Create a Server**, use **Resume deployment**
+for the original public origin, including after locking or restarting the
+desktop. The Nginx helper restores the saved routing mode, upstream
+address and port, certificate name, and public backend certificate.
+
+Choose **Verify endpoint and resume** after configuring the proxy or DNS.
+Cords checks live HTTPS readiness, then verifies the Cords signing identity
+against the saved SSH evidence. For direct HTTPS and passthrough it also
+checks the TLS public key. The terminating proxy presents its own trusted
+certificate. When the server is still unclaimed, authenticate to the saved
+SSH host so Cords can read the original service's bootstrap code. This read
+uses existing permissions first and requests sudo only if needed. The vault
+record holds public trust material and connection settings. SSH passwords,
+passphrases, sudo passwords, private keys and bootstrap codes are held only
+for the active operation or session.
+
+Recovery runs endpoint checks and, when needed, reads the existing service
+logs. If log retention removed the bootstrap code, an authorized server
+administrator can run the existing `cords-server ownership-bootstrap rotate`
+command on the original unclaimed instance and use the normal Join and owner
+claim flow after verifying its signing fingerprint.
+
+**Dismiss local record** removes the saved checkpoint from the vault
+while leaving the installed services and data in place. If installation was
+interrupted before Cords saved a verified readiness checkpoint, inspect the
+original project, service state, port and data before starting another
+installation.
 Investigate an unexpected SSH or Cords fingerprint change before proceeding.
 
 ## Artifact trust
