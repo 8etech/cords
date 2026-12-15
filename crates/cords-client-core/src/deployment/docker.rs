@@ -710,11 +710,7 @@ pub(super) async fn apply(
     )
     .await?;
     let (server_id, code) = bootstrap_from_logs(&logs)?;
-    Ok(super::ReadyBackend {
-        certificate,
-        server_id,
-        code,
-    })
+    super::ReadyBackend::new(&certificate, server_id, code)
 }
 
 pub(super) async fn write_config(

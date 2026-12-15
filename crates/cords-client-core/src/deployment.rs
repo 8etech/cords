@@ -490,9 +490,20 @@ enum Installer {
 }
 
 pub(super) struct ReadyBackend {
-    certificate: Zeroizing<Vec<u8>>,
+    certificate: Vec<u8>,
     server_id: String,
     code: Option<Zeroizing<String>>,
+}
+
+impl ReadyBackend {
+    fn new(certificate: &[u8], server_id: String, code: Option<Zeroizing<String>>) -> Result<Self> {
+        Ok(Self {
+            certificate: crate::client::server_tls::public_pem(certificate)
+                .context("Could not read the SSH-verified public backend certificate")?,
+            server_id,
+            code,
+        })
+    }
 }
 
 pub struct Plan {
@@ -1111,7 +1122,7 @@ mod tests {
     #[tokio::test]
     async fn saved_deployment_survives_reopen_but_must_recheck_the_live_endpoint()
     -> anyhow::Result<()> {
-        use super::{Client, Method, Recovery, SshEndpoint, Stage};
+        use super::{Client, Method, ReadyBackend, Recovery, SshEndpoint, Stage};
         let vault = tempfile::tempdir()?;
         let migrations =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
@@ -1119,10 +1130,23 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let origin = format!("https://{}", listener.local_addr()?);
         drop(listener);
-        let certificate = rcgen::generate_simple_self_signed(vec!["backend.example.org".into()])?
-            .cert
-            .pem()
-            .into_bytes();
+        let fixture = rcgen::generate_simple_self_signed(vec!["backend.example.org".into()])?;
+        let mixed_pem = format!(
+            "{}{}",
+            fixture.cert.pem(),
+            fixture.signing_key.serialize_pem()
+        );
+        let certificate = ReadyBackend::new(
+            mixed_pem.as_bytes(),
+            "verified signing identity".into(),
+            None,
+        )?
+        .certificate;
+        assert!(
+            !certificate
+                .windows("PRIVATE KEY".len())
+                .any(|part| part == b"PRIVATE KEY")
+        );
         let record = Recovery {
             id: uuid::Uuid::now_v7().simple().to_string(),
             method: Method::Docker,

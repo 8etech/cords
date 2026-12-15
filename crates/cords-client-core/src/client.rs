@@ -1,6 +1,6 @@
 //! Native client orchestration shared by the CLI and desktop frontends.
 mod attachment_transfer;
-mod server_tls;
+pub(crate) mod server_tls;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_crypto::{
     conversation::{ConversationCrypto, Processed},

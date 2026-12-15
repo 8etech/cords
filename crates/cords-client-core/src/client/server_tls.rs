@@ -189,7 +189,7 @@ fn encode_certificate(der: &[u8]) -> Vec<u8> {
     output
 }
 
-pub(super) fn public_pem(pem: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn public_pem(pem: &[u8]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     for certificate in CertificateDer::pem_slice_iter(pem) {
         output.extend(encode_certificate(certificate?.as_ref()));
