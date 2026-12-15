@@ -261,6 +261,8 @@ pub mod ffi {
         plan_id: String,
         plan_summary: String,
         plan_needs_password: bool,
+        backend_ready: bool,
+        backend_certificate_pem: String,
         stage: String,
         finished: bool,
     }

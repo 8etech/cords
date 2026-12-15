@@ -4,7 +4,6 @@ use super::{
     docker::{Registry, bootstrap_from_logs, resolve_image},
     privileged, run,
 };
-use crate::client::Client;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_protocol::ServerOrigin;
 use uuid::Uuid;
@@ -155,13 +154,13 @@ pub struct NativePlan {
     target: (String, u16, String),
     backend: Backend,
     access: Access,
-    origin: ServerOrigin,
+    pub(super) origin: ServerOrigin,
     port: u16,
     name: String,
     image: String,
     registry: Registry,
     architecture: &'static str,
-    options: Options,
+    pub(super) options: Options,
 }
 
 impl std::fmt::Debug for NativePlan {
@@ -271,14 +270,13 @@ impl NativePlan {
     /// # Errors
     /// Returns an error if confirmation, artifact verification, installation,
     /// readiness checks or owner enrollment fails.
-    pub async fn apply(
+    pub(super) async fn apply(
         &self,
         session: &DeploymentSession,
-        client: &mut Client,
         confirmation: &str,
         sudo: &str,
         mut stage: impl FnMut(Stage) -> Result<()>,
-    ) -> Result<String> {
+    ) -> Result<super::ReadyBackend> {
         let (host, port, user) = &self.target;
         ensure!(
             confirmation == self.id && session.target() == (host.as_str(), *port, user.as_str()),
@@ -430,17 +428,12 @@ trap - EXIT"#,
             "Could not retrieve the persistent Cords identity over SSH",
         )
         .await?;
-        let (server, code) = bootstrap_from_logs(&logs)?;
-        self.options
-            .verify_and_enroll(
-                client,
-                &self.origin,
-                &certificate,
-                &server,
-                code.as_deref().map(String::as_str),
-                stage,
-            )
-            .await
+        let (server_id, code) = bootstrap_from_logs(&logs)?;
+        Ok(super::ReadyBackend {
+            certificate,
+            server_id,
+            code,
+        })
     }
 }
 

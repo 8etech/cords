@@ -1246,6 +1246,8 @@ impl Worker {
                 self.view.deployment.plan_id.clear();
                 self.view.deployment.plan_summary.clear();
                 self.view.deployment.stage.clear();
+                self.view.deployment.backend_ready = false;
+                self.view.deployment.backend_certificate_pem.clear();
                 self.view.deployment.finished = false;
                 let session = self
                     .deployment_session
@@ -1282,7 +1284,7 @@ impl Worker {
                     .context("Test the SSH connection first")?;
                 let plan = self
                     .deployment_plan
-                    .as_ref()
+                    .as_mut()
                     .context("Review the installation plan first")?;
                 let output = self.output.clone();
                 let view = &mut self.view;
@@ -1292,10 +1294,14 @@ impl Worker {
                     if let Ok(mut slot) = output.lock() { *slot = Some(view.clone()); }
                     Ok(())
                 })).await;
+                view.deployment.backend_ready = plan.backend_ready();
+                view.deployment.backend_certificate_pem =
+                    plan.backend_certificate_pem().unwrap_or_default().to_owned();
+                view.deployment.plan_needs_password = plan.needs_password();
                 if let Ok(identity) = &result {
                     self.view.deployment.plan_summary.clone_from(identity);
                     self.view.deployment.finished = true;
-                    self.view.deployment.stage = "Server created and opened".into();
+                    self.view.deployment.stage = "Owner enrolled. Server added to the sidebar and opened.".into();
                     self.view.deployment.plan_id.clear();
                     self.deployment_plan = None;
                     self.deployment_session = None;

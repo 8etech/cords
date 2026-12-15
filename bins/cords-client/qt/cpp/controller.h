@@ -117,6 +117,9 @@ public:
     Q_INVOKABLE void saveProfileName(QString name, QStringList heads);
     Q_INVOKABLE void savePreferences(QVariantMap preferences);
     Q_INVOKABLE void copy(QString text);
+    Q_INVOKABLE QString nginxExample(QUrl origin, QString backend, int port,
+                                     int mode, QString tlsName) const;
+    Q_INVOKABLE bool saveDeploymentText(QUrl destination, QString text) const;
     Q_INVOKABLE QString newId() const;
     Q_INVOKABLE void recordActivity();
     void poll();

@@ -326,6 +326,7 @@ pub enum Stage {
     WriteConfiguration,
     StartServices,
     VerifyReadiness,
+    VerifyEndpoint,
     EnrollOwner,
 }
 
@@ -337,16 +338,30 @@ impl Stage {
             Self::Prerequisites => "Preparing host prerequisites",
             Self::WriteConfiguration => "Writing private deployment configuration",
             Self::StartServices => "Starting PostgreSQL and Cords",
-            Self::VerifyReadiness => "Verifying HTTPS and Cords server identity",
-            Self::EnrollOwner => "Enrolling this account as server owner",
+            Self::VerifyReadiness => "Installation complete. Checking backend HTTPS readiness.",
+            Self::VerifyEndpoint => "Backend ready. Verifying the client-facing HTTPS endpoint.",
+            Self::EnrollOwner => {
+                "Client-facing HTTPS verified. Enrolling this account as server owner."
+            }
         }
     }
 }
 
 #[derive(Debug)]
-pub enum Plan {
+enum Installer {
     Docker(docker::DockerPlan),
     Native(native::NativePlan),
+}
+
+pub(super) struct ReadyBackend {
+    certificate: Zeroizing<Vec<u8>>,
+    server_id: String,
+    code: Option<Zeroizing<String>>,
+}
+
+pub struct Plan {
+    installer: Installer,
+    ready: Option<ReadyBackend>,
 }
 
 impl Plan {
@@ -363,42 +378,57 @@ impl Plan {
         image: &str,
         options: Options,
     ) -> Result<Self> {
-        match method {
+        let installer = match method {
             Method::Docker => {
                 docker::DockerPlan::new(session, inventory, name, origin, image, options)
                     .await
-                    .map(Self::Docker)
+                    .map(Installer::Docker)
             }
             Method::Native => {
                 native::NativePlan::new(session, inventory, name, origin, image, options)
                     .await
-                    .map(Self::Native)
+                    .map(Installer::Native)
             }
-        }
+        }?;
+        Ok(Self {
+            installer,
+            ready: None,
+        })
     }
 
     #[must_use]
     pub fn id(&self) -> &str {
-        match self {
-            Self::Docker(plan) => plan.id(),
-            Self::Native(plan) => plan.id(),
+        match &self.installer {
+            Installer::Docker(plan) => plan.id(),
+            Installer::Native(plan) => plan.id(),
         }
     }
 
     #[must_use]
     pub fn needs_password(&self) -> bool {
-        match self {
-            Self::Docker(plan) => plan.needs_password(),
-            Self::Native(plan) => plan.needs_password(),
-        }
+        self.ready.is_none()
+            && match &self.installer {
+                Installer::Docker(plan) => plan.needs_password(),
+                Installer::Native(plan) => plan.needs_password(),
+            }
     }
 
     #[must_use]
     pub fn summary(&self) -> String {
-        match self {
-            Self::Docker(plan) => plan.summary(),
-            Self::Native(plan) => plan.summary(),
+        match &self.installer {
+            Installer::Docker(plan) => plan.summary(),
+            Installer::Native(plan) => plan.summary(),
         }
+    }
+
+    #[must_use]
+    pub fn backend_ready(&self) -> bool {
+        self.ready.is_some()
+    }
+
+    #[must_use]
+    pub fn backend_certificate_pem(&self) -> Option<&str> {
+        std::str::from_utf8(&self.ready.as_ref()?.certificate).ok()
     }
 
     /// Execute the approved plan using the backend chosen during review.
@@ -406,19 +436,46 @@ impl Plan {
     /// # Errors
     /// Returns an error if confirmation or any deployment stage fails.
     pub async fn apply(
-        &self,
+        &mut self,
         session: &DeploymentSession,
         client: &mut Client,
         confirmation: &str,
         sudo: &str,
-        stage: impl FnMut(Stage) -> Result<()>,
+        mut stage: impl FnMut(Stage) -> Result<()>,
     ) -> Result<String> {
-        match self {
-            Self::Docker(plan) => {
-                docker::apply(session, client, plan, confirmation, sudo, stage).await
-            }
-            Self::Native(plan) => plan.apply(session, client, confirmation, sudo, stage).await,
+        ensure!(
+            confirmation == self.id(),
+            "Review and confirm this installation first"
+        );
+        if self.ready.is_none() {
+            self.ready = Some(match &self.installer {
+                Installer::Docker(plan) => {
+                    docker::apply(session, plan, confirmation, sudo, &mut stage).await?
+                }
+                Installer::Native(plan) => {
+                    plan.apply(session, confirmation, sudo, &mut stage).await?
+                }
+            });
         }
+        let ready = self
+            .ready
+            .as_ref()
+            .context("Backend readiness is unavailable")?;
+        let (options, origin) = match &self.installer {
+            Installer::Docker(plan) => (&plan.options, &plan.origin),
+            Installer::Native(plan) => (&plan.options, &plan.origin),
+        };
+        stage(Stage::VerifyEndpoint)?;
+        options
+            .verify_and_enroll(
+                client,
+                origin,
+                &ready.certificate,
+                &ready.server_id,
+                ready.code.as_deref().map(String::as_str),
+                stage,
+            )
+            .await
     }
 }
 

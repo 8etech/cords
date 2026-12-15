@@ -87,6 +87,27 @@ private slots:
         QTRY_VERIFY(join->property("opened").toBool());
         QVERIFY(capture("join-server"));
     }
+    void nginxExampleKeepsFrontendAndUpstreamIdentitySeparate() {
+        QTemporaryDir state;
+        QVERIFY(state.isValid());
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        const QUrl origin("https://cords.example.org");
+        const auto config = controller.nginxExample(origin, "192.0.2.10", 4848, 1, "backend.example.org");
+        QVERIFY(config.contains("server_name cords.example.org;"));
+        QVERIFY(config.contains("proxy_ssl_name backend.example.org;"));
+        QVERIFY(config.contains("proxy_ssl_verify on;"));
+        QVERIFY(config.contains("proxy_pass https://192.0.2.10:4848;"));
+        QVERIFY(config.contains("proxy_set_header Upgrade $http_upgrade;"));
+        QVERIFY(controller.nginxExample(origin, "backend;include other", 4848, 1, "backend.example.org").isEmpty());
+        QVERIFY(controller.nginxExample(origin, "192.0.2.10", 4848, 1, "").isEmpty());
+        QVERIFY(controller.nginxExample(origin, "2001:db8::10", 4848, 2, "").contains("proxy_pass [2001:db8::10]:4848;"));
+        QVERIFY(controller.nginxExample(origin, "192.0.2.10", 4848, 0, "").isEmpty());
+        const auto destination = QUrl::fromLocalFile(state.filePath("cords.conf"));
+        QVERIFY(controller.saveDeploymentText(destination, config));
+        QFile saved(destination.toLocalFile());
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), config.toUtf8());
+    }
     void liveServerDeploymentWorkflow() {
         const auto fixturePath = qEnvironmentVariable("CORDS_QT_DEPLOYMENT_FIXTURE");
         if (fixturePath.isEmpty()) QSKIP("Explicit disposable deployment fixture not selected");

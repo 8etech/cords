@@ -65,7 +65,7 @@ option(CORDS_ALLOW_SOURCE_MIGRATIONS "Allow a development executable to read rep
 if(CORDS_ALLOW_SOURCE_MIGRATIONS)
     target_compile_definitions(Cords PRIVATE CORDS_SOURCE_MIGRATIONS="${CORDS_ROOT}/migrations/sqlite")
 endif()
-target_link_libraries(Cords PRIVATE cords-bridge Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent)
+target_link_libraries(Cords PRIVATE cords-bridge Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent)
 if(MSVC)
     target_compile_options(Cords PRIVATE /W4 /utf-8 /permissive-)
     target_link_libraries(Cords PRIVATE advapi32 bcrypt crypt32 dbghelp kernel32 ncrypt ntdll ole32 oleaut32 secur32 shell32 user32 userenv ws2_32 runtimeobject wtsapi32)
@@ -140,7 +140,7 @@ set_tests_properties(native-media PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscr
 
 qt_add_executable(CordsControllerTests tests/tst_controller.cpp cpp/jxlimage.cpp cpp/jxlimage.h cpp/controller.cpp cpp/controller.h cpp/rows.h cpp/rowfilter.h cpp/platformevents.cpp cpp/platformevents.h)
 target_include_directories(CordsControllerTests PRIVATE "${CORDS_CARGO_TARGET}/cxxbridge" "${CMAKE_CURRENT_SOURCE_DIR}/cpp")
-target_link_libraries(CordsControllerTests PRIVATE ${CORDS_NATIVE_LIBRARIES} Qt6::Test Qt6::Network)
+target_link_libraries(CordsControllerTests PRIVATE ${CORDS_NATIVE_LIBRARIES} Qt6::Test)
 target_compile_definitions(CordsControllerTests PRIVATE CORDS_QML_DIR="${CORDS_TEST_QML_DIR}" CORDS_TEST_IMAGE="${CORDS_TEST_SOURCE_ROOT}/crates/cords-avatar-codec/tests/fixtures/looping-a.jxl" CORDS_TEST_OUTPUT="${CORDS_TEST_OUTPUT_DIR}" CORDS_TEST_MIGRATIONS="${CORDS_TEST_SOURCE_ROOT}/migrations/sqlite")
 if(MSVC)
     target_compile_options(CordsControllerTests PRIVATE /utf-8)

@@ -1082,6 +1082,10 @@ Item {
         readonly property bool reviewing: reviewRequested && (!!preflight.planId || !!preflight.finished)
         closePolicy: shell.desktop.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
         onAboutToShow: {
+            if (preflight.backendReady && !preflight.finished) {
+                reviewRequested = true;
+                return;
+            }
             requested = false;
             reviewRequested = false;
             cancelRequested = false;
@@ -1100,7 +1104,7 @@ Item {
         onClosed: {
             sshSecret.clear();
             installSudoPassword.clear();
-            if (!shell.desktop.busy)
+            if (!shell.desktop.busy && (!preflight.backendReady || preflight.finished))
                 shell.desktop.closeDeploymentPreflight();
         }
         FileDialog {
@@ -1319,7 +1323,10 @@ Item {
                             deploymentImage.text, nativeMethod.checked,
                             deploymentRouting.currentIndex === 0 ? 0 : Number(backendHttpsPort.text),
                             deploymentRouting.currentIndex === 1,
-                            certificateMode.currentIndex === 0 ? certificateNames.text : "",
+                            certificateMode.currentIndex === 0
+                                ? [certificateNames.text, deploymentRouting.currentIndex === 1 ? certificateUpstream.text : ""]
+                                    .filter(name => name.trim().length > 0).join(",")
+                                : "",
                             certificateMode.currentIndex === 0 ? certificateOrganization.text : "",
                             certificateMode.currentIndex === 1 ? certificateChain.file : "",
                             certificateMode.currentIndex === 1 ? certificateKey.file : "",
@@ -1395,8 +1402,9 @@ Item {
                     CordsField {
                         id: certificateUpstream
                         Layout.fillWidth: true
-                        visible: certificateMode.currentIndex === 1 && deploymentRouting.currentIndex === 1
+                        visible: deploymentRouting.currentIndex === 1
                         placeholderText: "Certificate DNS name or IP used by the proxy"
+                        help: "Use a DNS name for Nginx verification, even when Nginx connects to a private IP address."
                     }
                     CordsField {
                         id: certificateNames
@@ -1410,6 +1418,11 @@ Item {
                         visible: certificateMode.currentIndex === 0
                         Layout.fillWidth: true
                         placeholderText: "Certificate organization (optional)"
+                    }
+                    CordsButton {
+                        visible: deploymentRouting.currentIndex !== 0
+                        text: "Nginx configuration example"
+                        onClicked: nginxHelper.open()
                     }
                 }
                 }
@@ -1447,13 +1460,29 @@ Item {
                         visible: !!createServer.preflight.planId && !shell.desktop.busy
                         enabled: !createServer.preflight.planNeedsPassword || installSudoPassword.text.length > 0
                         objectName: "confirmDeploymentInstallation"
-                        text: createServer.preflight.stage ? "Confirm and retry this installation" : "Confirm and install on host"
+                        text: createServer.preflight.backendReady ? "Retry endpoint verification"
+                              : createServer.preflight.stage ? "Confirm and retry this installation" : "Confirm and install on host"
                         primary: true
                         onClicked: {
                             createServer.cancelRequested = false;
                             shell.desktop.applyDeployment(createServer.preflight.planId, installSudoPassword.text);
                             installSudoPassword.clear();
                         }
+                    }
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        visible: createServer.preflight.backendReady && !createServer.preflight.finished && !shell.desktop.busy
+                        text: "The backend is installed and ready. Check the client-facing HTTPS endpoint and DNS, then retry verification to enroll the owner."
+                    }
+                    CordsButton {
+                        visible: deploymentRouting.currentIndex !== 0 && !createServer.preflight.finished && !shell.desktop.busy
+                        text: "Nginx configuration example"
+                        onClicked: nginxHelper.open()
+                    }
+                    CordsButton {
+                        visible: !createServer.preflight.stage && !shell.desktop.busy
+                        text: "Back to configuration"
+                        onClicked: createServer.reviewRequested = false
                     }
                     CordsButton {
                         text: "Stop after current operation"
@@ -1470,6 +1499,88 @@ Item {
                     text: createServer.preflight.finished ? "Done" : "Close"
                     onClicked: createServer.close()
                 }
+            }
+        }
+    }
+    CordsDialog {
+        id: nginxHelper
+        title: "Nginx configuration example"
+        property string saveError: ""
+        readonly property string example: shell.desktop.nginxExample(
+            deploymentOrigin.text, nginxBackend.text || sshHost.text, Number(backendHttpsPort.text),
+            deploymentRouting.currentIndex, certificateUpstream.text)
+        onOpened: saveError = ""
+        FileDialog {
+            id: saveNginx
+            title: "Save Nginx configuration example"
+            fileMode: FileDialog.SaveFile
+            defaultSuffix: "conf"
+            nameFilters: ["Nginx configuration (*.conf)"]
+            onAccepted: nginxHelper.saveError = shell.desktop.saveDeploymentText(selectedFile, nginxHelper.example)
+                ? "" : "Could not save the configuration example."
+        }
+        FileDialog {
+            id: saveBackendCertificate
+            title: "Save the public backend certificate"
+            fileMode: FileDialog.SaveFile
+            defaultSuffix: "pem"
+            nameFilters: ["PEM certificate (*.pem)"]
+            onAccepted: nginxHelper.saveError = shell.desktop.saveDeploymentText(
+                selectedFile, createServer.preflight.backendCertificatePem || "")
+                ? "" : "Could not save the public backend certificate."
+        }
+        ColumnLayout {
+            width: parent.width
+            CordsLabel {
+                Layout.fillWidth: true
+                text: "This example uses the public origin, routing mode, and backend port from Create a Server."
+            }
+            CordsField {
+                id: nginxBackend
+                Layout.fillWidth: true
+                placeholderText: "Backend hostname or private IP address"
+                help: "Leave blank to use the SSH host. Enter the address reachable from Nginx."
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                text: deploymentRouting.currentIndex === 1
+                    ? "Set frontend certificate paths and mount the backend CA or the generated public certificate in Nginx. Validate the configuration before reloading."
+                    : "Place the example in the Nginx stream context. For a shared listener, merge the backend into its existing SNI routing."
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: !nginxHelper.example
+                text: "Enter a public HTTPS hostname and a valid backend address. HTTPS upstream mode also needs the backend certificate DNS name."
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 220
+                visible: !!nginxHelper.example
+                TextArea {
+                    text: nginxHelper.example
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: TextEdit.NoWrap
+                }
+            }
+            CordsLabel { visible: !!nginxHelper.saveError; text: nginxHelper.saveError }
+            RowLayout {
+                CordsButton {
+                    text: "Copy configuration"
+                    enabled: !!nginxHelper.example
+                    onClicked: shell.desktop.copy(nginxHelper.example)
+                }
+                CordsButton {
+                    text: "Save example"
+                    enabled: !!nginxHelper.example
+                    onClicked: saveNginx.open()
+                }
+                CordsButton {
+                    text: "Save backend certificate"
+                    visible: deploymentRouting.currentIndex === 1 && !!createServer.preflight.backendCertificatePem
+                    onClicked: saveBackendCertificate.open()
+                }
+                CordsButton { text: "Close"; onClicked: nginxHelper.close() }
             }
         }
     }

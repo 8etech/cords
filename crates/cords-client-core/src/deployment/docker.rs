@@ -1,6 +1,5 @@
 //! Compose deployment using the repository's PostgreSQL and Cords OCI topology.
 use super::{Access, DeploymentSession, HostInventory, Options, Stage, privileged, run};
-use crate::client::Client;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_protocol::{ServerOrigin, messaging::encode};
 use serde_json::{Value, json};
@@ -186,7 +185,7 @@ pub struct DockerPlan {
     id: String,
     project: String,
     target: (String, u16, String),
-    origin: ServerOrigin,
+    pub(super) origin: ServerOrigin,
     image: String,
     image_key: String,
     development_image: bool,
@@ -197,7 +196,7 @@ pub struct DockerPlan {
     access: Access,
     install: Prerequisites,
     compose: Zeroizing<String>,
-    options: Options,
+    pub(super) options: Options,
     server_config: Option<String>,
 }
 
@@ -593,14 +592,13 @@ fn render_compose(
 ///
 /// # Errors
 /// Returns an error if confirmation, prerequisites, SSH execution or ownership enrollment fails.
-pub async fn apply(
+pub(super) async fn apply(
     session: &DeploymentSession,
-    client: &mut Client,
     plan: &DockerPlan,
     confirmation: &str,
     sudo: &str,
     mut stage: impl FnMut(Stage) -> Result<()>,
-) -> Result<String> {
+) -> Result<super::ReadyBackend> {
     plan.authorize(session.target(), confirmation, sudo)?;
     let directory = format!("$HOME/.local/share/cords-deployments/{}", plan.project);
     let image = &plan.image;
@@ -712,16 +710,11 @@ pub async fn apply(
     )
     .await?;
     let (server_id, code) = bootstrap_from_logs(&logs)?;
-    plan.options
-        .verify_and_enroll(
-            client,
-            &plan.origin,
-            &certificate,
-            &server_id,
-            code.as_deref().map(String::as_str),
-            stage,
-        )
-        .await
+    Ok(super::ReadyBackend {
+        certificate,
+        server_id,
+        code,
+    })
 }
 
 pub(super) async fn write_config(

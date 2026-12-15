@@ -1,6 +1,9 @@
 #include "controller.h"
 #include <QClipboard>
 #include <QGuiApplication>
+#include <QHostAddress>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <QUuid>
 #include <limits>
 #include <stdexcept>
@@ -86,6 +89,8 @@ void Controller::apply(const cords::Snapshot &s) {
             {"dockerAccess", s.deployment.docker_access}, {"passwordlessSudo", s.deployment.passwordless_sudo},
             {"sudoVerified", s.deployment.sudo_verified}, {"planId", qs(s.deployment.plan_id)},
             {"planSummary", qs(s.deployment.plan_summary)}, {"planNeedsPassword", s.deployment.plan_needs_password},
+            {"backendReady", s.deployment.backend_ready},
+            {"backendCertificatePem", qs(s.deployment.backend_certificate_pem)},
             {"stage", qs(s.deployment.stage)}, {"finished", s.deployment.finished}}},
         {"canCreate", s.can_create}, {"canApprove", s.can_approve}, {"requestsLoaded", s.requests_loaded}, {"canRoles", s.can_roles}, {"canCreateRoles", s.can_create_roles}, {"canAssign", s.can_assign},
         {"canAudit", s.can_audit}, {"revoked", s.revoked}, {"burned", s.burned}, {"revision", QVariant::fromValue(s.revision)},
@@ -226,6 +231,78 @@ void Controller::savePreferences(QVariantMap p) {
         p["disableAnimations"].toBool(), p["showMembers"].toBool(), p["autoLockMinutes"].toUInt(), p["genericize"].toBool(), p["hideName"].toBool(), p["lockOnSuspend"].toBool(), p["lockOnOsLock"].toBool(), p["notifications"].toBool(), p["notificationPreviews"].toBool(), p["doNotDisturb"].toBool()}); });
 }
 void Controller::copy(QString text) { QGuiApplication::clipboard()->setText(text); }
+
+QString Controller::nginxExample(QUrl origin, QString backend, int port, int mode, QString tlsName) const {
+    const auto dnsName = [](const QString &name) {
+        static const QRegularExpression dns(
+            R"(\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\z)");
+        return name.size() <= 253 && dns.match(name).hasMatch();
+    };
+    const auto frontend = origin.host();
+    const int publicPort = origin.port(443);
+    if (!origin.isValid() || origin.scheme() != "https" || !dnsName(frontend)
+        || !origin.userInfo().isEmpty() || origin.hasQuery() || origin.hasFragment()
+        || (!origin.path().isEmpty() && origin.path() != "/")
+        || publicPort <= 0 || port <= 0 || port > 65535) return {};
+    backend = backend.trimmed();
+    const QHostAddress address(backend);
+    if (address.protocol() == QAbstractSocket::IPv6Protocol && address.scopeId().isEmpty()) {
+        backend = "[" + address.toString() + "]";
+    } else if (!dnsName(backend)) {
+        return {};
+    }
+    const auto upstream = backend + ":" + QString::number(port);
+    if (mode == 2) return QString::fromLatin1(R"(# Place in the stream context. Use a dedicated listener or merge
+# this upstream into your existing SNI routing for %1.
+server {
+    listen %2;
+    proxy_pass %3;
+}
+)").arg(frontend, QString::number(publicPort), upstream);
+
+    tlsName = tlsName.trimmed();
+    if (mode != 1 || !dnsName(tlsName) || !QHostAddress(tlsName).isNull()) return {};
+    return QString::fromLatin1(R"(# Include inside the http context. Set certificate paths inside Nginx.
+server {
+    listen %2 ssl;
+    server_name %1;
+    ssl_protocols TLSv1.3;
+    ssl_certificate /etc/nginx/tls/frontend-chain.pem;
+    ssl_certificate_key /etc/nginx/tls/frontend-key.pem;
+
+    proxy_ssl_verify on;
+    proxy_ssl_verify_depth 4;
+    proxy_ssl_trusted_certificate /etc/nginx/tls/cords-backend-trust.pem;
+    proxy_ssl_protocols TLSv1.3;
+    proxy_ssl_server_name on;
+    proxy_ssl_name %4;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    client_max_body_size 8m;
+    proxy_request_buffering off;
+
+    location / {
+        proxy_pass https://%3;
+    }
+    location = /api/v1/events {
+        proxy_pass https://%3;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection upgrade;
+        proxy_read_timeout 300s;
+    }
+}
+)").arg(frontend, QString::number(publicPort), upstream, tlsName);
+}
+
+bool Controller::saveDeploymentText(QUrl destination, QString text) const {
+    if (!destination.isLocalFile() || text.isEmpty()) return false;
+    QSaveFile output(destination.toLocalFile());
+    const auto bytes = text.toUtf8();
+    return output.open(QIODevice::WriteOnly) && output.write(bytes) == bytes.size() && output.commit();
+}
 QString Controller::newId() const { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
 void Controller::recordActivity() { m_desktop->activity(); }
 
