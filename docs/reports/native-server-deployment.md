@@ -1,5 +1,50 @@
 # Native server deployment implementation and acceptance
 
+## Nginx assistance and frontend recovery
+
+Product revision `3fb80485e39bc8aa50ee9985d6bb54c9fd815137`, source archive
+SHA-256 `cf6f8329524d940a59b1fdf61400a2adfc9f35728204f81751553cbe680800fd`.
+Windows AMD64 package `cords-3fb8048-windows-amd64-dev.zip`, SHA-256
+`0b7097135875ea9c85822b9e051155c24545bed064c34348cb92edd5d7014172`.
+Follow-up revision `4a8a73b8e3c7324ad7109e89eb1a7794ccae61d2` guards
+initial dialog state and verifies reopening the recovery dialog. Its source
+archive SHA-256 is
+`64859271e337a864d49c4f31c016637423689955ff3856b77e5e574c3b6ee4aa`.
+The Windows AMD64 package `cords-4a8a73b-windows-amd64-dev.zip` has SHA-256
+`d9f52d2a79f1eeb3bff45a8d8171d39ae4a802ff7000c4bbb75659b5520172c7`.
+The targeted Windows controller tests passed on this follow-up. The synthetic
+recovery screenshot is in `screenshots/nginx-4a8a73b-readable/retry-endpoint-verification.png`
+under the local development artifacts directory.
+
+The earlier `171bb2f` development packages and signed OCI digests below
+remain the reference artifacts for the prior accepted deployment runs.
+The proxy helper and recovery changed client code. No new OCI images were
+published for this revision while the development registry was unreachable.
+
+| Check | Result |
+| --- | --- |
+| Default Docker deployment | **BLOCKED** for packaged end-to-end completion. SSH to the authorized disposable infrastructure jump host `192.168.86.54:22` timed out again. The earlier packaged review evidence is retained. |
+| Administrator-provided certificates and native installation | Accepted on packaged `171bb2f` for Ubuntu AMD64 Docker and Debian 13 AMD64 native. Deployment was unavailable for a rerun on `3fb8048`. |
+| Direct HTTPS | Packaged `171bb2f` evidence retained, including the private CA, signed Cords identity checks and restart persistence. |
+| Nginx terminating proxy example | **PASS**, local synthetic Nginx 1.28.3. The template sent TLS 1.3 upstream with independent frontend trust, passed a WebSocket upgrade and a 262,160-byte POST with byte comparison, and refused an incorrect backend name with HTTP 502. Separate runs trusted a CA-issued backend and a self-signed backend. |
+| Nginx passthrough example | **PASS**, local synthetic Nginx stream test. Verified HTTPS through the TCP listener and compared the served certificate fingerprint with the backend certificate. |
+| Frontend recovery | The wizard retains the verified backend certificate, signing identity and enrollment material in the unlocked session. Retry skips SSH installation, uses no sudo password and independently verifies the frontend and signing identity. Packaged live recovery, persistence across a full app restart and durable resumption after locking remain pending. |
+| Certificate interface | Earlier packaged picker, cancellation, incorrect key and correction checks retained. Packaged drag-and-drop, mode switching, maintenance and full proxy deployment remain pending. |
+| Desktop platform | Windows AMD64 development package built with Qt 6.10.3. All four local CTest targets passed. Windows live deployment and a fresh Linux package remain pending. |
+| Physical ARM64 and distribution coverage | Prior emulated Debian ARM64, Debian AMD64 and openSUSE AMD64 evidence retained. Physical Raspberry Pi OS, other physical ARM64, openSUSE ARM64, Debian Docker prerequisites, Compose-only and remaining privilege modes stay pending. |
+| Overall milestone | Production acceptance remains withheld. Previously approval-gated procedures remain **BLOCKED**. |
+
+SSH to the operational Nginx reference host `192.168.86.41` reached
+host-key verification and stopped there. No operational configuration,
+certificate or private key was inspected or copied. The local proxy tests
+used synthetic keys and distinct frontend and backend certificate chains.
+Linux client-core, protocol and server unit suites passed 59 tests.
+The earlier Debian post-enrollment `UnknownIssuer` notice remains unresolved.
+Code review confirmed that owner enrollment uses the inspected CA transport,
+persists the scoped CA, and then installs the origin transport before claiming
+ownership. Available evidence does not identify the request that produced the
+notice. A live trace on an authorized disposable server is still needed.
+
 ## Packaged administrator TLS development candidate
 
 Source revision `171bb2fdbaf41750cead11d839f2ab2d7ceb80ea`, with source archive

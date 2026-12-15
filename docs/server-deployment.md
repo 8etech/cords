@@ -101,12 +101,97 @@ session. For direct HTTPS and TLS passthrough it also matches the endpoint's
 TLS public key to the backend certificate. A terminating proxy has a
 separately validated public certificate.
 
+### Existing Docker-hosted Nginx
+
+In **Advanced**, choose the HTTPS upstream or TLS passthrough mode. Open
+**Nginx configuration example**, fill in the backend address as seen from the
+Nginx container, then copy the preview or save it locally. The public hostname
+and port come from the HTTPS origin. The upstream port comes from the
+deployment review. Verify that the Nginx container can route to the private
+backend address even if public and internal DNS return different addresses.
+
+For HTTPS upstream mode, use a DNS SAN on the backend certificate for
+`proxy_ssl_name`. The upstream connection can use a private IP. The wizard
+can add this DNS SAN when it generates the backend certificate. After the
+backend is ready, export its public certificate from the helper if it is
+self-signed. For a CA-issued backend certificate, mount the applicable CA
+bundle in Nginx. Mount the selected trust file read-only and set
+`proxy_ssl_trusted_certificate` to its path **inside** the container. Keep
+the frontend certificate and its key on Nginx. No frontend wildcard key is
+needed on the Cords host.
+
+Include the terminating example in the Nginx `http` context. It forwards
+ordinary requests and encrypted attachment chunks over verified HTTPS and
+forwards WebSocket upgrades on `/api/v1/events`. For passthrough, use the
+`stream` context and a dedicated TCP listener, or merge the Cords backend
+into an existing SNI routing configuration. Only one listener can own a
+given address and port. In passthrough mode Cords serves a certificate for
+the public name.
+
+Adjust the example to your existing listener and mounted paths. From the
+proxy administrator's console, validate it with `docker exec <nginx-container>
+nginx -t` before reloading it with `docker exec <nginx-container> nginx -s reload`.
+The wizard only writes examples to a local path selected by the operator.
+
+The terminating example uses this upstream pattern inside the public
+`server` block. The frontend `listen … ssl` and certificate directives
+remain part of that block.
+
+```nginx
+proxy_ssl_protocols TLSv1.3;
+proxy_ssl_verify on;
+proxy_ssl_verify_depth 4;
+proxy_ssl_server_name on;
+proxy_ssl_name backend.example.org;
+proxy_ssl_trusted_certificate /etc/nginx/tls/cords-backend-trust.pem;
+proxy_http_version 1.1;
+client_max_body_size 8m;
+proxy_request_buffering off;
+
+location / {
+    proxy_pass https://192.0.2.10:4848;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+}
+location = /api/v1/events {
+    proxy_pass https://192.0.2.10:4848;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection upgrade;
+    proxy_read_timeout 300s;
+}
+```
+
+A dedicated passthrough listener can use the following inside `stream`.
+
+```nginx
+server {
+    listen 443;
+    proxy_pass 192.0.2.10:4848;
+}
+```
+
+[Nginx HTTPS upstream settings](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_verify) ·
+[WebSocket proxying](https://nginx.org/en/docs/http/websocket.html) ·
+[Stream proxying](https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html)
+
 ## Recover a deployment
 
 Cancellation takes effect at an operation boundary. Use the retry action in
-the same review to reuse the project and its files. If the dialog was closed,
-inspect the original names, service state, port, and data before starting
-another installation. Keep the existing volume or state directories.
+the same review to reuse the project and its files. Once backend readiness is
+confirmed, the review offers **Retry endpoint verification**. This retries
+the public HTTPS and Cords identity checks, then enrolls the owner and opens
+the server. It runs no installation commands and needs no sudo password.
+Closing and reopening the wizard retains this checkpoint in the current
+unlocked desktop session. After a full desktop exit, inspect the original
+project, service state, port, and data before starting another installation.
+Keep the existing volume or state directories.
+After restoring the frontend, you can use **Join a Server** with the original
+origin. Verify the expected signing identity from the authenticated SSH session
+before trusting it. If the instance is still unclaimed, use the existing
+owner bootstrap flow and retrieve the one-time code from the original
+service's private logs. Keep the code out of support transcripts.
 Investigate an unexpected SSH or Cords fingerprint change before proceeding.
 
 ## Artifact trust
