@@ -70,6 +70,8 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(createButton, "click"));
         QTRY_VERIFY(create->property("opened").toBool());
         QVERIFY(capture("create-server"));
+        auto *advanced = create->findChild<QObject *>("deploymentAdvanced");
+        QVERIFY(advanced && !advanced->property("checked").toBool());
         auto *install = create->findChild<QObject *>("confirmDeploymentInstallation");
         QVERIFY(install && !install->property("visible").toBool());
         controller.m_state.insert("deployment", QVariantMap{
@@ -80,6 +82,18 @@ private slots:
         QTRY_VERIFY(install->property("visible").toBool());
         QCOMPARE(install->property("text").toString(), QStringLiteral("Confirm and install on host"));
         QVERIFY(capture("review-docker-installation"));
+        auto deployment = controller.m_state.value("deployment").toMap();
+        deployment.insert("backendReady", true);
+        deployment.insert("stage", "Backend ready.");
+        controller.m_state.insert("deployment", deployment);
+        emit controller.stateChanged();
+        QTRY_COMPARE(install->property("text").toString(), QStringLiteral("Retry endpoint verification"));
+        QVERIFY(QMetaObject::invokeMethod(create, "close"));
+        QTRY_VERIFY(!create->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(create, "open"));
+        QTRY_VERIFY(create->property("opened").toBool());
+        QTRY_VERIFY(install->property("visible").toBool());
+        QVERIFY(capture("retry-endpoint-verification"));
         QVERIFY(QMetaObject::invokeMethod(create, "close"));
         QVERIFY(QMetaObject::invokeMethod(add, "open"));
         QTRY_VERIFY(add->property("opened").toBool());

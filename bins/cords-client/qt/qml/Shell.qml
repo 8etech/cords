@@ -1471,7 +1471,7 @@ Item {
                     }
                     CordsLabel {
                         Layout.fillWidth: true
-                        visible: createServer.preflight.backendReady && !createServer.preflight.finished && !shell.desktop.busy
+                        visible: !!createServer.preflight.backendReady && !createServer.preflight.finished && !shell.desktop.busy
                         text: "The backend is installed and ready. Check the client-facing HTTPS endpoint and DNS, then retry verification to enroll the owner."
                     }
                     CordsButton {

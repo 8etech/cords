@@ -364,6 +364,16 @@ pub struct Plan {
     ready: Option<ReadyBackend>,
 }
 
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Plan")
+            .field("id", &self.id())
+            .field("backend_ready", &self.backend_ready())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Plan {
     /// Prepare the selected backend for review.
     ///
