@@ -1717,23 +1717,32 @@ Item {
                 }
             }
             CordsLabel { visible: !!nginxHelper.saveError; text: nginxHelper.saveError }
-            RowLayout {
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
                 CordsButton {
+                    Layout.fillWidth: true
                     text: "Copy configuration"
                     enabled: !!nginxHelper.example
                     onClicked: shell.desktop.copy(nginxHelper.example)
                 }
                 CordsButton {
+                    Layout.fillWidth: true
                     text: "Save example"
                     enabled: !!nginxHelper.example
                     onClicked: saveNginx.open()
                 }
                 CordsButton {
+                    Layout.fillWidth: true
                     text: "Save backend certificate"
                     visible: deploymentRouting.currentIndex === 1 && !!nginxHelper.backendCertificate
                     onClicked: saveBackendCertificate.open()
                 }
-                CordsButton { text: "Close"; onClicked: nginxHelper.close() }
+                CordsButton {
+                    Layout.fillWidth: true
+                    text: "Close"
+                    onClicked: nginxHelper.close()
+                }
             }
         }
     }
