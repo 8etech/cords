@@ -70,7 +70,7 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(createButton, "click"));
         QTRY_VERIFY(create->property("opened").toBool());
         QVERIFY(capture("create-server"));
-        auto *install = create->findChild<QObject *>("confirmDockerInstallation");
+        auto *install = create->findChild<QObject *>("confirmDeploymentInstallation");
         QVERIFY(install && !install->property("visible").toBool());
         controller.m_state.insert("deployment", QVariantMap{
             {"planId", "fixture-plan"}, {"planSummary", "Fixture only. Create one isolated Compose project."},
@@ -150,11 +150,19 @@ private slots:
         controller.prepareDeployment(native ? "Cords native fixture" : "Cords Docker fixture",
             values["origin"].toString(), values["digest"].toString(), native,
             values["backendPort"].toInt(), values["terminatingProxy"].toBool(),
-            values["certificateNames"].toString(), values["certificateOrganization"].toString());
+            values["certificateNames"].toString(), values["certificateOrganization"].toString(),
+            QUrl::fromLocalFile(values["certificate"].toString()),
+            QUrl::fromLocalFile(values["privateKey"].toString()),
+            QUrl::fromLocalFile(values["certificateCa"].toString()),
+            values["certificateUpstream"].toString());
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 30000);
         QVERIFY2(!preflight().value("planId").toString().isEmpty(), qPrintable(controller.state().value("error").toString()));
         QVERIFY(preflight().value("planSummary").toString().contains(values["digest"].toString()));
         QVERIFY(preflight().value("planSummary").toString().contains(values["origin"].toString()));
+        if (values.contains("certificate")) {
+            QVERIFY(preflight().value("planSummary").toString().contains("Administrator-provided certificate"));
+            QVERIFY(preflight().value("planSummary").toString().contains("admin-tls"));
+        }
         auto *install = create->findChild<QObject *>("confirmDeploymentInstallation");
         QVERIFY(install && install->property("visible").toBool());
         QVERIFY(window.grabWindow().save(QDir(artifacts).filePath("deployment-review.png")));

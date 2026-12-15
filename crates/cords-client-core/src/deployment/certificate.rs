@@ -210,6 +210,35 @@ fn parse_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installation_reuses_identical_files_and_rejects_different_material() -> Result<()> {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+
+        let root = tempfile::tempdir()?;
+        let input = root.path().join("input");
+        let output = root.path().join("output");
+        std::fs::create_dir(&input)?;
+        std::fs::write(input.join("chain.pem"), b"fixture certificate")?;
+        std::fs::write(input.join("key.pem"), b"fixture key")?;
+        let owner = Command::new("id").arg("-u").output()?;
+        ensure!(owner.status.success(), "Could not resolve test account");
+        let command = super::super::certificate_install_script(
+            input.to_str().context("Invalid input path")?,
+            output.to_str().context("Invalid output path")?,
+            std::str::from_utf8(&owner.stdout)?.trim(),
+        );
+        let run = || Command::new("sh").args(["-c", &command]).status();
+        assert!(run()?.success());
+        assert!(run()?.success());
+        let key = output.join("key.pem");
+        assert_eq!(key.metadata()?.permissions().mode() & 0o777, 0o600);
+        std::fs::write(input.join("key.pem"), b"different fixture key")?;
+        assert!(!run()?.success());
+        assert_eq!(std::fs::read(key)?, b"fixture key");
+        Ok(())
+    }
+
     #[test]
     fn accepts_matching_pem_and_rejects_mismatch_and_private_ca_input() -> Result<()> {
         let dir = tempfile::tempdir()?;

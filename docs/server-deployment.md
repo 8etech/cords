@@ -62,11 +62,21 @@ changes require elevated privileges. Cosign must be available on the SSH host.
 
 All Cords application endpoints use TLS 1.3. The wizard defaults to a
 persistent self-signed certificate. Advanced settings allow extra DNS and IP
-SANs and an optional organization. Deployments configured directly through
-the server can set `certificate` and `private_key` under `[server.tls]`.
-Provide the PEM leaf certificate first, then intermediates, and keep the
-private key readable only by the service identity. The wizard's certificate
-file integration remains in progress.
+SANs and an optional organization. Choose **Use my own certificate** to
+select or drop a PEM certificate chain, unencrypted PEM private key, and
+optional CA bundle. Put the leaf certificate first, followed by its
+intermediates. For a TLS-terminating proxy, enter the DNS name or IP the
+proxy uses to verify the backend. The review shows certificate validity,
+names, and the destination. The public proxy certificate is validated
+separately using the desktop's trust configuration.
+
+Docker stores these files at `/var/lib/cords/admin-tls/` in the Cords named
+volume. Native deployment stores them at
+`/var/lib/cords-deployments/<project>/server/admin-tls/`. They are readable
+by the service identity. A retry reuses identical files and rejects different
+files at those paths. Use the signed rotation workflow for later key changes.
+Direct server installation can still set `certificate` and `private_key`
+under `[server.tls]`.
 
 When the backend certificate covers a DNS name or IP other than the local
 listener address, probe the backend socket while verifying the certificate

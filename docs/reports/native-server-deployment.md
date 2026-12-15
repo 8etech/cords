@@ -1,5 +1,69 @@
 # Native server deployment implementation and acceptance
 
+## Packaged administrator TLS development candidate
+
+Source revision `171bb2fdbaf41750cead11d839f2ab2d7ceb80ea`, with source archive
+SHA-256 `c6920da339415e6641610308982c4aecb731720f9dc0c45d75ba69c0fd65fed9`.
+
+| Artifact | SHA-256 or OCI manifest digest |
+| --- | --- |
+| `cords-171bb2f-linux-amd64-dev.tar.gz` | `4c0cf5ed8fab351cf64b1fcdfc440c24d98dc887c1ea4ddafe60de111e6c0b4a` |
+| `cords-171bb2f-windows-amd64-dev.zip` | `58a930e85596216256a7dd0228f98e5d25e07ab374d85baceabbbea11c4722e0` |
+| Development OCI, Linux AMD64 | `sha256:17b0acee7562aa36885e450ca4066d40c88b677f8427713b043e42d59a0120ae` |
+| Development OCI, Linux ARM64 | `sha256:833db90ce6ae2d637805163ec33707ddf8388b6325e1a8993afb735304f4668c` |
+
+The Linux and Windows AMD64 desktops were built with
+`scripts/build-client-qt.py --profile dev` and Qt 6.10.3. The installed Windows
+app opened and exited cleanly in an isolated startup smoke test
+(`windows-packaged-isolated.png`). The server build contexts were compiled
+with Rust 1.97.1 from
+`985e7f8`. The only source delta at the recorded candidate revision is
+`Shell.qml`, which is absent from the server build inputs. Both development
+manifests used the repository Dockerfile, carry the candidate source revision,
+and were independently verified with Cosign against the development public key.
+The wizard selected the AMD64 artifact by digest from the disposable registry.
+The ARM64 image executed the readiness command help in emulation.
+
+The packaged Linux desktop exercised the native file picker, including cancellation,
+a mismatched key with an actionable error, and correction using a leaf and
+intermediate chain plus a local root CA. The review showed the DNS and IP SANs,
+expiration, chain length and persistent destination before confirmation.
+
+| Packaged workflow | Result |
+| --- | --- |
+| Docker with administrator TLS, Ubuntu AMD64 | Owner enrollment and automatic sidebar addition completed. A new encrypted message was accepted, and an uploaded attachment was downloaded and compared byte-for-byte. The TLS fingerprint and independent signing fingerprint persisted through container recreation. The enrolled server remained in the sidebar after the desktop restarted. |
+| Native with administrator TLS, Debian 13 AMD64 | Stopped after the current operation, then resumed the same project with the reviewed files. Enrollment, sidebar addition, encrypted messaging and byte-for-byte attachment download completed. The TLS fingerprint and signing fingerprint persisted through Cords and PostgreSQL service restarts. An `UnknownIssuer` notice briefly appeared after enrollment and cleared during subsequent activity. |
+| Docker with automatically generated TLS, Ubuntu AMD64 | The packaged wizard reached the installation review with Advanced collapsed and automatic certificate generation selected. SSH to the disposable infrastructure jump host timed out before the confirmation could be driven. End-to-end completion remains pending for this candidate. |
+
+Both installations verified owner-only file modes and expected service ownership.
+The private staging inbox was absent after successful deployment. The Windows
+Rust suites for client core, Qt bridge, protocol and server passed 75 tests.
+Four disposable-fixture or manual tests remained ignored by default. Windows
+QML controls, native media and row filters passed CTest. The controller passed
+on rerun after updating its stale confirmation-button locator, a test-only
+change. Four controller cases that require disposable fixtures remained skipped.
+The Linux
+installation regression passed, checking owner-only permissions, retry with
+identical material, and refusal to replace a different key. The candidate's
+packaged screenshots and receipts are kept with local development artifacts
+under `D:/codex-build/cords-native-deployment-47456f7/`: package and receipt
+files in `171bb2f`, screenshots in `screenshots/admin-tls`. The principal
+screenshots are `invalid-key.png`, `review-supplied.png`,
+`docker-complete.png`, `native-stopped.png`, `native-retry.png` and
+`native-complete.png`. The automatic certificate review is
+`managed-review.png`.
+
+The following prior results remain supporting evidence: clean Ubuntu Docker
+prerequisite installation, complete emulated ARM64 deployments, openSUSE
+Tumbleweed AMD64 native deployment, proxy coverage and signed TLS rotation.
+The consolidated run leaves drag-and-drop interaction, custom TLS through a
+terminating proxy, upgrades with existing administrator certificates, other
+desktop packages and live Windows deployment, Debian Docker prerequisite and
+Compose-only installation, the remaining live privilege variants, and
+physical ARM64 including Raspberry Pi OS and openSUSE ARM64 pending.
+Previously approval-gated procedures remain
+**BLOCKED**. Production acceptance remains withheld.
+
 ## Docker wizard and HTTPS continuity
 
 | Check | Current result |
@@ -146,11 +210,11 @@ A negative fixture used the trusted terminating proxy while it deliberately
 forwarded to a different Cords signing identity. The wizard rejected the
 endpoint and the new local account's sidebar stayed empty.
 
-The first delivery still relies on the server configuration for
-administrator-provided certificate and key files. The GUI provisions
-self-signed backend certificates. Physical ARM64 and Raspberry Pi OS
-acceptance, openSUSE ARM64 acceptance, and complete live coverage of all SSH
-and privilege modes remain pending. Production acceptance remains withheld.
+At that checkpoint the GUI provisioned self-signed backend certificates,
+and administrator-provided files were configured directly on the server.
+The packaged candidate above verifies both installation backends with
+administrator-provided files. Physical ARM64, Raspberry Pi OS, openSUSE
+ARM64, and complete live coverage of SSH and privilege modes remain pending.
 
 The administrator TLS file validator now checks bounded PEM inputs, key
 matching, DNS and IP SANs, and the selected CA chain before host changes.
