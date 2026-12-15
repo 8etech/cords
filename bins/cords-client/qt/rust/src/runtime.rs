@@ -46,6 +46,9 @@ pub(super) enum Command {
     CloseDeploymentPreflight,
     PrepareDeployment(Method, String, String, String, Options, [String; 4]),
     ApplyDeployment(String, Zeroizing<String>, Arc<AtomicBool>),
+    ResumeDeployment(String, Zeroizing<String>, Arc<AtomicBool>),
+    DismissDeployment(String),
+    SaveDeploymentProxyAddress(String, String),
     SelectServer(String),
     Authenticate,
     Claim(Zeroizing<String>),
@@ -285,6 +288,7 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         join_tls_key: String::new(),
         join_certificate_trust: String::new(),
         deployment: ffi::DeploymentPreflight::default(),
+        deployment_recovery: Vec::new(),
         connected: false,
         can_create: false,
         can_approve: false,
@@ -1065,6 +1069,9 @@ impl Worker {
                     | Command::CloseDeploymentPreflight
                     | Command::PrepareDeployment(..)
                     | Command::ApplyDeployment(..)
+                    | Command::ResumeDeployment(..)
+                    | Command::DismissDeployment(..)
+                    | Command::SaveDeploymentProxyAddress(..)
                     | Command::SelectServer(..)
                     | Command::Preferences(..)
                     | Command::Password(..)
@@ -1308,6 +1315,35 @@ impl Worker {
                     self.reset_server_views();
                 }
                 result?;
+            }
+            Command::ResumeDeployment(id, password, cancellation) => {
+                let record = client.deployment_recovery().find(|record| record.id == id)
+                    .context("The saved deployment could not be found")?.clone();
+                let ssh = self.deployment_session.as_ref().zip(self.deployment_inventory.as_ref());
+                let output = self.output.clone();
+                let view = &mut self.view;
+                let result = record.resume(client, ssh, &password, |stage| {
+                    ensure!(!cancellation.load(Ordering::Acquire), "Deployment recovery stopped before the next operation");
+                    view.deployment.stage = stage.label().into();
+                    if let Ok(mut slot) = output.lock() { *slot = Some(view.clone()); }
+                    Ok(())
+                }).await?;
+                self.view.deployment.plan_summary = result;
+                self.view.deployment.stage = "Owner enrolled. Server added to the sidebar and opened.".into();
+                self.view.deployment.finished = true;
+                self.deployment_plan = None;
+                self.deployment_session = None;
+                self.reset_server_views();
+            }
+            Command::DismissDeployment(id) => {
+                client.dismiss_deployment_recovery(&id).await?;
+                if self.deployment_plan.as_ref().is_some_and(|plan| plan.id() == id) {
+                    self.deployment_plan = None;
+                    self.view.deployment = ffi::DeploymentPreflight::default();
+                }
+            }
+            Command::SaveDeploymentProxyAddress(id, address) => {
+                client.save_deployment_proxy_address(&id, address).await?;
             }
             Command::InspectJoin(origin, file) => {
                 self.join_preview = None;
@@ -2616,6 +2652,18 @@ impl Worker {
             return Ok(());
         };
         let status = client.status();
+        self.view.deployment_recovery = client.deployment_recovery().map(|record| {
+            let (host, port, user) = record.endpoint.parts();
+            ffi::DeploymentRecoveryRow {
+                id: record.id.clone(),
+                method: match record.method { Method::Docker => "Docker", Method::Native => "Native" }.into(),
+                host: host.into(), port, user: user.into(), origin: record.origin.clone(),
+                backend_port: record.backend_port, routing_mode: record.routing_mode,
+                upstream_name: record.upstream_name.clone(), proxy_address: record.proxy_address.clone(),
+                administrator_certificate: record.administrator_certificate,
+                certificate: String::from_utf8_lossy(&record.certificate).into_owned(),
+            }
+        }).collect();
         let identity = client.identity_view();
         if self.view.account != status.account_id || self.view.server != status.server_id {
             self.view.channel_overrides.clear();

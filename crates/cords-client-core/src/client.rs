@@ -65,6 +65,8 @@ fn transport_connect_error(error: &anyhow::Error) -> bool {
 #[derive(Default, Serialize, Deserialize)]
 struct Durable {
     #[serde(default)]
+    deployment_recovery: BTreeMap<String, crate::deployment::Recovery>,
+    #[serde(default)]
     deployment_enrollments: std::collections::BTreeSet<String>,
     #[serde(default)]
     tls_rotation_pins: BTreeMap<String, TlsRotationPin>,
@@ -772,6 +774,90 @@ impl Client {
         self.origin_transports
             .get(&self.durable.origin)
             .map_or_else(|| self.tls.clone(), |transport| transport.tls.clone())
+    }
+
+    /// Installed deployments with outstanding verification or enrollment.
+    pub fn deployment_recovery(&self) -> impl Iterator<Item = &crate::deployment::Recovery> {
+        self.durable.deployment_recovery.values().rev()
+    }
+
+    pub(crate) async fn save_deployment_recovery(
+        &mut self,
+        record: crate::deployment::Recovery,
+    ) -> Result<()> {
+        let id = record.id.clone();
+        let previous = self.durable.deployment_recovery.insert(id.clone(), record);
+        if let Err(error) = self.persist(&[], &[]).await {
+            self.durable.deployment_recovery.remove(&id);
+            if let Some(previous) = previous {
+                self.durable.deployment_recovery.insert(id, previous);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Forget the local record without contacting or modifying the server.
+    ///
+    /// # Errors
+    /// Returns an error if the vault update fails.
+    pub async fn dismiss_deployment_recovery(&mut self, id: &str) -> Result<()> {
+        if let Some(previous) = self.durable.deployment_recovery.remove(id)
+            && let Err(error) = self.persist(&[], &[]).await
+        {
+            self.durable
+                .deployment_recovery
+                .insert(id.to_owned(), previous);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Retain an address for the local Nginx example.
+    ///
+    /// # Errors
+    /// Returns an error if the record is missing, the address is too long, or
+    /// the vault cannot be updated.
+    pub async fn save_deployment_proxy_address(&mut self, id: &str, address: String) -> Result<()> {
+        ensure!(
+            address.len() <= 253 && !address.contains(char::is_control),
+            "Enter a valid backend address"
+        );
+        let mut record = self
+            .durable
+            .deployment_recovery
+            .get(id)
+            .context("The saved deployment could not be found")?
+            .clone();
+        record.proxy_address = address;
+        self.save_deployment_recovery(record).await
+    }
+
+    pub(crate) async fn inspect_deployment_endpoint(
+        &self,
+        url: &str,
+        pem: Option<Vec<u8>>,
+    ) -> Result<JoinIdentity> {
+        let origin = ServerOrigin::parse(url)?;
+        let imported = pem
+            .as_deref()
+            .map(server_tls::Transport::from_pem)
+            .transpose()?;
+        let http = imported.as_ref().map_or_else(
+            || self.http_for(origin.as_str()),
+            |transport| &transport.http,
+        );
+        let response = http
+            .get(origin.join("/health/ready")?)
+            .send()
+            .await
+            .context("The client-facing HTTPS endpoint is unreachable or could not be verified")?;
+        ensure!(
+            response.status().is_success(),
+            "The server is not currently ready at the client-facing endpoint (HTTP {})",
+            response.status()
+        );
+        self.inspect_join_with_pem(url, pem).await
     }
 
     /// Test authentication and read Linux inventory after verifying the host key.

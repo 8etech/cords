@@ -95,6 +95,23 @@ private slots:
         QTRY_VERIFY(install->property("visible").toBool());
         QVERIFY(capture("retry-endpoint-verification"));
         QVERIFY(QMetaObject::invokeMethod(create, "close"));
+        controller.m_state.insert("deployment", QVariantMap{});
+        const QVariantMap saved{{"id", "saved-fixture"}, {"method", "Docker"},
+            {"origin", "https://cords.example.org"}, {"host", "backend.example.org"}, {"port", 2222},
+            {"user", "operator"}, {"backendPort", 4848}, {"routingMode", 1},
+            {"upstreamName", "backend.example.org"}, {"proxyAddress", "192.0.2.10"},
+            {"administratorCertificate", true}, {"certificate", "fixture public certificate"}};
+        controller.m_state.insert("deploymentRecovery", QVariantList{saved});
+        emit controller.stateChanged();
+        QVERIFY(QMetaObject::invokeMethod(create, "open"));
+        QTRY_VERIFY(create->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(create, "selectRecovery", Q_ARG(QVariant, QVariant(saved))));
+        auto *resume = create->findChild<QObject *>("resumeSavedDeployment");
+        QVERIFY(resume);
+        QTRY_VERIFY(resume->property("visible").toBool());
+        QVERIFY(!install->property("visible").toBool());
+        QVERIFY(capture("saved-deployment"));
+        QVERIFY(QMetaObject::invokeMethod(create, "close"));
         QVERIFY(QMetaObject::invokeMethod(add, "open"));
         QTRY_VERIFY(add->property("opened").toBool());
         QVERIFY(QMetaObject::invokeMethod(joinButton, "click"));

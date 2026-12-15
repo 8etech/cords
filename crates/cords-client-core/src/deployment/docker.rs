@@ -190,7 +190,7 @@ pub struct DockerPlan {
     image_key: String,
     development_image: bool,
     platform: &'static str,
-    docker_endpoint: String,
+    pub(super) docker_endpoint: String,
     server_name: String,
     port: u16,
     access: Access,

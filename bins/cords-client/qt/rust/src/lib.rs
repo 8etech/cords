@@ -277,6 +277,22 @@ pub mod ffi {
         key_path: String,
         ca_path: String,
         upstream_name: String,
+        proxy_address: String,
+    }
+    #[derive(Clone, Debug)]
+    struct DeploymentRecoveryRow {
+        id: String,
+        method: String,
+        host: String,
+        port: u16,
+        user: String,
+        origin: String,
+        backend_port: u16,
+        routing_mode: u8,
+        upstream_name: String,
+        proxy_address: String,
+        administrator_certificate: bool,
+        certificate: String,
     }
     #[derive(Clone, Debug)]
     struct Snapshot {
@@ -304,6 +320,7 @@ pub mod ffi {
         join_tls_key: String,
         join_certificate_trust: String,
         deployment: DeploymentPreflight,
+        deployment_recovery: Vec<DeploymentRecoveryRow>,
         connected: bool,
         can_create: bool,
         can_approve: bool,
@@ -415,6 +432,9 @@ pub mod ffi {
         fn confirm_deployment_host(self: &Desktop, fingerprint: String) -> Result<()>;
         fn verify_deployment_sudo(self: &Desktop, password: String) -> Result<()>;
         fn close_deployment_preflight(self: &Desktop) -> Result<()>;
+        fn resume_deployment(self: &Desktop, id: String, password: String) -> Result<()>;
+        fn dismiss_deployment(self: &Desktop, id: String) -> Result<()>;
+        fn save_deployment_proxy_address(self: &Desktop, id: String, address: String) -> Result<()>;
         fn prepare_deployment(
             self: &Desktop,
             name: String,
@@ -874,12 +894,13 @@ impl Desktop {
     ) -> Result<()> {
         use cords_client_core::deployment::{Method, Options};
         let method = if native { Method::Native } else { Method::Docker };
-        let options = Options::new(
+        let mut options = Options::new(
             transport.backend_port,
             transport.terminating_proxy,
             &transport.names,
             &transport.organization,
         )?;
+        options.set_proxy_address(transport.proxy_address, transport.upstream_name.clone());
         self.submit(Command::PrepareDeployment(method, name, origin, image, options, [
             transport.certificate_path, transport.key_path, transport.ca_path, transport.upstream_name,
         ]))
@@ -896,6 +917,18 @@ impl Desktop {
 
     pub fn cancel_deployment(&self) {
         self.deployment_cancel.store(true, Ordering::Release);
+    }
+    pub fn resume_deployment(&self, id: String, password: String) -> Result<()> {
+        self.deployment_cancel.store(false, Ordering::Release);
+        self.submit(Command::ResumeDeployment(id, Zeroizing::new(password), self.deployment_cancel.clone()))
+    }
+
+    pub fn dismiss_deployment(&self, id: String) -> Result<()> {
+        self.submit(Command::DismissDeployment(id))
+    }
+
+    pub fn save_deployment_proxy_address(&self, id: String, address: String) -> Result<()> {
+        self.submit(Command::SaveDeploymentProxyAddress(id, address))
     }
     /// # Errors
     /// Returns a worker submission or input validation error.

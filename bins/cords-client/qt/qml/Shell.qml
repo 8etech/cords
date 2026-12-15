@@ -1077,6 +1077,10 @@ Item {
         property bool requested: false
         property bool reviewRequested: false
         property bool cancelRequested: false
+        property string recoveryId: ""
+        property bool authenticateRecovery: false
+        readonly property var recoveryRows: shell.desktop.state.deploymentRecovery || []
+        readonly property var recovery: recoveryRows.find(record => record.id === recoveryId) || null
         readonly property var preflight: shell.desktop.state.deployment || ({})
         readonly property bool hasResult: requested && !shell.desktop.busy
         readonly property bool reviewing: reviewRequested && (!!preflight.planId || !!preflight.finished)
@@ -1089,6 +1093,9 @@ Item {
             requested = false;
             reviewRequested = false;
             cancelRequested = false;
+            recoveryId = "";
+            authenticateRecovery = false;
+            nginxBackend.clear();
             dockerMethod.checked = true;
             showDeploymentAdvanced.checked = false;
             deploymentRouting.currentIndex = 0;
@@ -1101,9 +1108,25 @@ Item {
             certificateCa.file = "";
             certificateUpstream.clear();
         }
+        function selectRecovery(record) {
+            reviewRequested = false;
+            authenticateRecovery = false;
+            requested = false;
+            recoveryId = record.id;
+            sshHost.text = record.host;
+            sshPort.text = String(record.port);
+            sshUser.text = record.user;
+            deploymentOrigin.text = record.origin;
+            backendHttpsPort.text = String(record.backendPort);
+            deploymentRouting.currentIndex = record.routingMode;
+            certificateMode.currentIndex = record.administratorCertificate ? 1 : 0;
+            certificateUpstream.text = record.upstreamName;
+            nginxBackend.text = record.proxyAddress;
+        }
         onClosed: {
             sshSecret.clear();
             installSudoPassword.clear();
+            recoverySudo.clear();
             if (!shell.desktop.busy && (!preflight.backendReady || preflight.finished))
                 shell.desktop.closeDeploymentPreflight();
         }
@@ -1164,18 +1187,103 @@ Item {
                 id: createForm
                 width: createScroll.availableWidth
                 spacing: 10
+                Repeater {
+                    model: createServer.reviewing || createServer.recovery ? [] : createServer.recoveryRows
+                    delegate: CordsButton {
+                        required property var modelData
+                        objectName: "savedDeploymentChoice"
+                        text: "Resume deployment · " + modelData.origin
+                        enabled: !shell.desktop.busy
+                        onClicked: createServer.selectRecovery(modelData)
+                    }
+                }
                 ColumnLayout {
                     Layout.fillWidth: true
-                    visible: !createServer.reviewing
+                    visible: !!createServer.recovery && !createServer.reviewing
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: createServer.recovery
+                            ? createServer.recovery.method + " · " + createServer.recovery.origin + "\n"
+                              + createServer.recovery.user + "@" + createServer.recovery.host + ":" + createServer.recovery.port
+                            : ""
+                    }
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        text: "The backend was ready when saved. Verify that it is ready now and finish owner enrollment."
+                    }
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        visible: shell.desktop.busy && !!text
+                        text: createServer.preflight.stage || ""
+                    }
+                    CordsLabel {
+                        Layout.fillWidth: true
+                        visible: !!text && !shell.desktop.busy && !createServer.hasResult
+                        textFormat: Text.PlainText
+                        text: shell.desktop.state.error || ""
+                    }
+                    CordsField {
+                        id: recoverySudo
+                        Layout.fillWidth: true
+                        visible: createServer.hasResult && !!createServer.preflight.architecture
+                                 && !createServer.preflight.root && !createServer.preflight.passwordlessSudo
+                        placeholderText: "Sudo password if needed to read service logs"
+                        echoMode: TextInput.Password
+                        inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                    }
+                    CordsButton {
+                        objectName: "resumeSavedDeployment"
+                        text: "Verify endpoint and resume"
+                        primary: true
+                        enabled: !shell.desktop.busy
+                        onClicked: {
+                            createServer.reviewRequested = true;
+                            shell.desktop.resumeDeployment(createServer.recoveryId, recoverySudo.text);
+                            recoverySudo.clear();
+                        }
+                    }
+                    CordsButton {
+                        visible: !createServer.authenticateRecovery
+                        text: "Authenticate to the saved SSH host"
+                        enabled: !shell.desktop.busy
+                        onClicked: createServer.authenticateRecovery = true
+                    }
+                    CordsButton {
+                        visible: deploymentRouting.currentIndex !== 0
+                        text: "Nginx configuration example"
+                        enabled: !shell.desktop.busy
+                        onClicked: nginxHelper.open()
+                    }
+                    CordsButton {
+                        text: "Dismiss local record"
+                        enabled: !shell.desktop.busy
+                        onClicked: dismissRecovery.open()
+                    }
+                    CordsButton {
+                        text: "Back"
+                        enabled: !shell.desktop.busy
+                        onClicked: {
+                            createServer.recoveryId = "";
+                            createServer.authenticateRecovery = false;
+                            createServer.requested = false;
+                        }
+                    }
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: !createServer.reviewing && (!createServer.recovery || createServer.authenticateRecovery)
                 CordsField {
                     id: serverDisplayName
                     Layout.fillWidth: true
                     placeholderText: "Server display name"
+                    visible: !createServer.recovery
                 }
                 CordsField {
                     id: sshHost
                     Layout.fillWidth: true
                     placeholderText: "SSH hostname or IP address"
+                    readOnly: !!createServer.recovery
                     onTextChanged: createServer.requested = false
                 }
                 CordsField {
@@ -1183,6 +1291,7 @@ Item {
                     Layout.fillWidth: true
                     text: "22"
                     placeholderText: "SSH port"
+                    readOnly: !!createServer.recovery
                     validator: IntValidator { bottom: 1; top: 65535 }
                     onTextChanged: createServer.requested = false
                 }
@@ -1190,6 +1299,7 @@ Item {
                     id: sshUser
                     Layout.fillWidth: true
                     placeholderText: "SSH username"
+                    readOnly: !!createServer.recovery
                     onTextChanged: createServer.requested = false
                 }
                 CordsComboBox {
@@ -1295,7 +1405,7 @@ Item {
                 CordsField {
                     id: deploymentOrigin
                     Layout.fillWidth: true
-                    visible: createServer.hasResult && !!createServer.preflight.architecture
+                    visible: !createServer.recovery && createServer.hasResult && !!createServer.preflight.architecture
                     placeholderText: "Public HTTPS origin, including port if needed"
                     help: "Example: https://cords.example.com:4848"
                 }
@@ -1331,17 +1441,18 @@ Item {
                             certificateMode.currentIndex === 1 ? certificateChain.file : "",
                             certificateMode.currentIndex === 1 ? certificateKey.file : "",
                             certificateMode.currentIndex === 1 ? certificateCa.file : "",
-                            certificateUpstream.text);
+                            certificateUpstream.text, nginxBackend.text);
                     }
                 }
                 CordsCheck {
                     id: showDeploymentAdvanced
                     objectName: "deploymentAdvanced"
                     text: "Advanced"
+                    visible: !createServer.recovery
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
-                    visible: showDeploymentAdvanced.checked
+                    visible: showDeploymentAdvanced.visible && showDeploymentAdvanced.checked
                     ButtonGroup { id: deploymentMethods }
                     RadioButton {
                         id: dockerMethod
@@ -1480,6 +1591,15 @@ Item {
                         onClicked: nginxHelper.open()
                     }
                     CordsButton {
+                        visible: !!createServer.preflight.backendReady && !createServer.preflight.finished && !shell.desktop.busy
+                        text: "Saved deployments"
+                        onClicked: {
+                            createServer.reviewRequested = false;
+                            createServer.requested = false;
+                            shell.desktop.closeDeploymentPreflight();
+                        }
+                    }
+                    CordsButton {
                         visible: !createServer.preflight.stage && !shell.desktop.busy
                         text: "Back to configuration"
                         onClicked: createServer.reviewRequested = false
@@ -1503,13 +1623,46 @@ Item {
         }
     }
     CordsDialog {
+        id: dismissRecovery
+        title: "Dismiss saved deployment?"
+        ColumnLayout {
+            width: parent.width
+            CordsLabel {
+                Layout.fillWidth: true
+                text: "Cords will remove the local recovery record. The remote server and its data will remain in place."
+            }
+            CordsButton {
+                text: "Dismiss local record"
+                onClicked: {
+                    shell.desktop.dismissDeployment(createServer.recoveryId);
+                    createServer.recoveryId = "";
+                    createServer.authenticateRecovery = false;
+                    dismissRecovery.close();
+                }
+            }
+            CordsButton { text: "Cancel"; onClicked: dismissRecovery.close() }
+        }
+    }
+    CordsDialog {
         id: nginxHelper
         title: "Nginx configuration example"
         property string saveError: ""
+        property string originalBackendAddress: ""
+        readonly property string recordId: createServer.recoveryId || (createServer.preflight.backendReady
+            ? (createServer.preflight.planId || "") : "")
+        readonly property string backendCertificate: createServer.recovery
+            ? createServer.recovery.certificate : (createServer.preflight.backendCertificatePem || "")
         readonly property string example: shell.desktop.nginxExample(
             deploymentOrigin.text, nginxBackend.text || sshHost.text, Number(backendHttpsPort.text),
             deploymentRouting.currentIndex, certificateUpstream.text)
-        onOpened: saveError = ""
+        onOpened: {
+            saveError = "";
+            originalBackendAddress = nginxBackend.text;
+        }
+        onClosed: {
+            if (recordId && nginxBackend.text !== originalBackendAddress)
+                shell.desktop.saveDeploymentProxyAddress(recordId, nginxBackend.text.trim());
+        }
         FileDialog {
             id: saveNginx
             title: "Save Nginx configuration example"
@@ -1526,7 +1679,7 @@ Item {
             defaultSuffix: "pem"
             nameFilters: ["PEM certificate (*.pem)"]
             onAccepted: nginxHelper.saveError = shell.desktop.saveDeploymentText(
-                selectedFile, createServer.preflight.backendCertificatePem || "")
+                selectedFile, nginxHelper.backendCertificate)
                 ? "" : "Could not save the public backend certificate."
         }
         ColumnLayout {
@@ -1577,7 +1730,7 @@ Item {
                 }
                 CordsButton {
                     text: "Save backend certificate"
-                    visible: deploymentRouting.currentIndex === 1 && !!createServer.preflight.backendCertificatePem
+                    visible: deploymentRouting.currentIndex === 1 && !!nginxHelper.backendCertificate
                     onClicked: saveBackendCertificate.open()
                 }
                 CordsButton { text: "Close"; onClicked: nginxHelper.close() }

@@ -9,6 +9,7 @@ use russh::{
     ChannelMsg, client,
     keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey},
 };
+use serde::{Deserialize, Serialize};
 use std::{
     net::IpAddr,
     path::PathBuf,
@@ -17,7 +18,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Method {
     Docker,
     Native,
@@ -31,9 +32,16 @@ pub struct Options {
     organization: String,
     administrator: Option<certificate::CertificateFiles>,
     backend_name: Option<String>,
+    proxy_address: String,
+    proxy_name: String,
 }
 
 impl Options {
+    /// Retain the address entered in the local proxy helper.
+    pub fn set_proxy_address(&mut self, address: String, name: String) {
+        self.proxy_address = address;
+        self.proxy_name = name;
+    }
     /// Validate certificate metadata and the optional reverse-proxy listener.
     ///
     /// # Errors
@@ -96,6 +104,8 @@ impl Options {
             organization: organization.into(),
             administrator: None,
             backend_name: None,
+            proxy_address: String::new(),
+            proxy_name: String::new(),
         })
     }
 
@@ -222,22 +232,8 @@ impl Options {
         Ok(())
     }
 
-    async fn verify_and_enroll(
-        &self,
-        client: &mut Client,
-        origin: &ServerOrigin,
-        certificate: &[u8],
-        server_id: &str,
-        code: Option<&str>,
-        mut stage: impl FnMut(Stage) -> Result<()>,
-    ) -> Result<String> {
-        use rustls::pki_types::{CertificateDer, pem::PemObject as _};
-        let certificate_der = CertificateDer::from_pem_slice(certificate)
-            .context("The SSH session did not supply a valid public certificate")?;
-        let (_, parsed) = x509_parser::parse_x509_certificate(&certificate_der)
-            .map_err(|_| anyhow::anyhow!("The SSH-verified TLS certificate could not be read"))?;
-        let backend_key = cords_protocol::messaging::hash(parsed.public_key().raw);
-        let trust = if self.terminating_proxy {
+    fn public_trust(&self, certificate: &[u8]) -> Option<Vec<u8>> {
+        if self.terminating_proxy {
             None
         } else if let Some(files) = &self.administrator {
             files
@@ -246,23 +242,64 @@ impl Options {
                 .or_else(|| files.self_signed().then(|| certificate.to_vec()))
         } else {
             Some(certificate.to_vec())
-        };
+        }
+    }
+}
+
+/// Account-local record of an installed backend awaiting endpoint verification
+/// and owner enrollment. This type contains no private key or bootstrap code.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Recovery {
+    pub id: String,
+    pub method: Method,
+    pub endpoint: SshEndpoint,
+    pub origin: String,
+    pub backend_port: u16,
+    pub routing_mode: u8,
+    pub upstream_name: String,
+    pub proxy_address: String,
+    pub administrator_certificate: bool,
+    pub certificate: Vec<u8>,
+    server_id: String,
+    public_trust: Option<Vec<u8>>,
+    docker_endpoint: Option<String>,
+}
+
+impl Recovery {
+    async fn preview(&self, client: &Client) -> Result<crate::client::JoinIdentity> {
         let preview = client
-            .inspect_join_with_pem(origin.as_str(), trust)
-            .await
-            .context(
-                "The public HTTPS endpoint is unreachable or failed certificate verification",
-            )?;
+            .inspect_deployment_endpoint(&self.origin, self.public_trust.clone())
+            .await?;
         ensure!(
-            preview.server_id == server_id,
+            preview.server_id == self.server_id,
             "The HTTPS endpoint presents a different Cords signing identity"
         );
         ensure!(
-            self.terminating_proxy || preview.tls_public_key == backend_key,
+            self.routing_mode == 1 || preview.tls_public_key == self.backend_key()?,
             "The HTTPS endpoint presents a different TLS public key from the SSH-verified server"
         );
+        Ok(preview)
+    }
+
+    fn backend_key(&self) -> Result<String> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+        let certificate_der = CertificateDer::from_pem_slice(&self.certificate)
+            .context("The SSH session did not supply a valid public certificate")?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(&certificate_der)
+            .map_err(|_| anyhow::anyhow!("The SSH-verified TLS certificate could not be read"))?;
+        Ok(cords_protocol::messaging::hash(parsed.public_key().raw))
+    }
+
+    async fn enroll(
+        &self,
+        client: &mut Client,
+        preview: &crate::client::JoinIdentity,
+        code: Option<&str>,
+        mut stage: impl FnMut(Stage) -> Result<()>,
+    ) -> Result<String> {
         stage(Stage::EnrollOwner)?;
-        client.enroll_deployed_server(&preview, code).await?;
+        client.enroll_deployed_server(preview, code).await?;
+        client.dismiss_deployment_recovery(&self.id).await?;
         let owner = client.status().account_id;
         Ok(format!(
             "Server-reported name: {}\nServer-reported description: {}\nVerified owner account: {}\nCords signing fingerprint (matched over SSH): {}\nBackend TLS fingerprint (obtained over SSH): {}\nPublic TLS fingerprint: {}\n{}",
@@ -270,14 +307,113 @@ impl Options {
             preview.description.as_deref().unwrap_or(""),
             owner,
             preview.server_id,
-            backend_key,
+            self.backend_key()?,
             preview.tls_public_key,
-            if self.terminating_proxy {
+            if self.routing_mode == 1 {
                 preview.certificate_trust
             } else {
                 "Public TLS fingerprint matched the backend over SSH"
             },
         ))
+    }
+
+    /// Recheck a saved deployment and enroll without running an installer.
+    ///
+    /// # Errors
+    /// Returns an error if the endpoint, identity, SSH authorization or
+    /// enrollment cannot be verified.
+    pub async fn resume(
+        &self,
+        client: &mut Client,
+        ssh: Option<(&DeploymentSession, &HostInventory)>,
+        sudo: &str,
+        mut stage: impl FnMut(Stage) -> Result<()>,
+    ) -> Result<String> {
+        stage(Stage::VerifyEndpoint)?;
+        let preview = self.preview(client).await?;
+        let code = if preview.ownership == "UNCLAIMED" {
+            let (session, inventory) = ssh.context(
+                "The endpoint is verified. Authenticate to the original SSH host to retrieve the owner bootstrap code",
+            )?;
+            self.read_bootstrap(session, inventory, sudo).await?
+        } else {
+            None
+        };
+        self.enroll(client, &preview, code.as_deref().map(String::as_str), stage)
+            .await
+    }
+
+    async fn read_bootstrap(
+        &self,
+        session: &DeploymentSession,
+        inventory: &HostInventory,
+        sudo: &str,
+    ) -> Result<Option<Zeroizing<String>>> {
+        ensure!(
+            session.target()
+                == (
+                    self.endpoint.host.as_str(),
+                    self.endpoint.port,
+                    self.endpoint.user.as_str()
+                ),
+            "Authenticate to the SSH host recorded for this deployment"
+        );
+        ensure!(
+            uuid::Uuid::parse_str(&self.id)?.simple().to_string() == self.id,
+            "Invalid saved deployment identifier"
+        );
+        let project = format!("cords-{}", self.id);
+        let command = match self.method {
+            Method::Docker => {
+                let socket = self
+                    .docker_endpoint
+                    .as_deref()
+                    .context("Missing saved Docker socket")?;
+                ensure!(
+                    socket == "unix:///var/run/docker.sock"
+                        || socket
+                            .strip_prefix("unix:///run/user/")
+                            .and_then(|path| path.strip_suffix("/docker.sock"))
+                            .is_some_and(|uid| uid.parse::<u32>().is_ok()),
+                    "Invalid saved Docker socket"
+                );
+                let docker = format!("docker --host '{socket}'");
+                format!(
+                    "set -e; id=$({docker} ps --filter 'label=com.docker.compose.project={project}' --filter 'label=com.docker.compose.service=cords-server' --format '{{{{.ID}}}}'); case \"$id\" in ''|*[!0-9a-f]*) exit 1;; esac; {docker} logs --tail 200 \"$id\""
+                )
+            }
+            Method::Native => {
+                format!("journalctl --no-pager --output=cat --lines=200 --unit={project}.service")
+            }
+        };
+        let read = async |access| {
+            let logs = privileged(
+                session,
+                access,
+                sudo,
+                &command,
+                "Could not read the original Cords service logs",
+            )
+            .await?;
+            docker::bootstrap_from_logs(&logs)
+        };
+        let (server_id, code) = match read(Access::Direct).await {
+            Ok(evidence) => evidence,
+            Err(error) if inventory.root => return Err(error),
+            Err(_) if inventory.passwordless_sudo => read(Access::PasswordlessSudo).await?,
+            Err(_) => {
+                ensure!(
+                    !sudo.is_empty() && !sudo.contains(['\r', '\n', '\0']),
+                    "Enter the sudo password to read the original service logs"
+                );
+                read(Access::Sudo).await?
+            }
+        };
+        ensure!(
+            server_id == self.server_id,
+            "The original Cords service signing identity has changed"
+        );
+        Ok(code)
     }
 }
 
@@ -471,17 +607,53 @@ impl Plan {
             .ready
             .as_ref()
             .context("Backend readiness is unavailable")?;
-        let (options, origin) = match &self.installer {
-            Installer::Docker(plan) => (&plan.options, &plan.origin),
-            Installer::Native(plan) => (&plan.options, &plan.origin),
+        let (method, options, origin, docker_endpoint) = match &self.installer {
+            Installer::Docker(plan) => (
+                Method::Docker,
+                &plan.options,
+                &plan.origin,
+                Some(plan.docker_endpoint.clone()),
+            ),
+            Installer::Native(plan) => (Method::Native, &plan.options, &plan.origin, None),
+        };
+        let (host, port, user) = session.target();
+        let record = Recovery {
+            id: self.id().to_owned(),
+            method,
+            endpoint: SshEndpoint::new(host, port, user)?,
+            origin: origin.to_string(),
+            backend_port: options.listener(origin)?,
+            routing_mode: if options.terminating_proxy {
+                1
+            } else if options.backend_port.is_some() {
+                2
+            } else {
+                0
+            },
+            upstream_name: options.proxy_name.clone(),
+            proxy_address: options.proxy_address.clone(),
+            administrator_certificate: options.administrator.is_some(),
+            certificate: ready.certificate.to_vec(),
+            server_id: ready.server_id.clone(),
+            public_trust: options.public_trust(&ready.certificate),
+            docker_endpoint,
+        };
+        let saved = client
+            .deployment_recovery()
+            .find(|saved| saved.id == record.id)
+            .cloned();
+        let record = if let Some(saved) = saved {
+            saved
+        } else {
+            client.save_deployment_recovery(record.clone()).await?;
+            record
         };
         stage(Stage::VerifyEndpoint)?;
-        options
-            .verify_and_enroll(
+        let preview = record.preview(client).await?;
+        record
+            .enroll(
                 client,
-                origin,
-                &ready.certificate,
-                &ready.server_id,
+                &preview,
                 ready.code.as_deref().map(String::as_str),
                 stage,
             )
@@ -489,7 +661,7 @@ impl Plan {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SshEndpoint {
     host: String,
     port: u16,
@@ -497,6 +669,10 @@ pub struct SshEndpoint {
 }
 
 impl SshEndpoint {
+    #[must_use]
+    pub fn parts(&self) -> (&str, u16, &str) {
+        (&self.host, self.port, &self.user)
+    }
     /// Validate the target without accepting URL paths, user information, or commands.
     ///
     /// # Errors
@@ -932,6 +1108,72 @@ async fn authenticate_agent(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn saved_deployment_survives_reopen_but_must_recheck_the_live_endpoint()
+    -> anyhow::Result<()> {
+        use super::{Client, Method, Recovery, SshEndpoint, Stage};
+        let vault = tempfile::tempdir()?;
+        let migrations =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+        let password = b"vault test passphrase 8426";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let origin = format!("https://{}", listener.local_addr()?);
+        drop(listener);
+        let certificate = rcgen::generate_simple_self_signed(vec!["backend.example.org".into()])?
+            .cert
+            .pem()
+            .into_bytes();
+        let record = Recovery {
+            id: uuid::Uuid::now_v7().simple().to_string(),
+            method: Method::Docker,
+            endpoint: SshEndpoint::new("backend.example.org", 2222, "operator")?,
+            origin: origin.clone(),
+            backend_port: 4848,
+            routing_mode: 1,
+            upstream_name: "backend.example.org".into(),
+            proxy_address: "192.0.2.10".into(),
+            administrator_certificate: true,
+            certificate: certificate.clone(),
+            server_id: "verified signing identity".into(),
+            public_trust: None,
+            docker_endpoint: Some("unix:///var/run/docker.sock".into()),
+        };
+        let mut client = Client::open(vault.path(), &migrations, Some(password), None).await?;
+        client.save_deployment_recovery(record.clone()).await?;
+        client
+            .save_deployment_proxy_address(&record.id, "192.0.2.11".into())
+            .await?;
+        drop(client);
+
+        let mut client = Client::open(vault.path(), &migrations, Some(password), None).await?;
+        let restored = client.deployment_recovery().next().unwrap().clone();
+        assert_eq!(restored.id, record.id);
+        assert_eq!(restored.origin, origin);
+        assert_eq!(
+            restored.endpoint.parts(),
+            ("backend.example.org", 2222, "operator")
+        );
+        assert_eq!(restored.certificate, certificate);
+        assert_eq!(restored.proxy_address, "192.0.2.11");
+        assert_eq!(restored.upstream_name, "backend.example.org");
+        let mut stages = Vec::new();
+        let error = restored
+            .resume(&mut client, None, "", |stage| {
+                stages.push(stage);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("client-facing HTTPS endpoint"));
+        assert!(matches!(stages.as_slice(), [Stage::VerifyEndpoint]));
+        assert!(client.deployment_recovery().next().is_some());
+        client.dismiss_deployment_recovery(&record.id).await?;
+        drop(client);
+        let client = Client::open(vault.path(), &migrations, Some(password), None).await?;
+        assert!(client.deployment_recovery().next().is_none());
+        Ok(())
+    }
+
     use super::*;
     use russh::{
         Channel, ChannelId,

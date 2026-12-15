@@ -92,6 +92,13 @@ void Controller::apply(const cords::Snapshot &s) {
             {"backendReady", s.deployment.backend_ready},
             {"backendCertificatePem", qs(s.deployment.backend_certificate_pem)},
             {"stage", qs(s.deployment.stage)}, {"finished", s.deployment.finished}}},
+        {"deploymentRecovery", QVariant::fromValue(rows(s.deployment_recovery, [](const auto &r) -> QVariantMap {
+            return {{"id", qs(r.id)}, {"method", qs(r.method)}, {"host", qs(r.host)},
+                {"port", r.port}, {"user", qs(r.user)}, {"origin", qs(r.origin)}, {"backendPort", r.backend_port},
+                {"routingMode", r.routing_mode}, {"upstreamName", qs(r.upstream_name)}, {"proxyAddress", qs(r.proxy_address)},
+                {"administratorCertificate", r.administrator_certificate},
+                {"certificate", qs(r.certificate)}};
+        }))},
         {"canCreate", s.can_create}, {"canApprove", s.can_approve}, {"requestsLoaded", s.requests_loaded}, {"canRoles", s.can_roles}, {"canCreateRoles", s.can_create_roles}, {"canAssign", s.can_assign},
         {"canAudit", s.can_audit}, {"revoked", s.revoked}, {"burned", s.burned}, {"revision", QVariant::fromValue(s.revision)},
         {"rolesActive", s.roles_active}, {"directoryAfter", qs(s.directory_after)}, {"auditAfter", QVariant::fromValue(s.audit_after)},
@@ -321,9 +328,19 @@ void Controller::inspectJoinCertificate(QString origin, QUrl certificate) {
 void Controller::closeDeploymentPreflight() {
     submit([&] { m_desktop->close_deployment_preflight(); });
 }
+void Controller::resumeDeployment(QString id, QString password) {
+    submit([&] { m_desktop->resume_deployment(rs(id), rs(password)); });
+}
+void Controller::dismissDeployment(QString id) {
+    submit([&] { m_desktop->dismiss_deployment(rs(id)); });
+}
+void Controller::saveDeploymentProxyAddress(QString id, QString address) {
+    submit([&] { m_desktop->save_deployment_proxy_address(rs(id), rs(address)); });
+}
 void Controller::prepareDeployment(QString name, QString origin, QString image, bool native,
                                    int backendPort, bool terminatingProxy, QString names, QString organization,
-                                   QUrl certificate, QUrl privateKey, QUrl ca, QString upstreamName) {
+                                   QUrl certificate, QUrl privateKey, QUrl ca, QString upstreamName,
+                                   QString proxyAddress) {
     submit([&] {
         if (backendPort < 0 || backendPort > 65535)
             throw std::runtime_error("Enter an HTTPS upstream port between 1 and 65535");
@@ -333,7 +350,8 @@ void Controller::prepareDeployment(QString name, QString origin, QString image, 
         }
         cords::DeploymentTransport transport{
             static_cast<uint16_t>(backendPort), terminatingProxy, rs(names), rs(organization),
-            rs(certificate.toLocalFile()), rs(privateKey.toLocalFile()), rs(ca.toLocalFile()), rs(upstreamName)
+            rs(certificate.toLocalFile()), rs(privateKey.toLocalFile()), rs(ca.toLocalFile()), rs(upstreamName),
+            rs(proxyAddress)
         };
         m_desktop->prepare_deployment(rs(name), rs(origin), rs(image), native,
             std::move(transport));
