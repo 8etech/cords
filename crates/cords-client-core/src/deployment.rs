@@ -136,13 +136,17 @@ impl Options {
         Ok(self)
     }
 
+    fn uses_custom_tls_config(&self) -> bool {
+        self.administrator.is_some() || !self.sans.is_empty() || !self.organization.is_empty()
+    }
+
     fn certificate_config(&self, directory: &str) -> Result<String> {
         if self.administrator.is_some() {
             return Ok(format!(
                 "\n[server.tls]\ncertificate = \"{directory}/chain.pem\"\nprivate_key = \"{directory}/key.pem\"\n"
             ));
         }
-        if self.sans.is_empty() && self.organization.is_empty() {
+        if !self.uses_custom_tls_config() {
             return Ok(String::new());
         }
         let mut config = format!(

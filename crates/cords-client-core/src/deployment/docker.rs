@@ -24,7 +24,7 @@ mod tests {
             "Price $5",
             4848,
             "fixture-secret",
-            false,
+            &Options::new(0, false, "", "")?,
         )?;
         let value: Value = serde_json::from_str(&compose)?;
         let postgres = &value["services"]["postgres"];
@@ -34,6 +34,16 @@ mod tests {
         assert_eq!(cords["platform"], "linux/arm64");
         assert_eq!(cords["environment"]["CORDS_SERVER__NAME"], "Price $$5");
         assert_eq!(cords["volumes"][0], "server-data:/var/lib/cords");
+        assert_eq!(
+            cords["healthcheck"]["test"],
+            json!([
+                "CMD",
+                "cords-server",
+                "healthcheck",
+                "--ca",
+                "/var/lib/cords/tls-certificate.pem"
+            ])
+        );
         assert_eq!(
             postgres["volumes"][0],
             "postgres-data:/var/lib/postgresql/data"
@@ -91,26 +101,70 @@ mod tests {
         assert!(Options::new(0, true, "", "").is_err());
         assert!(Options::new(0, false, "https://server.example", "").is_err());
 
-        let mut compose = render_compose(
+        let compose = render_compose(
             "image@sha256:digest",
             "linux/amd64",
             "https://server.example",
             "Fixture",
             5555,
             "fixture-secret",
-            true,
+            &options,
         )?;
-        if options.administrator.is_some() {
-            let mut doc: Value = serde_json::from_str(&compose)?;
-            let mut health = vec!["CMD".into(), "cords-server".into()];
-            health.extend(options.readiness_args(4848, "/var/lib/cords"));
-            doc["services"]["cords-server"]["healthcheck"]["test"] = json!(health);
-            compose = Zeroizing::new(serde_json::to_string(&doc)?);
-        }
         let doc: Value = serde_json::from_str(&compose)?;
         assert_eq!(
             doc["services"]["cords-server"]["volumes"][1],
             "./server.toml:/opt/cords/server.toml:ro"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compose_checks_administrator_tls_with_the_backend_hostname_and_ca() -> Result<()> {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+        let directory = tempfile::tempdir()?;
+        let mut root_params = CertificateParams::new(vec!["root.example".into()])?;
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root_key = KeyPair::generate()?;
+        let root_cert = root_params.self_signed(&root_key)?;
+        let root = Issuer::new(root_params, root_key);
+        let leaf_key = KeyPair::generate()?;
+        let leaf =
+            CertificateParams::new(vec!["backend.example".into()])?.signed_by(&leaf_key, &root)?;
+        let chain = directory.path().join("chain.pem");
+        let key = directory.path().join("key.pem");
+        let ca = directory.path().join("ca.pem");
+        std::fs::write(&chain, leaf.pem())?;
+        std::fs::write(&key, leaf_key.serialize_pem())?;
+        std::fs::write(&ca, root_cert.pem())?;
+
+        let origin = "https://frontend.example";
+        let files = super::super::certificate::CertificateFiles::load(&chain, &key, Some(&ca))?;
+        let options =
+            Options::new(5555, true, "", "")?.with_certificate(files, origin, "backend.example")?;
+        let compose = render_compose(
+            "image@sha256:digest",
+            "linux/amd64",
+            origin,
+            "Fixture",
+            5555,
+            "fixture-secret",
+            &options,
+        )?;
+        let doc: Value = serde_json::from_str(&compose)?;
+        assert_eq!(
+            doc["services"]["cords-server"]["healthcheck"]["test"],
+            json!([
+                "CMD",
+                "cords-server",
+                "healthcheck",
+                "--url",
+                "https://backend.example/health/ready",
+                "--connect-to",
+                "127.0.0.1:4848",
+                "--ca",
+                "/var/lib/cords/admin-tls/ca.pem"
+            ])
         );
         Ok(())
     }
@@ -284,7 +338,7 @@ impl DockerPlan {
             name,
             port,
             &password,
-            server_config.is_some(),
+            &options,
         )?;
         let (host, ssh_port, user) = session.target();
         Ok(Self {
@@ -551,14 +605,22 @@ fn render_compose(
     name: &str,
     port: u16,
     password: &str,
-    custom_tls: bool,
+    options: &Options,
 ) -> Result<Zeroizing<String>> {
     // JSON is a valid Compose document. Literal dollar signs in user input
     // must survive Compose interpolation.
     let name = name.replace('$', "$$");
     let mut server_mounts = vec!["server-data:/var/lib/cords"];
-    if custom_tls {
+    if options.uses_custom_tls_config() {
         server_mounts.push("./server.toml:/opt/cords/server.toml:ro");
+    }
+    let mut healthcheck = vec!["CMD".into(), "cords-server".into()];
+    if options.administrator.is_some() {
+        healthcheck.extend(options.readiness_args(4848, "/var/lib/cords"));
+    } else {
+        healthcheck.extend(
+            ["healthcheck", "--ca", "/var/lib/cords/tls-certificate.pem"].map(str::to_owned),
+        );
     }
     let document = json!({
         "services": {
@@ -579,8 +641,7 @@ fn render_compose(
                 },
                 "depends_on": { "postgres": { "condition": "service_healthy" } },
                 "volumes": server_mounts, "ports": [format!("{port}:4848")],
-                "healthcheck": { "test": ["CMD", "cords-server", "healthcheck", "--ca",
-                    "/var/lib/cords/tls-certificate.pem"], "interval": "5s", "timeout": "4s", "retries": 24 },
+                "healthcheck": { "test": healthcheck, "interval": "5s", "timeout": "4s", "retries": 24 },
             }
         },
         "volumes": { "server-data": {}, "postgres-data": {} }
