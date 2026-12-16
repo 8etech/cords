@@ -218,4 +218,7 @@ verification uses the pinned Cords release policy. Development builds can
 use an explicitly designated HTTPS registry, scoped CA, and separate
 development signing credentials. See
 [`scripts/build-development-oci.sh`](../scripts/build-development-oci.sh).
+The deployment development branch runs Linux release packaging in Forgejo.
+Use a separate development-profile desktop package when exercising a signed
+development registry against a disposable deployment host.
 Production acceptance remains withheld.

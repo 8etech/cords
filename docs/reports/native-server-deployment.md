@@ -1,5 +1,112 @@
 # Native server deployment implementation and acceptance
 
+## Disposable infrastructure recovery and development CI
+
+The libvirt DHCP failure had two observed conditions. The shared host's
+`default.hostsfile` and `default.addnhosts` were owned by `root:root` with
+mode `0600` and base ACL entries `user::rw-`, `group::---` and
+`other::---`. The `dnsmasq` service account could not read either file.
+The operator approved adding `user:dnsmasq:r--` to exactly those files
+and sending SIGHUP to the `default.conf` dnsmasq process. Its journal
+confirmed both files reloaded. A guest reboot still sent DHCP requests
+without a reply.
+
+The bridge `virbr0` had no firewalld zone assignment. Its fallback
+`public` zone did not allow DHCP. After inspecting the existing `libvirt`
+zone, the operator approved assigning only `virbr0` to that zone at runtime.
+The builder's original MAC received `192.168.122.89/24` and strict SSH
+connected using the existing host key. The zone has no permanent assignment
+for `virbr0`, so the runtime repair can be lost on reload if libvirt does not
+reapply it. Both ACLs and original file inodes survived the targeted dnsmasq
+reload and guest reboot. Libvirt did not regenerate either file during this
+test. Whether regeneration preserves the ACL remains unverified.
+
+Development revision `eea35077912cd3b41c80bb869bf76bbbe8bde6c2` adds a
+Linux packaging workflow limited to `codex/persistent-deployment-recovery`.
+The existing checks workflow listens to `main`, version tags and pull
+requests. [Forgejo run 53](https://pubcode.archuser.org/8etech/cords/actions/runs/53)
+completed successfully on the Linux runner and uploaded artifact 684.
+The repository UI continued to report no matching online `windows-latest`
+runner. Windows was built independently on the workstation.
+
+| Development artifact | SHA-256 |
+| --- | --- |
+| Source archive `source-eea3507.tar.gz` | `46c206757d8f7777011aef50f1be165d15919eda899128dfd34e5b4dd96a04af` |
+| Forgejo Linux AMD64 package, run 53 | `d95e4819f504f7b814d88a023e89a7ace8cb194f6e04849e815b18420223d3ba` |
+| Linux AMD64 development build for the signed local registry | `95e12069121c4931bdc2d17ff4a44bc96bbe42ba392394760bfb9e462012d690` |
+| Windows AMD64 development package | `eefa85150eebdd61301f9990ec4696252fcd119748a412fa96aa7cd9407d6702` |
+
+The server build inputs are unchanged from `171bb2f`. The AMD64
+`sha256:17b0acee7562aa36885e450ca4066d40c88b677f8427713b043e42d59a0120ae`
+and ARM64
+`sha256:833db90ce6ae2d637805163ec33707ddf8388b6325e1a8993afb735304f4668c`
+development manifests were verified again against the scoped development
+signing key and registry CA. Development signatures use the existing
+private-registry policy without a public transparency log.
+
+The packaged Linux default Docker procedure passed on the restored Ubuntu
+AMD64 guest. The `171bb2f` app retained Docker and automatically generated
+TLS, presented installation review, completed verified readiness and owner
+enrollment, and opened the server in the sidebar. It sent ordinary and
+encrypted messages and uploaded an attachment. After recreating only the
+Cords container and restarting the desktop with `eea3507`, the TLS
+certificate and signing identity matched, the attachment downloaded
+byte-for-byte, and a new encrypted message was accepted. The original
+timeout evidence remains recorded below. Screenshots use the
+`continued-default-*` prefix under the existing local deployment artifacts.
+
+Packaged reverse-proxy recovery with generated TLS passed on the same Ubuntu
+AMD64 guest using `eea3507`. With the HTTPS frontend offline, Cords saved the
+verified readiness checkpoint and exported the Nginx configuration and
+backend certificate. After a full desktop restart and configuration of the
+frontend, the wizard resumed the original project, independently verified
+the frontend certificate and the Cords signing identity, and enrolled the
+owner after fresh SSH authentication. Both container IDs and the signing
+fingerprint matched across recovery. An encrypted message and an attachment
+were accepted through Nginx, and the downloaded bytes matched the source.
+The packaged observation did not independently establish a WSS upgrade.
+Screenshots use the `continued-recovery-auto-*` prefix.
+
+The first administrator TLS run returned HTTP 204 from the backend over
+verified HTTPS, but Compose failed readiness with `UnknownIssuer`.
+`cd2f13b` renders the administrator hostname, loopback connection address
+and CA into the real Compose healthcheck. The five Docker deployment unit
+tests passed, including a private CA and distinct backend hostname
+regression. The corrected command returned success in the preserved failed
+fixture without replacing either container.
+
+The `cd2f13b` Linux development package then passed the administrator TLS
+recovery on a fresh disposable project. Compose reached healthy with the
+configured CA, SNI name and loopback socket. The wizard saved a verified
+checkpoint while the frontend refused connections. The operator copied
+and saved the generated Nginx configuration and exported a public
+certificate that matched the installed leaf. After a full desktop restart,
+Cords verified the restored proxy's separate frontend certificate and the
+original Cords signing key, prompted for fresh SSH authentication, enrolled
+the owner, and opened the server. PostgreSQL and Cords container IDs and the
+signing identity matched before and after recovery. An encrypted message
+and attachment were accepted through Nginx. The native save produced
+bytes identical to the original fixture. Screenshots use the
+`continued-admin-fixed-*` prefix.
+
+[Forgejo run 54](https://pubcode.archuser.org/8etech/cords/actions/runs/54)
+passed and published Linux artifact 685 with source revision
+`cd2f13bd15999fc0f94a79d1362062952eb85512`. The Windows development
+package was built locally and all four Qt CTest targets passed.
+
+| `cd2f13b` artifact | SHA-256 |
+| --- | --- |
+| Forgejo Linux release-profile package, artifact 685 | `41e5cc83cb439e1fb74d402c683f9a9e7739b36f93237cd0425f4a83ded908cf` |
+| Linux AMD64 development package | `4e49aa44377c2c12bc768ee099acc6bac463e612d1e7f69868e8c620bfbd230c` |
+| Windows AMD64 development package | `d513609b969b5ab5840844cc4ed5d9a7720b2fbdbf41fe30da23ed159312eacf` |
+
+The targeted Linux attachment-publication regression passed on the guest.
+Live packaged WSS upgrade, administrator certificate drag-and-drop,
+and already-enrolled or dismissed recovery records still require live
+verification. The separate Debian `UnknownIssuer` observation remains
+unresolved. Existing platform and approval-gated records below retain
+their original scope.
+
 ## Persistent deployment recovery
 
 `38efec1313cce9c37a17746ffe4a6dfe1aa6c6c4` adds account-vault recovery of
