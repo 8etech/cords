@@ -1,5 +1,54 @@
 # Native server deployment implementation and acceptance
 
+## Closure follow-up on the accepted candidate
+
+The installed `cd2f13b` package and existing signed OCI artifacts were reused.
+[Forgejo run 54](https://pubcode.archuser.org/8etech/cords/actions/runs/54)
+remains the build record for that candidate.
+[Run 55](https://pubcode.archuser.org/8etech/cords/actions/runs/55) also passed
+on the subsequent documentation revision `f25a074`.
+
+| Procedure | Result |
+| --- | --- |
+| Direct Docker, administrator TLS, both Nginx recovery modes, enrollment, persistence and attachment integrity | Accepted within the packaged Ubuntu AMD64 scope below. Native Debian, native openSUSE and emulated ARM64 retain their separately recorded scopes. |
+| Packaged WSS on direct HTTPS, TLS passthrough and terminating Nginx | **BLOCKED by client implementation.** The Qt runtime schedules HTTPS history synchronization every three seconds across tracked servers. The Rust WSS subscription is available to the legacy bridge and developer client, and the Qt runtime never calls it. There were zero WebSocket upgrades in the two recovered Nginx access logs. A successful submission or an arriving message alone cannot establish WSS delivery. Reconnection and restart remain part of the packaged WSS procedure. |
+| Normal Join after recovery | The packaged Join dialog independently verified the claimed administrator TLS server, signed owner, signing identity and frontend certificate. Verification stopped at the admission confirmation. See `screenshots/admin-tls/closure-join-result.png` in the development evidence directory. |
+| Saved recovery edge cases | An unavailable frontend retained its checkpoint through a desktop restart in both accepted recovery runs. The already-enrolled case and dismissal against an actual installed server remain open. The vault regression covers persistence of local dismissal. |
+| Certificate interaction | The existing picker and persisted certificate installation evidence remains accepted. Native X11 drag attempts using a separate Qt file-URL source did not visibly select the chain, key or CA on this fixture. The drag source has no independent successful drop control yet, so drag-and-drop remains unverified. Replacement, picker cancellation and configuration round-trip need dedicated observations. |
+| Other outstanding coverage | Packaged Windows deployment, the remaining privilege and prerequisite configurations, physical ARM64, Raspberry Pi OS 64-bit and openSUSE ARM64 remain separate. Existing attachment approval gates remain **BLOCKED**. |
+
+### Disposable infrastructure follow-up
+
+Read-only SSH confirmed openSUSE Tumbleweed with libvirt
+`12.10.0-1.2`, firewalld `2.5.2-1.2` and dnsmasq `2.93-4.1`.
+The `default` NAT network remains active and autostart-enabled, with
+`virbr0` in `libvirt` at runtime and absent from that zone's permanent
+interface list. DHCP acknowledgements continued for the builder. The two
+files retained their original inodes and the approved dnsmasq read ACL.
+SELinux remained enforcing.
+
+The installed upstream libvirt version regenerates both dnsmasq files by
+writing a new file at mode `0600` and renaming it over the original.
+The rewrite does not copy the old inode's ACL, which explains why the
+current ACL should be treated as temporary. An upstream fix changes the
+generated mode to `0644`. A distribution package carrying that fix is the
+supported path to evaluate during maintenance. No regeneration or package
+upgrade was forced on the shared host.
+[libvirt 12.10.0 dnsmasq code](https://github.com/libvirt/libvirt/blob/v12.10.0/src/util/virdnsmasq.c)
+[Atomic rewrite implementation](https://github.com/libvirt/libvirt/blob/v12.10.0/src/util/virfile.c)
+[Upstream permission fix](https://lists.libvirt.org/archives/list/devel%40lists.libvirt.org/message/LANTUFJN6EXREHIHK43YXA4POUZA3EEH/)
+
+The persistent network XML has no explicit zone. Libvirt documents
+`libvirt` as the default for a NAT bridge and supports explicitly setting
+that zone in the network XML. The runtime assignment repaired DHCP, but
+the available journal did not establish why the automatic assignment
+was absent. Reload behavior was not induced. If investigation establishes
+that a persistent explicit assignment is needed, scope it to
+`bridge/@zone` on the `default` network, save the inactive XML first,
+and restore that definition for rollback. Schedule any activation
+requiring a network restart as separate approved maintenance.
+[Libvirt network XML](https://libvirt.org/formatnetwork.html)
+
 ## Disposable infrastructure recovery and development CI
 
 The libvirt DHCP failure had two observed conditions. The shared host's
