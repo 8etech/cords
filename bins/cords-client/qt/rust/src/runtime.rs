@@ -654,6 +654,7 @@ impl Worker {
                         .await?;
                     self.view.recorded_attachment_submission =
                         self.view.recorded_attachment_submission.wrapping_add(1);
+                    self.live_pending.insert(upload.scope.server);
                     self.view.notice = "Attachment message queued".into();
                 }
                 AttachmentCompletion::Download {
