@@ -83,6 +83,23 @@ stalled-TLS tests are separate from an actual workstation lock/suspend test.
 
 ## Native notification boundary
 
+The Rust worker opens one authenticated WSS connection per admitted server in
+the unlocked account. The connection uses that origin's existing TLS trust.
+An upgrade or an existing `route.advanced` notification schedules HTTPS
+synchronization on the originating server. Nearby notifications in the queue
+coalesce by server. The single vault worker advances existing cursors, applies
+membership and MLS state, reconciles sends, and publishes the Qt snapshot.
+Socket tasks never mutate the vault. Lock, shutdown and server removal close
+their corresponding subscriptions, and stale events cannot cross accounts.
+
+Each connection attempt has a ten-second deadline and failed attempts back off
+from three to thirty seconds. The worker checks due deadlines on its existing
+three-second scheduler. Initial history and reconnect use HTTPS. When WSS is
+unavailable, a server becomes eligible for HTTPS fallback every fifteen
+seconds, and a healthy subscription has a sixty-second idle reconciliation
+deadline. HTTPS reconciliation also covers server changes that do not emit a
+route notification. Server access remains available when only WSS is down.
+
 Rust classifies newly synchronized authenticated messages, suppresses initial
 history, duplicates, own-account messages, focused conversations, locked content,
 muted servers/channels and app Do Not Disturb. Preferences remain in the sealed

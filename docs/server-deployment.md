@@ -176,6 +176,15 @@ server {
 [WebSocket proxying](https://nginx.org/en/docs/http/websocket.html) ·
 [Stream proxying](https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html)
 
+## Verify live updates
+
+For live desktop updates, the same public origin must support WSS on
+`/api/v1/events`. TLS passthrough carries the upgrade to Cords unchanged.
+A terminating proxy must forward the upgrade over its verified HTTPS upstream.
+If the upgrade temporarily fails, the desktop retries in the background
+and reconciles activity over HTTPS. When checking a proxy, correlate an
+HTTP 101 response with delivery in an independent recipient session.
+
 ## Recover a deployment
 
 Cancellation takes effect at an operation boundary. Use the retry action in

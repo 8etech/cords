@@ -1,5 +1,58 @@
 # Native server deployment implementation and acceptance
 
+## Native WSS integration follow-up
+
+`d6d7273f60d171f2c2f21d0d9df5e08ed9126aec` integrates the existing Rust
+WSS subscription into the Qt worker. It keeps one connection per admitted
+server, schedules HTTPS cursor reconciliation on activity and reconnection,
+and uses generation checks and task cancellation at the account boundary.
+The Windows working-tree Rust bridge suite passed 10 tests, including the
+two new subscription lifecycle tests. The independent Rust TLS and
+PostgreSQL test passed at `1852a41`. It observed MLS traffic through a
+background server subscription, retained the foreground server, closed the
+socket when its receiver was dropped, recovered an event missed during
+disconnection and verified that another sync did not re-emit it.
+
+| Package or CI result | Evidence |
+| --- | --- |
+| Hosted Linux `d6d7273` | [Run 57](https://pubcode.archuser.org/8etech/cords/actions/runs/57) passed, artifact 688. Package SHA-256 `16e53e48f3ee7df06a5a953e08933727db7c0feb9614c2b3bd57f7037460b711`. |
+| Linux AMD64 development `d6d7273` | Package SHA-256 `f12ea823b56d74d13457286f6c6b432a453b3ace0510f364a24ce025218e0416`. On the disposable guest the initial parallel link was killed. Serial packaging completed. The separate initial guest CTest run failed native-media and timed out in native-controller. |
+| Windows AMD64 development `d6d7273` | All four Qt CTest targets passed. Package SHA-256 `5e8e075a1d74a3cea61acce9bafd92f703908f29bae26185a6ebcedebf75f1cd`. |
+| Hosted Linux scheduling follow-up `25c3a26` | [Run 58](https://pubcode.archuser.org/8etech/cords/actions/runs/58) passed, artifact 689. Published package checksum `5e0630d25f2619c9f5b0e6e64b548ba1f88fedc237997f9069bc8d4fb911d643`. |
+
+On December 18 the hosted Linux package recorded `GET /api/v1/events`
+with HTTP 101 at both existing terminating Nginx fixtures when the
+account vault reopened. This supersedes the zero-upgrade result only
+for the WSS-enabled candidate. Two independent Linux development-package
+sessions established ordinary Join and owner approval on the administrator
+TLS proxy. The recipient loaded the public channel, then passively received
+several messages without clicking Refresh. Nginx recorded the corresponding
+event submissions and cursor-based reads seconds apart, within one healthy
+maintenance interval. The recipient's unsent draft stayed intact during
+incoming delivery. Both sessions upgraded again after restarting only Cords
+on the server, and the fingerprint matched the pre-restart value. The
+recipient displayed a new message after that restart and another after
+reopening its own vault in a fresh process. Screenshots use the `wss-peer-*`
+prefix in the existing disposable development evidence directory.
+
+The recipient saved the public attachment byte-for-byte. The first send
+stayed queued until periodic reconciliation because staging the uploaded
+objects did not wake the worker. `7fc27c8` schedules synchronization of
+the originating server immediately after the attachment is durably queued.
+The fix needs its own packaged timing check. Direct and passthrough
+recipient-side delivery, packaged MLS delivery and simultaneous transfer
+coverage remain open. This evidence does not close the independent desktop,
+recovery, platform or approval-gated procedures below.
+
+Read-only openSUSE Build Service inspection found the dnsmasq fix
+(`bsc#1295718`) in Factory source revision 454 and a matching Factory
+x86-64 build of `libvirt-daemon-driver-network-12.10.0-2.1`, newer than
+the installed `12.10.0-1.2`. This is a maintenance candidate. Verify the
+package in the configured repository and schedule any installation
+separately. The shared host was left unchanged.
+[Factory changelog](https://api.opensuse.org/public/source/openSUSE:Factory/libvirt/libvirt.changes)
+[Factory binaries](https://api.opensuse.org/public/build/openSUSE:Factory/standard/x86_64/libvirt)
+
 ## Closure follow-up on the accepted candidate
 
 The installed `cd2f13b` package and existing signed OCI artifacts were reused.
