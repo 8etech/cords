@@ -51,8 +51,15 @@ approximately four seconds after Send and saved it byte-for-byte.
 Screenshots use the `wss-fixed-attachment-*` prefix.
 
 The previous signed server manifests were reused. The changes affect client
-code, server test code and documentation. Direct and passthrough packaged
-recipient-side delivery and simultaneous transfer coverage remain open.
+code, server test code and documentation. The synthetic recipient also joined
+the direct HTTPS fixture using its independently retrieved public certificate.
+The already-open second packaged session displayed the new public marker over
+the direct origin without a manual refresh. The direct fixture has no HTTP
+upgrade access log, so this observation does not close the direct WSS gate.
+The owner UI displayed a cached-profile `UnknownIssuer` notice for direct
+discovery while the new message was visible. Its cause and any relationship
+to the historical Debian notice remain unverified. Passthrough and
+simultaneous transfer coverage remain open.
 The already-enrolled and dismissal recovery cases, certificate interaction,
 Windows deployment and approval-gated procedures retain their separate
 acceptance requirements.
