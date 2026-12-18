@@ -517,7 +517,7 @@ impl Worker {
                     worker.execute(envelope, &lock, &mut input).await;
                     previous = Instant::now();
                 }
-                Some(event) = events.recv() => {
+                Some(event) = events.recv(), if worker.live_pending.is_empty() => {
                     worker.live_pending.extend(worker.live.receive(event));
                     for _ in 0..127 {
                         let Ok(event) = events.try_recv() else { break };
