@@ -19,6 +19,9 @@ disconnection and verified that another sync did not re-emit it.
 | Linux AMD64 development `d6d7273` | Package SHA-256 `f12ea823b56d74d13457286f6c6b432a453b3ace0510f364a24ce025218e0416`. On the disposable guest the initial parallel link was killed. Serial packaging completed. The separate initial guest CTest run failed native-media and timed out in native-controller. |
 | Windows AMD64 development `d6d7273` | All four Qt CTest targets passed. Package SHA-256 `5e8e075a1d74a3cea61acce9bafd92f703908f29bae26185a6ebcedebf75f1cd`. |
 | Hosted Linux scheduling follow-up `25c3a26` | [Run 58](https://pubcode.archuser.org/8etech/cords/actions/runs/58) passed, artifact 689. Published package checksum `5e0630d25f2619c9f5b0e6e64b548ba1f88fedc237997f9069bc8d4fb911d643`. |
+| Linux AMD64 development `7fc27c8` | Package SHA-256 `0eb6c887c7be8a714fab593db86f59a393c34580a5fa81ec93b9a1e2c22050c8`. The guest's earlier media failure passed on rerun. Native-controller still reached its 120-second timeout. |
+| Windows AMD64 development `7fc27c8` | All four local Qt CTest targets passed. Package SHA-256 `0e6d6e489d436fbc5714e21f35c840ae1637534206ddcceb3b8be2c41f1b3320`. |
+| Hosted Linux with attachment scheduling fix | [Run 61](https://pubcode.archuser.org/8etech/cords/actions/runs/61) passed on documentation revision `05a6d10`, artifact 691. Package SHA-256 `0f6806d9522a4a34e1c8e356ec83be68768c68d42d5fac435ae1f5f740ecdde4`. Run 60 was cancelled. |
 
 On December 18 the hosted Linux package recorded `GET /api/v1/events`
 with HTTP 101 at both existing terminating Nginx fixtures when the
@@ -39,10 +42,20 @@ The recipient saved the public attachment byte-for-byte. The first send
 stayed queued until periodic reconciliation because staging the uploaded
 objects did not wake the worker. `7fc27c8` schedules synchronization of
 the originating server immediately after the attachment is durably queued.
-The fix needs its own packaged timing check. Direct and passthrough
-recipient-side delivery, packaged MLS delivery and simultaneous transfer
-coverage remain open. This evidence does not close the independent desktop,
-recovery, platform or approval-gated procedures below.
+The owner also enrolled the independent recipient's device in the encrypted
+channel through the native roster interface. The recipient received a new
+MLS message without refreshing. With the `7fc27c8` sender and `d6d7273`
+recipient, Nginx recorded the encrypted attachment upload and message
+submission in successive seconds. The recipient showed the attachment
+approximately four seconds after Send and saved it byte-for-byte.
+Screenshots use the `wss-fixed-attachment-*` prefix.
+
+The previous signed server manifests were reused. The changes affect client
+code, server test code and documentation. Direct and passthrough packaged
+recipient-side delivery and simultaneous transfer coverage remain open.
+The already-enrolled and dismissal recovery cases, certificate interaction,
+Windows deployment and approval-gated procedures retain their separate
+acceptance requirements.
 
 Read-only openSUSE Build Service inspection found the dnsmasq fix
 (`bsc#1295718`) in Factory source revision 454 and a matching Factory
