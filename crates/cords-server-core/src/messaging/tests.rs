@@ -870,14 +870,16 @@ async fn independent_tls_clients_admission_mls_multiserver_departure_archive_and
     assert_eq!(owner.status().server_id, foreground);
     owner.select_server(&pin1).await?;
     owner.authenticate().await?;
+    let restored = owner.history(&route).await?;
+    assert!(restored.iter().any(|item| {
+        item.message_id == background && item.body == "background encrypted acceptance marker"
+    }));
     assert_eq!(
-        owner
-            .history(&route)
-            .await?
+        restored
             .last()
-            .context("missing original cache")?
-            .body,
-        "background encrypted acceptance marker"
+            .context("missing reconciled cache")?
+            .message_id,
+        missed
     );
     assert!(member.remove_server(&pin1, false).await?.remote_confirmed);
     assert!(member.servers().is_empty());
