@@ -818,9 +818,21 @@ async fn independent_tls_clients_admission_mls_multiserver_departure_archive_and
     owner.claim_ownership(&code2).await?;
     assert_eq!(owner.servers().len(), 2);
     let foreground = owner.status().server_id;
+    let (_foreground_socket, foreground_notices) = owner
+        .notification_connection(&foreground)?
+        .context("missing foreground notification connection")?
+        .await?;
+    let (background_socket, mut background_notices) = owner
+        .notification_connection(&pin1)?
+        .context("missing background notification connection")?
+        .await?;
     let background = member
         .send(&route, "background encrypted acceptance marker")
         .await?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), background_notices.recv()).await?,
+        Some(cords_client_core::client::Notification::Advanced)
+    ));
     let synchronized = owner.synchronize_server(&pin1).await?;
     assert!(
         synchronized
@@ -828,6 +840,31 @@ async fn independent_tls_clients_admission_mls_multiserver_departure_archive_and
             .iter()
             .any(|item| item.message_id == background)
     );
+    drop(background_notices);
+    tokio::time::timeout(Duration::from_secs(5), background_socket).await??;
+    let missed = member.send(&route, "missed while disconnected").await?;
+    let (_reconnected_socket, _reconnected_notices) = owner
+        .notification_connection(&pin1)?
+        .context("missing reconnect session")?
+        .await?;
+    let reconciled = owner.synchronize_server(&pin1).await?;
+    assert_eq!(
+        reconciled
+            .messages
+            .iter()
+            .filter(|item| item.message_id == missed)
+            .count(),
+        1
+    );
+    assert!(
+        !owner
+            .synchronize_server(&pin1)
+            .await?
+            .messages
+            .iter()
+            .any(|item| item.message_id == missed)
+    );
+    drop(foreground_notices);
     assert_eq!(owner.status().server_id, foreground);
     owner.reload().await?;
     assert_eq!(owner.status().server_id, foreground);

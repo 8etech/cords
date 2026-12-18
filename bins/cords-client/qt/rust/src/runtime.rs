@@ -1,6 +1,7 @@
 //! Single-owner orchestration over the existing Client, independent of Qt headers.
 use crate::download_publication::{DownloadPublication, private_file};
 use crate::ffi;
+use crate::live::Live;
 use anyhow::{Context as _, Result, ensure};
 use cords_client_core::notifications::{self, Approved, Classifier};
 use cords_client_core::{
@@ -16,7 +17,7 @@ use cords_protocol::{
     roles::{Permission, RoleCatalog, RoleChangeRequest},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -378,6 +379,8 @@ pub(super) struct Worker {
     transfer_serial: u32,
     transfer_progress: watch::Sender<TransferProgress>,
     transfer_jobs: tokio::task::JoinSet<Result<AttachmentCompletion>>,
+    live: Live,
+    live_pending: BTreeSet<String>,
     environment: Arc<Environment>,
     alerts: Arc<Mutex<VecDeque<ffi::Alert>>>,
     classifier: Classifier,
@@ -424,6 +427,7 @@ impl Worker {
             }
         };
         let (transfer_progress, mut progress) = watch::channel(TransferProgress::default());
+        let (live_events, mut events) = mpsc::channel(128);
         let mut worker = Self {
             registry,
             client: None,
@@ -448,6 +452,8 @@ impl Worker {
             transfer_serial: 0,
             transfer_progress,
             transfer_jobs: tokio::task::JoinSet::new(),
+            live: Live::new(live_events),
+            live_pending: BTreeSet::new(),
             environment,
             alerts,
             classifier: Classifier::default(),
@@ -476,6 +482,11 @@ impl Worker {
         loop {
             if stopping.load(Ordering::Acquire) {
                 break;
+            }
+            if let Some(client) = &worker.client
+                && let Err(error) = worker.live.update(client)
+            {
+                worker.view.error = format!("Cannot prepare live connection: {error:#}");
             }
             tokio::select! {
                 biased;
@@ -506,6 +517,13 @@ impl Worker {
                     worker.execute(envelope, &lock, &mut input).await;
                     previous = Instant::now();
                 }
+                Some(event) = events.recv() => {
+                    worker.live_pending.extend(worker.live.receive(event));
+                    for _ in 0..127 {
+                        let Ok(event) = events.try_recv() else { break };
+                        worker.live_pending.extend(worker.live.receive(event));
+                    }
+                }
                 _ = tick.tick() => {
                     let now = Instant::now();
                     if activity.swap(false, Ordering::AcqRel) { worker.last_activity = now; }
@@ -516,24 +534,20 @@ impl Worker {
                         worker.close(false).await;
                         worker.view.notice = "Account locked".into();
                     } else {
-                        let result = tokio::select! {
-                            biased;
-                            () = lock.wait() => None,
-                            result = worker.synchronize_next() => Some(result),
-                        };
-                        let Some(result) = result else {
-                            worker.priority_close(&lock, &mut input).await;
+                        if !worker.run_background_sync(None, &lock, &mut input).await {
                             continue;
-                        };
-                        if let Err(error) = result {
-                            worker.close(false).await;
-                            worker.view.error = format!("Storage recovery failed; account locked: {error:#}");
                         }
                     }
                     // Network work is not evidence of operating-system suspend.
                     previous = Instant::now();
                     if let Err(error) = worker.refresh().await { worker.view.error = format!("Refresh failed: {error:#}"); }
                     worker.publish();
+                }
+                () = std::future::ready(()), if !worker.live_pending.is_empty() => {
+                    if let Some(server) = worker.live_pending.pop_first() {
+                        worker.run_background_sync(Some(&server), &lock, &mut input).await;
+                        previous = Instant::now();
+                    }
                 }
             }
         }
@@ -739,7 +753,38 @@ impl Worker {
         }
     }
 
-    async fn synchronize_next(&mut self) -> Result<()> {
+    async fn run_background_sync(
+        &mut self,
+        server: Option<&str>,
+        lock: &LockSignal,
+        input: &mut mpsc::Receiver<Envelope>,
+    ) -> bool {
+        let result = tokio::select! {
+            biased;
+            () = lock.wait() => None,
+            result = self.synchronize_next(server) => Some(result),
+        };
+        match result {
+            None => {
+                self.priority_close(lock, input).await;
+                return false;
+            }
+            Some(Err(error)) => {
+                self.close(false).await;
+                self.view.error = format!("Storage recovery failed; account locked: {error:#}");
+            }
+            Some(Ok(())) => {}
+        }
+        if server.is_some() {
+            if let Err(error) = self.refresh().await {
+                self.view.error = format!("Refresh failed: {error:#}");
+            }
+            self.publish();
+        }
+        self.client.is_some() || server.is_none()
+    }
+
+    async fn synchronize_next(&mut self, live_server: Option<&str>) -> Result<()> {
         let started = Instant::now();
         let Some(client) = self.client.as_mut() else {
             return Ok(());
@@ -750,7 +795,13 @@ impl Worker {
         let servers: Vec<_> = client
             .servers()
             .into_iter()
-            .filter(|server| !server.archived)
+            .filter(|server| {
+                !server.archived
+                    && live_server.map_or_else(
+                        || self.live.sync_due(&server.server_id),
+                        |id| id == server.server_id && server.admission_state == "active",
+                    )
+            })
             .collect();
         if servers.is_empty() {
             return Ok(());
@@ -758,7 +809,9 @@ impl Worker {
         self.sync_cursor %= servers.len();
         let pending = servers[self.sync_cursor].admission_state == "pending";
         let id = &servers[self.sync_cursor].server_id;
-        self.sync_cursor = (self.sync_cursor + 1) % servers.len();
+        if live_server.is_none() {
+            self.sync_cursor = (self.sync_cursor + 1) % servers.len();
+        }
         // Admission checks use possession challenges; bound their background rate.
         if pending
             && self
@@ -792,6 +845,10 @@ impl Worker {
                 health.1 = format!("{error:#}");
                 client.reload().await?;
             }
+        }
+        self.live.synced(id);
+        if live_server.is_some() {
+            return Ok(());
         }
         // Metadata is lower priority than relay synchronization. One page or
         // profile per tick shares the existing 30-second scheduling budget.
@@ -1003,6 +1060,8 @@ impl Worker {
         Ok(())
     }
     async fn close(&mut self, sign_out: bool) {
+        self.live.clear();
+        self.live_pending.clear();
         self.transfer_jobs.shutdown().await;
         let mut failure = None;
         if let Some(mut client) = self.client.take() {

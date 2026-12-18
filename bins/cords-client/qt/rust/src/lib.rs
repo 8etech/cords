@@ -5,6 +5,7 @@
 
 mod avatar;
 mod download_publication;
+mod live;
 mod media;
 mod runtime;
 mod startup;

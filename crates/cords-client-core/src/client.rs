@@ -770,9 +770,9 @@ impl Client {
         self.http_for(&self.durable.origin)
     }
 
-    fn active_tls(&self) -> Arc<rustls::ClientConfig> {
+    fn tls_for(&self, origin: &str) -> Arc<rustls::ClientConfig> {
         self.origin_transports
-            .get(&self.durable.origin)
+            .get(origin)
             .map_or_else(|| self.tls.clone(), |transport| transport.tls.clone())
     }
 
@@ -4900,26 +4900,76 @@ impl Client {
         tokio::sync::mpsc::Receiver<Notification>,
     )> {
         self.ensure_session().await?;
-        let url = format!(
-            "{}/api/v1/events",
-            self.durable.origin.replacen("https://", "wss://", 1)
-        );
+        self.notification_connection(&self.durable.server_id)?
+            .context("no current session for WebSocket notifications")?
+            .await
+    }
+
+    /// Prepare an owned WSS connection for an admitted server without switching
+    /// the foreground or borrowing the vault during the network handshake.
+    /// A missing or expired session requires normal HTTPS synchronization first.
+    ///
+    /// # Errors
+    /// Returns an error if the clock or WebSocket request is invalid.
+    pub fn notification_connection(
+        &self,
+        server_id: &str,
+    ) -> Result<
+        Option<
+            impl Future<
+                Output = Result<(
+                    tokio::task::JoinHandle<()>,
+                    tokio::sync::mpsc::Receiver<Notification>,
+                )>,
+            > + use<>,
+        >,
+    > {
+        if self.durable.burned || self.durable.revoked {
+            return Ok(None);
+        }
+        let (origin, admission, session) = if self.durable.server_id == server_id {
+            (
+                &self.durable.origin,
+                &self.durable.admission_state,
+                &self.durable.session,
+            )
+        } else if let Some(server) = self.durable.servers.get(server_id) {
+            (&server.origin, &server.admission_state, &server.session)
+        } else {
+            return Ok(None);
+        };
+        let renewal_time = now()?.saturating_add(5);
+        let Some(session) = session
+            .as_ref()
+            .filter(|session| session.expires_at > renewal_time)
+        else {
+            return Ok(None);
+        };
+        if admission != "active" || origin.is_empty() {
+            return Ok(None);
+        }
+        let url = format!("{}/api/v1/events", origin.replacen("https://", "wss://", 1));
         let mut request = url.into_client_request()?;
         request.headers_mut().insert(
             "authorization",
-            format!(
-                "Bearer {}",
-                self.durable
-                    .session
-                    .as_ref()
-                    .context("not authenticated")?
-                    .token
-            )
-            .parse()?,
+            format!("Bearer {}", session.token).parse()?,
         );
         request
             .headers_mut()
             .insert("sec-websocket-protocol", WS_PROTOCOL.parse()?);
+        Ok(Some(Self::connect_notifications(
+            request,
+            self.tls_for(origin),
+        )))
+    }
+
+    async fn connect_notifications(
+        request: tokio_tungstenite::tungstenite::handshake::client::Request,
+        tls: Arc<rustls::ClientConfig>,
+    ) -> Result<(
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<Notification>,
+    )> {
         let mut socket_config =
             tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         socket_config.max_message_size = Some(4096);
@@ -4928,7 +4978,7 @@ impl Client {
             request,
             Some(socket_config),
             false,
-            Some(Connector::Rustls(self.active_tls())),
+            Some(Connector::Rustls(tls)),
         )
         .await?;
         ensure!(
@@ -4940,7 +4990,14 @@ impl Client {
         );
         let (send, receive) = tokio::sync::mpsc::channel(32);
         let task = tokio::spawn(async move {
-            while let Some(frame) = socket.next().await {
+            loop {
+                let frame = tokio::select! {
+                    () = send.closed() => break,
+                    frame = tokio::time::timeout(Duration::from_secs(45), socket.next()) => match frame {
+                        Ok(Some(frame)) => frame,
+                        _ => break,
+                    },
+                };
                 match frame {
                     Ok(SocketMessage::Binary(bytes)) => {
                         if bytes.len() > 4096 {
