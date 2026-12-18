@@ -56,6 +56,7 @@ pub(super) struct Live {
     subscriptions: BTreeMap<String, Subscription>,
     generation: u64,
     events: mpsc::Sender<Event>,
+    diagnostics: bool,
 }
 
 impl Live {
@@ -64,6 +65,8 @@ impl Live {
             subscriptions: BTreeMap::new(),
             generation: 0,
             events,
+            diagnostics: std::env::var_os("CORDS_LIVE_DIAGNOSTICS").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
         }
     }
 
@@ -141,6 +144,14 @@ impl Live {
                 subscription.retry_delay =
                     (subscription.retry_delay * 2).min(Duration::from_secs(30));
             }
+        }
+        if self.diagnostics {
+            let action = match event.change {
+                Change::Connected => "upgraded",
+                Change::Activity => "activity",
+                Change::Disconnected => "disconnected",
+            };
+            eprintln!("Cords WSS {action} server={}", event.server);
         }
         Some(event.server)
     }
