@@ -1,5 +1,19 @@
 # Linux outgoing lifecycle acceptance
 
+## WSS-enabled candidate follow-up
+
+On packaged Linux revision `9c07d5746fa3578fc9e09f2849a4ec6de15dddaa`, the
+recipient entered an ordinary direct-HTTPS message while download retry
+progress showed 18%. The message subsequently appeared once with server
+acceptance and the composer was clear. A terminating Nginx procedure also
+displayed an incoming MLS message during a different active download. The
+package evidence and boundaries are recorded in the
+[attachment report](linux-native-attachment-acceptance.md).
+
+The current checks did not repeat the pending, failed, uncertain and
+process-loss suite. The revision-specific acceptance and evidence below
+retain their original scope.
+
 Candidate `0bfb50b644767ab7659c5ddd432f88dbf99128eb`. The native procedure ran
 with harness `739b57767d56faef4b632bd375e368f8c1582143` in a disposable Ubuntu
 guest on the dedicated test host. The procedures retested

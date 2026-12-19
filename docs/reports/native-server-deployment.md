@@ -1,6 +1,46 @@
 # Native server deployment implementation and acceptance
 
+## Linux deployment workflow closure
+
+The ordinary Linux packaged deployment procedures below close the Linux
+desktop deployment component alongside the previously accepted Docker,
+native, administrator TLS, reverse proxy and WSS procedures. Cross-platform,
+privilege, prerequisite and production gates retain their independent scope.
+
+| Procedure | Packaged result |
+| --- | --- |
+| Resume an already-enrolled server | On `5bbc072`, a cloned synthetic owner vault was seeded with a saved recovery record for the installed direct HTTPS fixture. The wizard verified the endpoint and opened the existing owner in the sidebar without prompting for SSH or sudo. The persisted signing identity and existing Cords and PostgreSQL container IDs matched before and after. |
+| Dismiss without affecting the deployment | Dismissed a second saved record through the GUI confirmation. Relaunched the desktop and checked that the record was still absent. The terminating fixture retained both container IDs and its signed identity. |
+| Normal Join Server | Independent test accounts used the normal Join flow and separate admission from the owner. The direct and passthrough cases carried public traffic. The terminating proxy case also carried MLS traffic. See the transport receipts below. |
+| Certificate picker and drag-and-drop | An independent Qt Widgets file source and drop target exchanged a valid local file URL. The same source exposed one URL at entry and none at drop in a standalone Qt Quick control and did not select the file on `5bbc072`. `9c07d57` retains the entered URL through that Qt drop event. Its packaged wizard accepted separate drops for the chain, private key and CA. Replacement updated the chain, and cancelling a subsequent picker kept the current choice. |
+| Configuration review and native exports | On `9c07d57`, validated certificate SANs appeared in review. Returning to configuration preserved certificate paths, routing, ports and the upstream name. The native Save dialog exported an Nginx example containing the configured ports, upstream name and upstream verification. The backend test port stayed unused. Post-enrollment public certificate exports for generated and administrator TLS were verified in the earlier packaged procedures below. |
+
+`9c07d5746fa3578fc9e09f2849a4ec6de15dddaa` also gives already-enrolled
+recovery its own ownership verification wording. The recovery behavior was
+exercised on `5bbc072`, and the wording change was included in the later
+build. Evidence under the development artifact directory uses the
+`recovery-edge-*`, `closure-drag-positive-*` and `closure-fixed-*` prefixes.
+
+| Development package | SHA-256 |
+| --- | --- |
+| Linux AMD64 local archive | `99758266570cbbbe8a2c487f7ea9622b9af1da5cf4b3cfe8c14308d98560d828` |
+| Windows AMD64 local archive | `f3603766c84bd7fcde9ac67e18acb7ced54d23b8d39d655ecb53829999ffbf14` |
+| Forgejo Windows package, artifact 696 | `8ad950d79ef68295e4e27acf3296b354be48027b0e7b6f75ec2895aa0e9ee75a` |
+
+[Forgejo run 66](https://pubcode.archuser.org/8etech/cords/actions/runs/66)
+passed. The artifact source receipt matches the revision and reports four
+passing native test groups. Historical run 64 and its scope remain below.
+
 ## Packaged direct and passthrough transport checks
+
+The operator formally accepted Linux native WSS on `5bbc072` for the
+documented scope. Direct HTTPS and TLS passthrough each carried live public
+messages before and after backend restart. Terminating Nginx carried public
+and MLS traffic in the packaged runs, including verified HTTPS fallback and
+return to WSS for an MLS channel. Vault lock, unlock, account isolation and
+local server removal are accepted within the synthetic multi-server test.
+This acceptance does not extend to the remaining deployment or active
+transfer procedures. Historical failures below remain part of the record.
 
 The Linux development package at `5bbc072ff245d2974d6c6ac11856f5f5adec1a86`
 adds opt-in, server-scoped WSS diagnostics. Package SHA-256
@@ -32,6 +72,29 @@ RPM. The host remains on `12.10.0-1.2`. Its unprivileged, no-refresh
 query could not build the local repository cache, so no on-host candidate
 resolution was claimed. No repository, package, firewall or shared
 network changes were applied.
+
+### Separate shared-host maintenance recommendation
+
+Schedule the host's normal Tumbleweed distribution update only after the
+operator approves a maintenance window. Use the configured distribution
+repositories and confirm the update includes `12.10.0-2.1` or a newer
+network driver built with the same permission fix. Take a supported
+root filesystem snapshot where available and record the installed package
+set, inactive libvirt network XML, both file ACLs and bridge zone assignments.
+Verify available console access and back up data or configuration outside
+the snapshot's scope before the update.
+
+During the approved window, verify that the generated dnsmasq files are
+readable by its service account after libvirt regenerates them. Verify the
+disposable guest lease, DNS resolution, strict SSH and SELinux enforcing
+status. Check whether libvirt assigns `virbr0` to the existing `libvirt` zone
+after service startup. Treat a persistent `bridge/@zone` change as a separate
+decision if libvirt still fails to assign it. Use the saved XML definition
+to roll that change back. For a failed distribution update, use the host's
+supported snapshot rollback where applicable. The older package can
+reintroduce the file-permission defect. Reapply only the previously approved
+ACLs and runtime bridge assignment if they are lost and still needed.
+[openSUSE snapshot and rollback documentation](https://doc.opensuse.org/documentation/tumbleweed/snapper/)
 
 ## Discord behavioral reference
 

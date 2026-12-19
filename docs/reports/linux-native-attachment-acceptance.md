@@ -1,5 +1,32 @@
 # Linux native attachment acceptance
 
+## WSS-enabled Linux development candidate
+
+Tested the packaged AMD64 native client at
+`9c07d5746fa3578fc9e09f2849a4ec6de15dddaa`, archive SHA-256
+`99758266570cbbbe8a2c487f7ea9622b9af1da5cf4b3cfe8c14308d98560d828`.
+Two independently enrolled accounts used the existing disposable terminating
+Nginx and direct HTTPS deployments. The terminating proxy's per-response
+throttle was temporary, left the WSS route available and was restored after
+the test. Direct HTTPS supplied the remaining checks after the administrator
+certificate on the terminating test fixture expired.
+
+| Procedure | Current package observation |
+| --- | --- |
+| Encrypted upload, download and live messaging | The owner showed 62% upload progress. The recipient displayed a new incoming MLS message while the file download showed 12%. The download completed, and the saved 2,097,152 bytes matched the source with SHA-256 `91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938`. |
+| Direct upload and navigation | A synthetic 16 MiB public attachment showed 9% and 21% upload progress. An independent account submitted a public marker during this upload and received server acceptance. Selecting the encrypted channel from the uploading account during the upload showed loading while the original channel stayed visible. The encrypted channel eventually opened. This run did not establish navigation completion or receipt of the new marker on the uploading account before transfer completion. The recipient displayed the attachment with its caption. |
+| Direct upload cancellation, draft scope and explicit retry | Cancelled an MLS upload with 17% progress visible. The UI offered Send to retry, with the caption and attachment retained. Navigated to the public channel, entered a separate draft, returned to the encrypted channel and verified its original draft. Explicit Send produced one accepted caption with its attachment in the sender's history and cleared the composer. |
+| Direct download cancellation and explicit retry | Cancelled with 14% progress visible. The UI offered Save to retry. The cancelled destination remained absent, and a scan of the selected directory found no named `.cords-download-*` files. Retried from the same attachment action and verified 16,777,216 bytes by byte comparison and SHA-256 `341aacac661ccb210720bedaa9ead5d668fe5ea41a73532fc147c71e34040df1`. |
+| Ordinary outgoing text during download | Entered a new ordinary public message during the retry. The composer still showed text at 18% download progress. Its message was subsequently shown once with server acceptance and the composer was clear. Timing of the durable handoff relative to download completion remains unverified. |
+
+Screenshots use the `attachment-wss-*` and `attachment-direct-*` prefixes
+under the development evidence directory. These checks used Qt's file chooser
+on the isolated X11 guest. Active navigation and simultaneous receipt,
+attachment notifications during unrelated activity,
+account changes, vault reopen and restart recovery still require current
+packaged evidence. Historical tests and approval-gated BLOCKED procedures
+retain the scope recorded below. Production acceptance remains withheld.
+
 This report records the original candidate. The follow-up records the traced
 save investigation for `CORDS-DEF-ATTACH-SAVE-001` and the packaged navigation
 regression for `CORDS-DEF-ATTACH-NAV-001`.
