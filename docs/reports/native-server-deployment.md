@@ -2,6 +2,15 @@
 
 ## Packaged direct and passthrough transport checks
 
+The operator formally accepted Linux native WSS on `5bbc072` for the
+documented scope. Direct HTTPS and TLS passthrough each carried live public
+messages before and after backend restart. Terminating Nginx carried public
+and MLS traffic in the packaged runs, including verified HTTPS fallback and
+return to WSS for an MLS channel. Vault lock, unlock, account isolation and
+local server removal are accepted within the synthetic multi-server test.
+This acceptance does not extend to the remaining deployment or active
+transfer procedures. Historical failures below remain part of the record.
+
 The Linux development package at `5bbc072ff245d2974d6c6ac11856f5f5adec1a86`
 adds opt-in, server-scoped WSS diagnostics. Package SHA-256
 `b2b1aa78b87ca12d1abaad4a9e2b5c4820bbd3b24bf1013a17eb8545ac8bf44b`.
@@ -32,6 +41,29 @@ RPM. The host remains on `12.10.0-1.2`. Its unprivileged, no-refresh
 query could not build the local repository cache, so no on-host candidate
 resolution was claimed. No repository, package, firewall or shared
 network changes were applied.
+
+### Separate shared-host maintenance recommendation
+
+Schedule the host's normal Tumbleweed distribution update only after the
+operator approves a maintenance window. Use the configured distribution
+repositories and confirm the update includes `12.10.0-2.1` or a newer
+network driver built with the same permission fix. Take a supported
+root filesystem snapshot where available and record the installed package
+set, inactive libvirt network XML, both file ACLs and bridge zone assignments.
+Verify available console access and back up data or configuration outside
+the snapshot's scope before the update.
+
+During the approved window, verify that the generated dnsmasq files are
+readable by its service account after libvirt regenerates them. Verify the
+disposable guest lease, DNS resolution, strict SSH and SELinux enforcing
+status. Check whether libvirt assigns `virbr0` to the existing `libvirt` zone
+after service startup. Treat a persistent `bridge/@zone` change as a separate
+decision if libvirt still fails to assign it. Use the saved XML definition
+to roll that change back. For a failed distribution update, use the host's
+supported snapshot rollback where applicable. The older package can
+reintroduce the file-permission defect. Reapply only the previously approved
+ACLs and runtime bridge assignment if they are lost and still needed.
+[openSUSE snapshot and rollback documentation](https://doc.opensuse.org/documentation/tumbleweed/snapper/)
 
 ## Discord behavioral reference
 

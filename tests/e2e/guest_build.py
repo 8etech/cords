@@ -74,7 +74,7 @@ def main():
     files = [Path(__file__).with_name(name) for name in (script, 'verify_guest.py', 'provision-builder.sh', 'run-linux-ui-tests.sh')]
     command([*scp, *files, 'testuser@' + vm.ip + ':tools/'])
     restore_dependency_cache(vm, scp)
-    vm.ssh('bash ~/tools/provision-builder.sh', timeout=1200)
+    vm.ssh('bash ~/tools/provision-builder.sh ' + shlex.quote(args.platform), timeout=1200)
     command([*scp, args.archive, 'testuser@' + vm.ip + ':tools/input.tar.gz'])
     command([*scp, args.manifest, 'testuser@' + vm.ip + ':tools/input.json'])
     sdk_receipt = {}
@@ -93,9 +93,23 @@ def main():
     vm.ssh('mkdir -p ~/sources')
     vm.ssh('python3 ~/tools/verify_guest.py ' + shlex.quote(source))
     (vm.run / 'sdk-manifest.json').write_text(json.dumps(sdk_receipt, indent=2))
-    vm.ssh('CORDS_SOURCE_DIR=' + shlex.quote(source) + ' bash ~/tools/' + script, timeout=5400)
     artifacts = vm.run / ('artifacts-' + args.platform) / Path(source).name
     artifacts.mkdir(parents=True, exist_ok=True)
+    try:
+        vm.ssh('CORDS_SOURCE_DIR=' + shlex.quote(source) + ' bash ~/tools/' + script, timeout=5400)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        # A later fixture failure must not discard an already built package or completed test output.
+        partial = [(args.platform, artifacts)]
+        if args.platform == 'linux':
+            native = artifacts / 'native-tests'
+            native.mkdir(exist_ok=True)
+            partial.append(('linux-xvfb', native))
+        for directory, destination in partial:
+            try:
+                command([*scp, '-r', f'testuser@{vm.ip}:artifacts/{directory}/.', destination], timeout=300)
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as collection_error:
+                print(f'Could not collect partial {directory} artifacts: {collection_error}', file=sys.stderr)
+        raise
     command([*scp, '-r', 'testuser@' + vm.ip + ':artifacts/' + args.platform + '/.', artifacts])
     if args.platform == 'linux':
         native = artifacts / 'native-tests'

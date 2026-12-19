@@ -277,3 +277,93 @@ fallback check have committed procedures and remain NOT TESTED. Native
 attachment and outgoing release-gate closure remain withheld pending the
 outstanding scope and a consolidated verdict. Daybreak did not launch a
 scan because it denied access for the current workspace.
+
+## Publication failure reproduction
+
+`cords-e2e-20261212-234125-5339ed` reused the pinned packages and began with
+suite `d058f1ea903acadad025150983366a7c9ee82c70`. The original debugger
+missed two boundaries. During diagnosis, the syscall register helper at
+`154ea19d73a131f815ab5b47f7c7ecd4cc730360` verified the exact boundaries.
+The failed automation entries remain in the receipt.
+
+- `CORDS-DEF-ATTACH-PUBLICATION-001`, procedure `026`, interrupted the
+  client before `renameat2`. The expected destination remained absent.
+  Restart left a 630,000-byte staging file with mode `0600` in the chosen
+  directory. After successful `renameat2`, procedure `027` found the
+  complete SHA-256-verified file and no named staging file.
+- `CORDS-DEF-ATTACH-SAVE-001`, procedure `028`, typed an absolute filename
+  while the fallback dialog was browsing a folder containing the matching
+  nested directories. The intended destination remained absent. Qt prefixed
+  the browsing folder and Cords reported success after publishing 630,000
+  matching bytes there. This reproduced wrong-path publication. The older
+  incident without a verified destination remains historically inconclusive.
+- The diagnostic repeat of `024` interrupted anonymous-file creation.
+  Restart left no destination or staging file. A separate recipient then
+  saved the verified file at that destination. Procedure `025` still lacked
+  a catchpoint in this baseline run.
+
+Original structured results, synthetic file receipts, screenshots and
+verified teardown are under
+`/opt/agent/artifacts/cords/cords-e2e-20261212-234125-5339ed/`.
+
+The corrected client archive is from
+`c058dde88d5bf1f9f4d736106ecb19505c3d37ba`, SHA-256
+`ddf8971067bf159be805b944509ec0f587e76ffe68dc0ee16dd3525d5d8d4a4c`.
+The paired server remains `949210aebf82e7173f283143e36ee99a03276d02`
+with the original archive and executable hashes. The runner checks both
+packages and their separate source receipts. The publication changes are
+confined to the client bridge and SQLite-independent local file handling.
+
+The Linux bridge rejects the ambiguous double separator returned by the Qt
+fallback, before filesystem access. The user can browse to the desired
+folder and enter a basename. For Linux filesystems with anonymous file and
+hard-link support, Cords verifies into a mode `0600` anonymous file, syncs
+it, and uses `linkat` to publish without replacing an existing destination.
+The verified-copy fallback remains available when anonymous creation is
+unsupported. A process killed during the fallback's named staging step
+can leave that private file behind. No platform-provided chooser was
+available in the disposable X11 guest.
+
+The Linux Rust publication regression passed. All four Qt test groups,
+including the controller regression for the ambiguous path, passed. Their
+receipts are under
+`/opt/agent/artifacts/cords/cords-attachment-publication-c058dde88d5bf1f9f4d736106ecb19505c3d37ba/`.
+
+## Native Qt continuation, 2026-12-13
+
+The workstation test candidate was the working tree based on
+`70bf3664955bac8806fb63a59feb014861a79f4f`, including the local native avatar
+changes already present in the checkout. This run used the Windows Rust bridge
+and vault tests and WSL for harness integrity. It produced no packaged candidate.
+
+| Finding | Change and verification |
+|---|---|
+| A cancellation for an earlier transfer could overwrite the cancellation for the active transfer. This was identified by inspecting the single cancellation slot. | The slot now binds cancellation to the active transfer ID and clears when the job or vault closes. The Windows bridge test covers successive transfers, stale cancellation, and cancellation after close. |
+| A chooser opened on one channel could accept a result after navigation away and back to that channel. This was identified by inspecting the channel-scope comparison. | Navigation invalidates and closes the chooser when the account, server, or channel changes. Attachment Save is disabled while a transfer is active, matching the bridge's existing single-transfer limit. Native dialog execution remains pending. |
+| Cancelled attachment sends must preserve draft captions on both routes while a successful retry clears only the submitted version. | Added this case to the existing Qt Quick composer tests. The pinned Qt SDK was unavailable in the local Windows and WSL environments. The new QML case awaits execution. |
+| A private fallback staging file may survive a forced process kill. | The Windows bridge verified normal cancellation cleanup and cleanup on a destination collision, including preservation of the existing destination bytes. Crash cleanup on filesystems requiring named staging remains open. Existing Linux anonymous publication has separate historical evidence above. |
+
+The locked Cargo test run passed eight bridge unit tests and eight vault
+integration tests. The vault tests covered real local restarts and locking
+during stalled TLS. The live history, live two-vault, and native notification
+fixtures were skipped by their existing opt-in markers. The three Python
+harness integrity tests passed under WSL with a disposable local cache.
+The default harness cache is unavailable on this workstation. These harness
+tests exercise evidence handling and do not launch Cords.
+
+### Remaining acceptance requirements
+
+- Re-run packaged transfer progress, cancellation, account switching, draft
+  navigation, process restart and explicit retry with a fresh candidate.
+  Procedures `011`–`018` have the historical results above. The account-switch
+  procedure exercised a download. Repeat with an upload and confirm that neither
+  the new vault nor the peer sees an unintended submission.
+- Re-run `019` through native server restart and recovery. The recorded client
+  procedure failed after the server reached readiness. Re-run active authorisation
+  procedures `020`–`023` with verified fixtures and preserve the original failures.
+- Re-run publication boundary and fallback destination procedures `024`–`028`
+  on the corrected client. Preserve the distinction between anonymous publication,
+  normal named staging cleanup, and named staging left after forced termination.
+- **BLOCKED** — approval-gated procedures were left unattempted. Native platform
+  chooser coverage and full packaged acceptance on Linux, Windows, and macOS
+  remain open. Production acceptance remains **BLOCKED**.

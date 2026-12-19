@@ -62,4 +62,21 @@ TestCase {
         compare(drafts.reconcileAttachment(2, false, false), "alpha/one")
         compare(drafts.textFor("alpha/one"), "")
     }
+
+    function test_cancelled_upload_preserves_origin_and_destination_drafts() {
+        const origin = '["alpha","server","origin"]'
+        const destination = '["alpha","server","destination"]'
+        drafts.edit(origin, "attachment caption")
+        drafts.beginAttachment(origin, 3)
+        drafts.edit(destination, "draft entered while uploading")
+        compare(drafts.reconcileAttachment(3, false, true), "")
+        compare(drafts.reconcileAttachment(3, false, false), "")
+        compare(drafts.textFor(origin), "attachment caption")
+        compare(drafts.textFor(destination), "draft entered while uploading")
+
+        drafts.beginAttachment(origin, 3)
+        compare(drafts.reconcileAttachment(4, false, false), origin)
+        compare(drafts.textFor(origin), "")
+        compare(drafts.textFor(destination), "draft entered while uploading")
+    }
 }

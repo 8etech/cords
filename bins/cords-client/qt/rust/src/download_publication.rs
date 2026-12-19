@@ -70,14 +70,43 @@ impl DownloadPublication {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
+    fn dropping_verified_copy_or_rejecting_existing_destination_cleans_staging() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("saved.txt");
+        let prepare_copy = || -> Result<DownloadPublication> {
+            let mut private = tempfile::tempfile_in(directory.path())?;
+            private.write_all(b"verified synthetic payload")?;
+            DownloadPublication::prepare(private, false, directory.path())
+        };
+
+        let cancelled = prepare_copy()?;
+        drop(cancelled);
+        assert_eq!(directory.path().read_dir()?.count(), 0);
+
+        std::fs::write(&target, b"existing bytes")?;
+        assert_eq!(
+            prepare_copy()?
+                .publish(&target)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(&target)?, b"existing bytes");
+        assert_eq!(directory.path().read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn anonymous_publication_keeps_complete_bytes_private_and_cannot_clobber() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let directory = tempfile::tempdir()?;
         let target = directory.path().join("saved.txt");
         let (mut file, linkable) = private_file(directory.path())?;

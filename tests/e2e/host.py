@@ -50,7 +50,10 @@ class Results:
         self.save()
 
     def save(self):
-        (self.directory / 'results.json').write_text(json.dumps(self.cases, indent=2) + '\n')
+        json_path = self.directory / 'results.json'
+        json_pending = json_path.with_suffix('.json.pending')
+        json_pending.write_text(json.dumps(self.cases, indent=2) + '\n', encoding='utf-8')
+        json_pending.replace(json_path)
         suite = ET.Element('testsuite', name='cords-e2e', tests=str(len(self.cases)),
                            failures=str(sum(c['state'] == 'fail' for c in self.cases)),
                            errors=str(sum(c['state'] == 'error' for c in self.cases)),
@@ -60,7 +63,10 @@ class Results:
             kind = {'fail': 'failure', 'error': 'error', 'unavailable': 'skipped'}.get(case['state'])
             if kind:
                 ET.SubElement(node, kind, message=case['detail']).text = case['detail']
-        ET.ElementTree(suite).write(self.directory / 'junit.xml', encoding='utf-8', xml_declaration=True)
+        xml_path = self.directory / 'junit.xml'
+        xml_pending = xml_path.with_suffix('.xml.pending')
+        ET.ElementTree(suite).write(xml_pending, encoding='utf-8', xml_declaration=True)
+        xml_pending.replace(xml_path)
 
 
 def base_image(ubuntu=False):
@@ -233,7 +239,7 @@ runcmd:
 
 def new_run():
     run = ROOT / 'runs' / ('cords-e2e-' + time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6])
-    run.mkdir()
+    run.mkdir(mode=0o700)
     return run
 
 

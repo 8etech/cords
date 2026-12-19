@@ -34,6 +34,12 @@ Item {
     function restoreDraft() {
         if (editingScope === draftScope)
             return;
+        // A chooser belongs to the navigation that opened it, even if the
+        // user later returns to the same channel.
+        chooseAttachmentFiles.contextScope = "";
+        saveAttachmentFile.contextScope = "";
+        chooseAttachmentFiles.close();
+        saveAttachmentFile.close();
         editingScope = draftScope;
         restoringDraft = true;
         composer.text = drafts.textFor(editingScope);
@@ -777,6 +783,7 @@ Item {
                                                 required property var modelData
                                                 text: "Save " + modelData.name
                                                 enabled: !shell.desktop.busy && shell.desktop.state.connected
+                                                    && !shell.desktop.state.transferId
                                                 onClicked: {
                                                     saveAttachmentFile.contextScope = shell.draftScope
                                                     saveAttachmentFile.messageId = message.row.id

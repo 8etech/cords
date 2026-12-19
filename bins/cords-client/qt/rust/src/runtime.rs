@@ -21,7 +21,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -167,23 +167,36 @@ impl LockSignal {
 
 #[derive(Default)]
 pub(super) struct TransferSignal {
-    cancelled: AtomicU32,
+    // Store the active ID and its cancellation bit in one atomic so a
+    // delayed click cannot cancel a new transfer or erase its cancellation.
+    state: AtomicU64,
     wakeup: Notify,
 }
 impl TransferSignal {
+    fn activate(&self, id: u32) {
+        self.state.store(u64::from(id) << 1, Ordering::Release);
+    }
+
     pub(super) fn cancel(&self, id: u32) {
-        self.cancelled.store(id, Ordering::Release);
-        self.wakeup.notify_one();
+        let active = u64::from(id) << 1;
+        if id != 0
+            && self
+                .state
+                .compare_exchange(active, active | 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.wakeup.notify_one();
+        }
     }
 
     async fn wait(&self, id: u32) {
-        while self.cancelled.load(Ordering::Acquire) != id {
+        while !self.cancelled(id) {
             self.wakeup.notified().await;
         }
     }
 
     fn cancelled(&self, id: u32) -> bool {
-        self.cancelled.load(Ordering::Acquire) == id
+        self.state.load(Ordering::Acquire) == ((u64::from(id) << 1) | 1)
     }
 }
 
@@ -685,6 +698,7 @@ impl Worker {
             Ok::<(), anyhow::Error>(())
         }
         .await;
+        self.transfers.activate(0);
         self.view.transfer_id = 0;
         if let Err(error) = outcome {
             self.view.error = format!("{error:#}");
@@ -1064,6 +1078,7 @@ impl Worker {
         self.live.clear();
         self.live_pending.clear();
         self.transfer_jobs.shutdown().await;
+        self.transfers.activate(0);
         let mut failure = None;
         if let Some(mut client) = self.client.take() {
             if sign_out {
@@ -1719,6 +1734,7 @@ impl Worker {
                         .await?;
                     self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
                     let id = self.transfer_serial;
+                    self.transfers.activate(id);
                     let scope = Scope {
                         account: self.view.account.clone(),
                         server: self.view.server.clone(),
@@ -1780,6 +1796,7 @@ impl Worker {
                     .await?;
                 self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
                 let id = self.transfer_serial;
+                self.transfers.activate(id);
                 let account = self.view.account.clone();
                 self.view.transfer_id = id;
                 self.view.transfer_kind = "Downloading attachment".into();
@@ -3376,6 +3393,31 @@ fn admission_notice(state: &str) -> &'static str {
 fn update_admission_notice(notice: &mut String, previous: &str, current: &str) {
     if previous == "pending" && previous != current && notice == admission_notice(previous) {
         *notice = admission_notice(current).into();
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::TransferSignal;
+
+    #[tokio::test]
+    async fn stale_cancellation_cannot_change_the_active_transfer() {
+        let signal = TransferSignal::default();
+        signal.activate(1);
+        signal.cancel(1);
+        signal.activate(0);
+        signal.activate(2);
+        signal.cancel(1);
+        assert!(!signal.cancelled(2));
+
+        signal.cancel(2);
+        signal.cancel(1);
+        assert!(signal.cancelled(2));
+        signal.wait(2).await;
+
+        signal.activate(0);
+        signal.cancel(2);
+        assert!(!signal.cancelled(2));
     }
 }
 

@@ -8,6 +8,28 @@ A successful VM boot or build is never an application acceptance result.
 
 ## Plan and execution boundaries
 
+### Fixed-revision baseline audits
+
+Start from a clean source revision and retain the source manifest and build
+receipt. Record test-only changes independently from the product revision.
+Record product failures against their procedure and preserve the failing
+procedure for regression testing. Fixes belong in a separate change and run.
+
+On the shared host, run one audit lane at a time. The existing application
+lane uses three 1.5 GiB, one-vCPU client guests, with at least 6 GiB available
+host memory and 20 GiB free in its owned storage before deployment. Run the
+6 GiB, two-vCPU builder separately, with at most two Cargo build jobs. Use a
+single guest for the infrastructure probe and isolated client processes when
+a procedure does not need distinct network endpoints. Never reclaim resources
+from an unrelated workload to meet the budget.
+
+Treat the working run directory as private diagnostic state. Export only
+reviewed evidence to `/opt/agent/artifacts/cords/<run-id>/`. Exclude databases,
+VM disks, client stores, recovery bundles, private keys, bootstrap material,
+session credentials, and unreviewed logs and screenshots. Record unavailable
+native procedures as `BLOCKED` and record build, launch, rendering, and native
+functional results independently.
+
 Work in independently validated units: framework/storage, snapshot/build/deploy,
 independent clients, native GUI, evidence/cleanup. Stop at a failed gate and inspect
 that run's report before starting dependent work. See `VALIDATION.md` for executed
@@ -33,6 +55,11 @@ Run from the Cords checkout; a commit or push is unnecessary:
 ```powershell
 $env:CORDS_PYTHON = 'C:\path\to\python.exe'
 .\test-e2e.ps1 infrastructure
+.\test-e2e.ps1 procedure CORDS-INFRA-001
+.\test-e2e.ps1 procedure CORDS-MESSAGE-001
+.\test-e2e.ps1 group category:api
+.\test-e2e.ps1 group checkpoint:7
+.\test-e2e.ps1 group milestone:v0.3
 .\test-e2e.ps1 smoke
 .\test-e2e.ps1 scenario messaging
 .\test-e2e.ps1 scenario public
@@ -46,6 +73,28 @@ $env:CORDS_PYTHON = 'C:\path\to\python.exe'
 Linux entry point: `bash test-e2e.sh <same arguments>`. Both entry points always
 send Linux work to `.54`. `--skip-build` requires matching application input hashes
 and matching cached binary checksums; it cannot bypass the build gate.
+
+Group selectors run the procedures currently mapped to the group. A passing
+group run supplies evidence only for its executed assertions, so gaps in the
+checkpoint or milestone still need to be reported.
+
+### Seven-account channel matrix
+
+Run `python tests/e2e/run.py procedure CORDS-FUNC-RBAC-001 --skip-build` with a
+matching verified build receipt, or omit `--skip-build` to rebuild. The existing
+three client guests host seven isolated client vaults. The owner uses the real
+role and channel APIs. The disposable PostgreSQL fixture seeds per-channel
+overrides through the representation used by server integration tests. This
+fixture setup supplies no evidence about user-facing override configuration.
+
+The runner appends each of the 28 account and channel rows to
+`role-matrix.jsonl` under its remote run directory. It records client discovery,
+explicit route open, send, and synchronization of a message marker separately.
+`CORDS-FUNC-DEVICE-001` verifies that the revoked device cannot authenticate
+after restarting the client. Its four channel cells remain unprobed after the
+authentication failure. The matrix uses public channels and supplies evidence
+for the native client core. Direct authenticated server authorization, multi-
+device revocation, and native Qt workflows require separate procedures.
 
 Exit statuses are `0` for all selected assertions passing, `1` for application
 assertion failure, `2` for infrastructure/build/provisioning/collection error,

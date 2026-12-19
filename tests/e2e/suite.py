@@ -38,7 +38,7 @@ def extract(archive, destination, manifest):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('mode', choices=('smoke', 'full', 'scenario', 'resilience', 'gui'))
+    p.add_argument('mode', choices=('smoke', 'full', 'scenario', 'resilience', 'gui', 'selection'))
     p.add_argument('scenario', nargs='?')
     p.add_argument('--archive', required=True)
     p.add_argument('--manifest', required=True)
@@ -60,6 +60,16 @@ def main():
         manifest = json.loads(Path(a.manifest).read_text())
         (run / 'source-manifest.json').write_text(json.dumps(manifest, indent=2))
         extract(a.archive, source, manifest)
+        suite_files = {
+            path: digest for path, digest in manifest['files'].items()
+            if path.startswith('tests/e2e/') or path in ('test-e2e.sh', 'test-e2e.ps1')
+        }
+        suite_manifest = json.dumps(suite_files, sort_keys=True).encode('utf-8')
+        identity = dict(source_revision=manifest['head'], source_archive=manifest['archive_sha256'],
+                        suite_sha256=hashlib.sha256(suite_manifest).hexdigest(),
+                        cargo_lock_sha256=manifest['files']['Cargo.lock'],
+                        suite_files=suite_files)
+        (run / 'audit-identity.json').write_text(json.dumps(identity, indent=2) + '\n', encoding='utf-8')
         result.record('exact-source-snapshot', 'pass', manifest['archive_sha256'])
         receipt = ROOT / 'cache/linux-build.json'
         # Only application/compiler inputs affect the binary receipt; test definitions can vary.
@@ -117,8 +127,10 @@ def main():
         selected = {'smoke': ['messaging'], 'resilience': ['messaging', 'resilience', 'security'],
                     'full': ['messaging', 'public', 'permissions', 'profiles', 'resilience', 'security'],
                     'gui': []}.get(a.mode, [a.scenario])
+        if a.mode == 'selection':
+            selected = a.scenario.split(',')
         aliases = {'role-revocation': 'permissions', 'avatars': 'profiles', 'identity': None,
-                   'wire-security': 'wire_security'}
+                   'wire-security': 'wire_security', 'role-matrix': 'role_matrix'}
         for name in selected:
             name = aliases.get(name, name)
             if name is None:
@@ -127,9 +139,17 @@ def main():
                 from attachment_resilience import exercise
                 exercise(scenarios)
                 continue
-            if name not in ('messaging', 'public', 'permissions', 'profiles', 'resilience', 'security', 'wire_security'):
+            if name not in ('messaging', 'public', 'permissions', 'profiles', 'resilience', 'security', 'wire_security', 'role_matrix'):
                 raise ValueError('Unknown scenario: ' + str(name))
-            getattr(scenarios, name)()
+            try:
+                if name == 'role_matrix':
+                    from functional_roles import role_matrix
+                    role_matrix(scenarios)
+                else:
+                    getattr(scenarios, name)()
+            except AssertionError as exc:
+                result.record('scenario-' + name + '-assertion', 'fail', exc)
+                break  # Later scenarios share the deployment and may rely on its state.
         if a.mode in ('gui', 'full'):
             result.record('windows-gui', 'unavailable', 'Full GUI acceptance requires bidirectional independent-client messages, permission denials, avatars, account switching and restart evidence; inspect run/gui for executed partial checks')
         if a.mode == 'full':

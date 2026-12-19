@@ -16,6 +16,10 @@ import urllib.request
 from host import ROOT, command, wait
 
 
+class UnexpectedOperationResult(AssertionError):
+    pass
+
+
 class Client:
     def __init__(self, vm, directory, label, password=True, ca=True):
         self.vm, self.directory, self.label = vm, Path(directory), label
@@ -73,9 +77,11 @@ class Client:
             if response.get('id') != identifier:
                 continue
             assert crash_exit is None, f'{self.label} {operation}: expected injected termination, received a response'
+            assert isinstance(response.get('ok'), bool), f'{self.label} {operation}: missing result status'
             with (self.directory / (self.label + '-commands.jsonl')).open('a') as log:
                 log.write(json.dumps(dict(operation=operation, ok=response.get('ok'), error=response.get('error'))) + '\n')
-            assert response.get('ok') is not denied, f'{self.label} {operation}: expected {"denial" if denied else "success"}; {response.get("error")}'
+            if response.get('ok') is denied:
+                raise UnexpectedOperationResult(f'{self.label} {operation}: expected {"denial" if denied else "success"}; {response.get("error")}')
             return response.get('error') if denied else response.get('result')
         raise AssertionError('operation timed out: ' + operation)
 
@@ -195,13 +201,18 @@ class Scenarios:
     def permissions(self):
         self.b.op('create', name='unauthorized', denied=not self.expectations.get('unauthorized_create_allowed', False))
         catalog = self.a.op('role-catalog')
-        self.b.op('role-catalog', denied=True)
-        if catalog['revision'] == 0:
+        member_catalog = self.b.op('role-catalog', denied=not catalog['active'])
+        if catalog['active']:
+            assert member_catalog['revision'] == catalog['revision'], 'member role metadata revision differs'
+        elif catalog['revision'] == 0:
             self.a.op('change-role', request=dict(expected_revision=catalog['revision'], request_id=secrets.token_hex(16),
                                                 change=dict(operation='initialize')))
             catalog = self.a.op('role-catalog')
         role = dict(id=str(uuid.uuid4()), name='E2E', color='#2277aa', description='Disposable test role',
                     priority=10, permissions=['channel.read'], mentionable=False)
+        self.b.op('change-role', request=dict(expected_revision=catalog['revision'], request_id=secrets.token_hex(16),
+                                             change=dict(operation='put_role', role=role)), denied=True)
+        assert self.a.op('role-catalog') == catalog, 'denied role mutation changed the catalog'
         def change(payload):
             current = self.a.op('role-catalog')
             return self.a.op('change-role', request=dict(expected_revision=current['revision'],
@@ -323,7 +334,7 @@ class Scenarios:
         # Substitute a real independently signed server behind the same valid
         # TLS endpoint. Rust must reject the changed persistent signing key.
         alternate_run = ROOT / 'runs' / (self.results.directory.name + '-substitution')
-        alternate_run.mkdir()
+        alternate_run.mkdir(mode=0o700)
         (self.results.directory / 'substitution-resource.json').write_text(json.dumps(dict(directory=str(alternate_run))))
         alternate = Deployment(alternate_run, self.source)
         try:

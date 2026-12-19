@@ -15,4 +15,15 @@ export TMPDIR="$HOME/build/tmp"
 mkdir -p "$TMPDIR"
 bash build-scripts/linux-client-tar.sh
 (cd "$CORDS_DIST_DIR" && sha256sum -c cords-client-linux-x86_64-0.1.0.tar.gz.sha256)
+# The deployed build compiles test paths as /workspace and /build-qt.
+# Restore those paths only inside the disposable Ubuntu guest for native X11 tests.
+systemd-detect-virt --quiet --vm
+link_runtime_path() {
+    local target=$1 link=$2
+    if [[ $(readlink "$link" || true) != "$target" ]]; then
+        sudo ln --symbolic --no-target-directory "$target" "$link"
+    fi
+}
+link_runtime_path "$PWD" /workspace
+link_runtime_path "$CORDS_QT_BUILD_DIR" /build-qt
 bash "$HOME/tools/run-linux-ui-tests.sh" "$CORDS_QT_BUILD_DIR/linux-x86_64" "$PWD"
