@@ -1,5 +1,36 @@
 # Native server deployment implementation and acceptance
 
+## Linux deployment workflow closure
+
+The ordinary Linux packaged deployment procedures below close the Linux
+desktop deployment component alongside the previously accepted Docker,
+native, administrator TLS, reverse proxy and WSS procedures. Cross-platform,
+privilege, prerequisite and production gates retain their independent scope.
+
+| Procedure | Packaged result |
+| --- | --- |
+| Resume an already-enrolled server | On `5bbc072`, a cloned synthetic owner vault was seeded with a saved recovery record for the installed direct HTTPS fixture. The wizard verified the endpoint and opened the existing owner in the sidebar without prompting for SSH or sudo. The persisted signing identity and existing Cords and PostgreSQL container IDs matched before and after. |
+| Dismiss without affecting the deployment | Dismissed a second saved record through the GUI confirmation. Relaunched the desktop and checked that the record was still absent. The terminating fixture retained both container IDs and its signed identity. |
+| Normal Join Server | Independent test accounts used the normal Join flow and separate admission from the owner. The direct and passthrough cases carried public traffic. The terminating proxy case also carried MLS traffic. See the transport receipts below. |
+| Certificate picker and drag-and-drop | An independent Qt Widgets file source and drop target exchanged a valid local file URL. The same source exposed one URL at entry and none at drop in a standalone Qt Quick control and did not select the file on `5bbc072`. `9c07d57` retains the entered URL through that Qt drop event. Its packaged wizard accepted separate drops for the chain, private key and CA. Replacement updated the chain, and cancelling a subsequent picker kept the current choice. |
+| Configuration review and native exports | On `9c07d57`, validated certificate SANs appeared in review. Returning to configuration preserved certificate paths, routing, ports and the upstream name. The native Save dialog exported an Nginx example containing the configured ports, upstream name and upstream verification. The backend test port stayed unused. Post-enrollment public certificate exports for generated and administrator TLS were verified in the earlier packaged procedures below. |
+
+`9c07d5746fa3578fc9e09f2849a4ec6de15dddaa` also gives already-enrolled
+recovery its own ownership verification wording. The recovery behavior was
+exercised on `5bbc072`, and the wording change was included in the later
+build. Evidence under the development artifact directory uses the
+`recovery-edge-*`, `closure-drag-positive-*` and `closure-fixed-*` prefixes.
+
+| Development package | SHA-256 |
+| --- | --- |
+| Linux AMD64 local archive | `99758266570cbbbe8a2c487f7ea9622b9af1da5cf4b3cfe8c14308d98560d828` |
+| Windows AMD64 local archive | `f3603766c84bd7fcde9ac67e18acb7ced54d23b8d39d655ecb53829999ffbf14` |
+| Forgejo Windows package, artifact 696 | `8ad950d79ef68295e4e27acf3296b354be48027b0e7b6f75ec2895aa0e9ee75a` |
+
+[Forgejo run 66](https://pubcode.archuser.org/8etech/cords/actions/runs/66)
+passed. The artifact source receipt matches the revision and reports four
+passing native test groups. Historical run 64 and its scope remain below.
+
 ## Packaged direct and passthrough transport checks
 
 The operator formally accepted Linux native WSS on `5bbc072` for the
