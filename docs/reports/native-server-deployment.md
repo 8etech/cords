@@ -31,6 +31,11 @@ build. Evidence under the development artifact directory uses the
 passed. The artifact source receipt matches the revision and reports four
 passing native test groups. Historical run 64 and its scope remain below.
 
+The isolated Windows smoke checked the local ZIP and each extracted file.
+The installed executable returned an empty account list for a fresh profile
+and displayed the native account picker. Windows deployment and attachment
+workflow acceptance still require separate functional runs.
+
 ## Packaged direct and passthrough transport checks
 
 The operator formally accepted Linux native WSS on `5bbc072` for the

@@ -14,6 +14,11 @@ The current checks did not repeat the pending, failed, uncertain and
 process-loss suite. The revision-specific acceptance and evidence below
 retain their original scope.
 
+The same source revision passed all 35 client-core library tests on the
+disposable Linux guest with `cargo test -p cords-client-core --lib --locked`,
+including durable local state rollback and attachment cleanup after reopening.
+The guest receipt is `attachment-direct-core-regressions.log`.
+
 Candidate `0bfb50b644767ab7659c5ddd432f88dbf99128eb`. The native procedure ran
 with harness `739b57767d56faef4b632bd375e368f8c1582143` in a disposable Ubuntu
 guest on the dedicated test host. The procedures retested

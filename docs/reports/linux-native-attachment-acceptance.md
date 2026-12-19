@@ -27,6 +27,22 @@ account changes, vault reopen and restart recovery still require current
 packaged evidence. Historical tests and approval-gated BLOCKED procedures
 retain the scope recorded below. Production acceptance remains withheld.
 
+## Discord behavioral comparison
+
+In the dedicated `Codex Parity Test` server, selected two synthetic files at
+once with the Windows picker. Discord showed each file independently beside
+the existing caption. Removing one kept the other file and the caption.
+The adjacent test channel had an empty composer. Returning restored both
+the caption and the remaining staged file. The comparison stayed within
+the dedicated server. Upload progress, retrieval and reconnection remain
+unverified in this reference session.
+
+Both clients preserve channel-scoped drafts. Discord makes the staged
+filenames individually visible before Send. Cords uses its own attachment
+list and typed progress, cancellation, and retry, with sealed drafts in the
+originating vault and verified download publication. Keep per-file removal
+discoverable when several files are staged.
+
 This report records the original candidate. The follow-up records the traced
 save investigation for `CORDS-DEF-ATTACH-SAVE-001` and the packaged navigation
 regression for `CORDS-DEF-ATTACH-NAV-001`.
