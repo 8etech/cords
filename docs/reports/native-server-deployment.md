@@ -1,5 +1,56 @@
 # Native server deployment implementation and acceptance
 
+## Packaged direct and passthrough transport checks
+
+The Linux development package at `5bbc072ff245d2974d6c6ac11856f5f5adec1a86`
+adds opt-in, server-scoped WSS diagnostics. Package SHA-256
+`b2b1aa78b87ca12d1abaad4a9e2b5c4820bbd3b24bf1013a17eb8545ac8bf44b`.
+[Forgejo run 64](https://pubcode.archuser.org/8etech/cords/actions/runs/64)
+passed. Artifact 694's package SHA-256 is
+`2c93f06bc63aea7bc280b5b977b025e2bf07ab58f50458ebd8fc0e9f11fcc33e`.
+Both Windows bridge subscription tests passed locally.
+
+| Procedure | Result |
+| --- | --- |
+| Direct HTTPS | Two independent packaged sessions used the existing generated-TLS Docker fixture. The recipient explicitly trusted the public certificate retrieved from the installed fixture. Its diagnostic log recorded an upgrade, then new WSS activity for the signed server ID while a new public marker appeared without a refresh. |
+| TLS passthrough | Reused the existing backend, signing identity, certificate and owner vault. A disposable Nginx stream listener forwarded TCP to the existing backend. Separately verified discovery over each port returned the same signing identity. A second account joined and was approved. The packaged recipient logged an upgrade and new WSS activity matching the public marker it displayed. |
+| Restart | Restarted the two disposable Cords containers and left the databases in place. Both recipient upgrade counts increased from one to two. Signed identities matched, and the recipient displayed a new message over each connection after restart. |
+| Account boundary | The recipient held subscriptions for three verified servers. Manual lock closed its established connections to all three. A new blank vault inherited no connections. Reopening the original vault produced three fresh upgrades and restored its selected channel and history. |
+| Local server removal | Removed only the passthrough server from the synthetic recipient's local account using the packaged GUI. The origin disappeared from its sidebar and no longer produced WSS activity for that recipient. The passthrough endpoint stayed ready and its owner still received WSS activity. An established TCP socket remained briefly after removal, so TCP socket counts alone were insufficient to attribute activity to WSS. |
+| Terminating proxy and HTTPS fallback | Temporarily returned HTTP 503 only for the WSS route on the disposable terminating Nginx fixture. HTTPS readiness and message submission continued. The recipient displayed a new encrypted message without a WSS activity entry for that server. Restored the original configuration byte-for-byte, observed another upgrade, and verified the next encrypted message produced WSS activity and appeared in the recipient. |
+| Direct certificate notice | The exported and presented certificate fingerprints matched, and the leaf contained `DNS:localhost`. The packaged direct upgrade and delivery were verified after restart. The earlier discovery notice remains unresolved, as does its relationship to the separate Debian observation. |
+| Guest controller timeout | The three cases following the original last reported pass completed in isolation in 15.3 seconds. A separate full, instrumented run completed in 99.0 seconds with 24 passes and four fixture-dependent skips. It used 90% CPU and about 430 MiB peak RSS. The unchanged native-controller CTest then passed in 104.67 seconds on the guest. These results show limited timing headroom without establishing the cause of the earlier 120-second timeout. |
+
+Screenshots and sanitized receipts use the `wss-direct-diagnostic-*`,
+`wss-passthrough-diagnostic-*` and `wss-lifecycle-*` prefixes in the
+development evidence directory. The existing terminating-Nginx acceptance
+and OCI receipts retain their original scope.
+
+The normal [Tumbleweed OSS repository index](https://download.opensuse.org/tumbleweed/repo/oss/x86_64/)
+now lists the corrected `libvirt-daemon-driver-network-12.10.0-2.1.x86_64`
+RPM. The host remains on `12.10.0-1.2`. Its unprivileged, no-refresh
+query could not build the local repository cache, so no on-host candidate
+resolution was claimed. No repository, package, firewall or shared
+network changes were applied.
+
+## Discord behavioral reference
+
+In the dedicated Codex Parity Test server, creating a text channel from its
+category opened the new channel. The creation dialog grouped type, name and
+visibility. Channel settings separated overview from permissions and showed
+category inheritance, with per-role Deny, Passthrough and Allow controls.
+Server settings separated default permissions from custom role creation.
+These observations support keeping effective permissions and inheritance
+visible in Cords while keeping them distinct from MLS confidentiality.
+
+The native file chooser staged a synthetic attachment with a visible remove
+action. Both the staged file and a separate unsent text draft stayed with
+their original channel when switching to general and back. Removing the
+staged file cleared it before sending. Cords' existing direct Attach files
+action avoids Discord's intermediate menu. The comparison did not measure a
+Discord upload, download or reconnect. Only the new test channel and
+synthetic composer state were created.
+
 ## Native WSS integration follow-up
 
 `d6d7273f60d171f2c2f21d0d9df5e08ed9126aec` integrates the existing Rust

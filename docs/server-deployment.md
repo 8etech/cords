@@ -185,6 +185,14 @@ If the upgrade temporarily fails, the desktop retries in the background
 and reconciles activity over HTTPS. When checking a proxy, correlate an
 HTTP 101 response with delivery in an independent recipient session.
 
+For direct HTTPS and TLS passthrough, launch the desktop with
+`CORDS_LIVE_DIAGNOSTICS=1` and capture standard error. An `upgraded` line
+means the authenticated WebSocket handshake and subprotocol check succeeded.
+An `activity` line means the client received a valid route notification.
+Match the server ID in those lines to signed discovery and observe the
+new message in the recipient window without refreshing. The diagnostic
+lines contain the public server ID and lifecycle event.
+
 ## Recover a deployment
 
 Cancellation takes effect at an operation boundary. Use the retry action in
