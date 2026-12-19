@@ -17,14 +17,18 @@ certificate on the terminating test fixture expired.
 | Direct upload and navigation | A synthetic 16 MiB public attachment showed 9% and 21% upload progress. An independent account submitted a public marker during this upload and received server acceptance. Selecting the encrypted channel from the uploading account during the upload showed loading while the original channel stayed visible. The encrypted channel eventually opened. This run did not establish navigation completion or receipt of the new marker on the uploading account before transfer completion. The recipient displayed the attachment with its caption. |
 | Direct upload cancellation, draft scope and explicit retry | Cancelled an MLS upload with 17% progress visible. The UI offered Send to retry, with the caption and attachment retained. Navigated to the public channel, entered a separate draft, returned to the encrypted channel and verified its original draft. Explicit Send produced one accepted caption with its attachment in the sender's history and cleared the composer. |
 | Direct download cancellation and explicit retry | Cancelled with 14% progress visible. The UI offered Save to retry. The cancelled destination remained absent, and a scan of the selected directory found no named `.cords-download-*` files. Retried from the same attachment action and verified 16,777,216 bytes by byte comparison and SHA-256 `341aacac661ccb210720bedaa9ead5d668fe5ea41a73532fc147c71e34040df1`. |
+| Vault lock and desktop restart after upload cancellation | Used Switch identity while an MLS upload showed 14%. The picker opened and the interrupted caption never appeared in sender history. Reopened the same vault, restarted the desktop, and authenticated to the same server. The sealed attachment draft remained available. Entered a fresh caption, sent explicitly and observed one accepted message with the expected attachment in sender history. This restart followed the vault lock and cancellation. |
 | Ordinary outgoing text during download | Entered a new ordinary public message during the retry. The composer still showed text at 18% download progress. Its message was subsequently shown once with server acceptance and the composer was clear. Timing of the durable handoff relative to download completion remains unverified. |
 
-Screenshots use the `attachment-wss-*` and `attachment-direct-*` prefixes
+Screenshots use the `attachment-wss-*`, `attachment-direct-*`, and
+`attachment-active-lock-*` prefixes
 under the development evidence directory. These checks used Qt's file chooser
 on the isolated X11 guest. Active navigation and simultaneous receipt,
 attachment notifications during unrelated activity,
-account changes, vault reopen and restart recovery still require current
-packaged evidence. Historical tests and approval-gated BLOCKED procedures
+cross-vault switching, process exit with an active transfer, and server
+restart with pending attachment operations still require current packaged
+evidence. The execution policy rejected the disposable backend stop/start
+command before it was run. Historical tests and approval-gated BLOCKED procedures
 retain the scope recorded below. Production acceptance remains withheld.
 
 ## Discord behavioral comparison
