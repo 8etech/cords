@@ -1159,9 +1159,28 @@ Item {
                     onClicked: picker.open()
                     DropArea {
                         anchors.fill: parent
+                        property url enteredFile: ""
+
+                        function oneFile(urls) {
+                            return urls.length === 1 && urls[0].toString().startsWith("file:")
+                                ? urls[0] : "";
+                        }
+
+                        onEntered: drag => {
+                            enteredFile = oneFile(drag.urls);
+                            drag.accepted = enteredFile.toString().length > 0;
+                        }
+                        onExited: enteredFile = ""
                         onDropped: drop => {
-                            if (drop.hasUrls && drop.urls.length === 1)
-                                selection.file = drop.urls[0];
+                            const urls = drop.urls;
+                            // Some native sources expose the URLs only during drag entry.
+                            const file = drop.hasUrls && urls.length === 0
+                                ? enteredFile : oneFile(urls);
+                            enteredFile = "";
+                            if (file.toString().length > 0) {
+                                selection.file = file;
+                                drop.acceptProposedAction();
+                            }
                         }
                     }
                 }

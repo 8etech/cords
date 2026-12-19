@@ -1389,7 +1389,7 @@ impl Worker {
                     Ok(())
                 }).await?;
                 self.view.deployment.plan_summary = result;
-                self.view.deployment.stage = "Owner enrolled. Server added to the sidebar and opened.".into();
+                self.view.deployment.stage = "Server ownership verified. Server opened in the sidebar.".into();
                 self.view.deployment.finished = true;
                 self.deployment_plan = None;
                 self.deployment_session = None;
