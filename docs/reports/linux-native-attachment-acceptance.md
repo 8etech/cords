@@ -1,5 +1,79 @@
 # Linux native attachment acceptance
 
+## Timed upload responsiveness follow-up
+
+Two native Linux AMD64 sessions using package `9c07d57` exercised the
+existing direct HTTPS fixture with native WSS enabled. The synthetic fixture
+was 100,663,296 bytes with SHA-256
+`5a310b10d915ba9166406006738169f7e56e1e6525cc8ee0a2e608f013c49d57`.
+Times below are guest capture times in UTC on December 20. Server message
+timestamps have one-second precision.
+
+| UTC | Packaged observation |
+| --- | --- |
+| 15:49:05.888 | First public upload showed 4%. |
+| 15:49:07.850 to 15:49:09.962 | Selected the encrypted channel. Its history was visible at 14% upload progress. |
+| 15:49:15.046 | Returned to the public channel at 30%. The independent public marker was visible alongside the original upload caption. The encrypted channel had kept its own staged attachment and separate text. |
+| 15:49:35 | The public attachment appeared in the recipient's history with its caption. |
+| 15:50:41.239 to 15:50:42.958 | Second upload was in the encrypted channel at 3%. The public history was visible at 8% after leaving the origin. |
+| 15:50:47.675 | A separate ordinary message from the uploading account appeared in the public channel with server acceptance at 13% upload progress. |
+| 15:50:56.565 | The encrypted channel and the original caption were visible at 46% progress after returning to the origin. |
+| 15:51:12 | The sender's encrypted attachment message appeared with one attachment and server acceptance. |
+
+Evidence uses the `responsive-*` screenshot and diagnostic prefixes. The
+timed runs established channel navigation, incoming public text, ordinary
+outgoing text and returning to the originating draft while the upload was
+active. They did not establish live incoming MLS text or an attachment
+notification on the uploading client before completion. An independent
+peer sent a public attachment during the second upload and observed server
+acceptance, but receipt timing on the uploading client was unverified.
+No scheduling change was needed for the timed cases that passed.
+
+### Cross-vault retry and existing destination
+
+While the public upload showed 14%, selected Switch identity and opened a
+second, newly created synthetic vault. That vault's shell and Add Server
+dialog worked independently. Neither the upload progress nor the first
+account's draft appeared there. The peer's loaded history contained no
+interrupted submission. After reopening the original vault, its sealed
+attachment was still staged. Explicit Send with a fresh marker produced one
+accepted caption with one attachment in the independent peer's history.
+The peer saved 16,777,216 bytes. The saved file matched the source byte for
+byte and had SHA-256
+`341aacac661ccb210720bedaa9ead5d668fe5ea41a73532fc147c71e34040df1`.
+Evidence uses the `responsive-cross-*` prefix.
+
+In a separate save, created a 40-byte sentinel at the selected destination
+after the GUI showed 9% download progress. Publication stopped with
+“A file already exists at the selected destination.” The sentinel retained
+its bytes and SHA-256
+`ea19823bd53c310507070c0f103625aa75be9f8973b5de7ec78b35037ed50c3c`.
+The destination directory had no named `.cords-download-*` files after
+either check. Evidence uses the `responsive-destination-*-valid.png` captures.
+
+### Windows AMD64 functional follow-up
+
+The local Windows package at `9c07d5746fa3578fc9e09f2849a4ec6de15dddaa`
+had ZIP SHA-256 `f3603766c84bd7fcde9ac67e18acb7ced54d23b8d39d655ecb53829999ffbf14`.
+The packaged executable reopened a copy of an existing synthetic Windows
+vault. Through the normal Join dialog it verified TLS and the signing
+identity over a temporary loopback SSH forward to the existing direct HTTPS
+fixture. The Windows client showed pending admission. An independent Linux
+owner approved the matching synthetic account. Windows loaded public
+history. A later public message from that Linux owner appeared without
+refresh, and the Windows diagnostics recorded a WSS upgrade and activity for
+this server.
+
+Windows showed download progress and completed a native Save As. The
+saved 16,777,216 bytes had the same SHA-256 as the cross-vault source above.
+Cancelled one native open dialog, reopened it, staged two synthetic files,
+and removed only the first. The second file and its caption appeared in
+both the Windows and independent Linux clients. After closing and
+relaunching the package, the public history showed one copy of the Windows
+submission. The isolated profile kept the diagnostic and restart receipts.
+Windows account creation, MLS, active transfer cancellation and retry,
+account switching, channel draft round trips and deployment remain open.
+
 ## WSS-enabled Linux development candidate
 
 Tested the packaged AMD64 native client at
@@ -23,12 +97,13 @@ certificate on the terminating test fixture expired.
 Screenshots use the `attachment-wss-*`, `attachment-direct-*`, and
 `attachment-active-lock-*` prefixes
 under the development evidence directory. These checks used Qt's file chooser
-on the isolated X11 guest. Active navigation and simultaneous receipt,
-attachment notifications during unrelated activity,
-cross-vault switching, process exit with an active transfer, and server
-restart with pending attachment operations still require current packaged
-evidence. The execution policy rejected the disposable backend stop/start
-command before it was run. Historical tests and approval-gated BLOCKED procedures
+on the isolated X11 guest. The later timed runs above establish active
+navigation, public activity and cross-vault retry. Live incoming MLS text,
+attachment notifications during unrelated activity and process exit with
+an active transfer still require current packaged evidence. The
+active-transfer backend restart procedure is **BLOCKED**.
+The execution policy rejected the stop/start command before it ran.
+Historical tests and approval-gated BLOCKED procedures
 retain the scope recorded below. Production acceptance remains withheld.
 
 ## Discord behavioral comparison
@@ -38,8 +113,14 @@ once with the Windows picker. Discord showed each file independently beside
 the existing caption. Removing one kept the other file and the caption.
 The adjacent test channel had an empty composer. Returning restored both
 the caption and the remaining staged file. The comparison stayed within
-the dedicated server. Upload progress, retrieval and reconnection remain
-unverified in this reference session.
+the dedicated server. A subsequent authorized post displayed the caption
+and a text preview, with the filename and size below it. The small upload
+finished before a progress state could be observed. The attachment's More
+menu offered Download and opened native Save As. The saved file matched
+the 32-byte source and SHA-256
+`d69b15b1c95c9d087144dd7005d7bcdf1708faf38a29c5c98d4b9b51b7f6c83f`.
+Multi-file presentation was observed at staging. Reconnection and
+navigation during an active transfer remain unverified in Discord.
 
 Both clients preserve channel-scoped drafts. Discord makes the staged
 filenames individually visible before Send. Cords uses its own attachment

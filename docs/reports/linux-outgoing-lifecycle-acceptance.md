@@ -19,6 +19,11 @@ disposable Linux guest with `cargo test -p cords-client-core --lib --locked`,
 including durable local state rollback and attachment cleanup after reopening.
 The guest receipt is `attachment-direct-core-regressions.log`.
 
+A timed follow-up on the same package showed an ordinary public message
+from the uploading account with server acceptance while a separate MLS
+attachment upload still showed 13% progress. See the timestamped
+[attachment report](linux-native-attachment-acceptance.md).
+
 Candidate `0bfb50b644767ab7659c5ddd432f88dbf99128eb`. The native procedure ran
 with harness `739b57767d56faef4b632bd375e368f8c1582143` in a disposable Ubuntu
 guest on the dedicated test host. The procedures retested

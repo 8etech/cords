@@ -2,6 +2,9 @@
 
 ## Linux deployment workflow closure
 
+The operator formally closed the ordinary packaged Linux deployment
+component at `c064000fa5a5c9a98b6e0cfaa85e721197aa4bf9`.
+
 The ordinary Linux packaged deployment procedures below close the Linux
 desktop deployment component alongside the previously accepted Docker,
 native, administrator TLS, reverse proxy and WSS procedures. Cross-platform,
@@ -25,11 +28,13 @@ build. Evidence under the development artifact directory uses the
 | --- | --- |
 | Linux AMD64 local archive | `99758266570cbbbe8a2c487f7ea9622b9af1da5cf4b3cfe8c14308d98560d828` |
 | Windows AMD64 local archive | `f3603766c84bd7fcde9ac67e18acb7ced54d23b8d39d655ecb53829999ffbf14` |
-| Forgejo Windows package, artifact 696 | `8ad950d79ef68295e4e27acf3296b354be48027b0e7b6f75ec2895aa0e9ee75a` |
+| Forgejo Linux AMD64 package, artifact 696 | `8ad950d79ef68295e4e27acf3296b354be48027b0e7b6f75ec2895aa0e9ee75a` |
 
 [Forgejo run 66](https://pubcode.archuser.org/8etech/cords/actions/runs/66)
-passed. The artifact source receipt matches the revision and reports four
-passing native test groups. Historical run 64 and its scope remain below.
+passed four native test groups and published the Linux archive
+`cords-client-linux-x86_64-0.1.0.tar.gz`. The artifact source receipt matches
+the revision. The Windows archive above came from the local build.
+Historical run 64 and its scope remain below.
 
 The isolated Windows smoke checked the local ZIP and each extracted file.
 The installed executable returned an empty account list for a fresh profile
