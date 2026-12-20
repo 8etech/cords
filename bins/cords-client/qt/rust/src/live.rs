@@ -2,6 +2,7 @@ use anyhow::Result;
 use cords_client_core::client::{Client, Notification};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -151,7 +152,7 @@ impl Live {
                 Change::Activity => "activity",
                 Change::Disconnected => "disconnected",
             };
-            eprintln!("Cords WSS {action} server={}", event.server);
+            write_diagnostic(io::stderr().lock(), action, &event.server);
         }
         Some(event.server)
     }
@@ -174,9 +175,33 @@ impl Live {
     }
 }
 
+fn write_diagnostic(mut output: impl io::Write, action: &str, server: &str) {
+    // A GUI process may outlive the launcher that supplied stderr.
+    let _ = writeln!(output, "Cords WSS {action} server={server}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_tolerate_a_closed_launcher_pipe() {
+        struct ClosedPipe;
+        impl io::Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        write_diagnostic(ClosedPipe, "activity", "fixture");
+        let mut output = Vec::new();
+        write_diagnostic(&mut output, "activity", "fixture");
+        assert_eq!(output, b"Cords WSS activity server=fixture\n");
+    }
 
     #[tokio::test]
     async fn account_close_aborts_each_server_and_ignores_queued_events() {

@@ -1,5 +1,19 @@
 # Linux native attachment acceptance
 
+## Scoped component acceptance
+
+The operator formally accepted the demonstrated packaged Linux attachment
+transport at `9c07d5746fa3578fc9e09f2849a4ec6de15dddaa` (AMD64 development
+archive SHA-256
+`99758266570cbbbe8a2c487f7ea9622b9af1da5cf4b3cfe8c14308d98560d828`).
+The scope includes concurrent messaging and in-channel attachment arrival,
+cancellation, vault isolation, process-loss recovery, explicit retry,
+staging cleanup and verified file integrity. Linux OS notifications and
+backend restart with pending attachment operations remain independently
+**BLOCKED**. Existing deployment, channel authorization, WSS and outgoing
+lifecycle verdicts retain their original scope. Production acceptance
+remains withheld.
+
 ## Packaged client process-loss recovery
 
 Used the unchanged Linux AMD64 `9c07d57` development package and independent

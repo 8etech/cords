@@ -543,7 +543,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!controller.state().isEmpty(), 5000);
         controller.m_poll.stop();
         // Presentation-only input test; this does not claim a server authorized sending.
-        controller.m_state = {{"account", "account-a"}, {"server", "server-a"}, {"route", "channel-a"}, {"admission", "active"}, {"connected", true}};
+        controller.m_state = {{"unlocked", true}, {"account", "account-a"}, {"server", "server-a"}, {"route", "channel-a"}, {"admission", "active"}, {"connected", true}};
         controller.channels()->replace({{{"id", "channel-a"}, {"name", "general"}, {"mode", "public"}, {"joined", true}}, {{"id", "channel-b"}, {"name", "other"}, {"mode", "encrypted"}, {"joined", false}}});
         QQmlEngine engine;
         QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));

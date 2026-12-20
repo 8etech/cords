@@ -11,8 +11,17 @@ QtObject {
         return entries[scope]?.text ?? "";
     }
 
-    function edit(scope, text) {
-        entries[scope] = { text: text, revision: ++revision };
+    function edit(scope, text, vaultRevision) {
+        entries[scope] = { text: text, revision: ++revision, vaultRevision: vaultRevision ?? "" };
+    }
+
+    function restore(scope, text, vaultRevision) {
+        if (!entries[scope] && vaultRevision)
+            edit(scope, text, vaultRevision);
+    }
+
+    function vaultRevisionFor(scope) {
+        return entries[scope]?.vaultRevision ?? "";
     }
 
     function begin(scope, recordedSubmission) {

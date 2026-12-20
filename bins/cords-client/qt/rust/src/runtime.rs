@@ -17,6 +17,7 @@ use cords_protocol::{
     roles::{Permission, RoleCatalog, RoleChangeRequest},
 };
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
@@ -71,7 +72,7 @@ pub(super) enum Command {
     Acknowledge(String),
     Join(String),
     Publish,
-    Send(String, String, Vec<String>),
+    Send(String, String, Vec<String>, Option<String>),
     StageAttachments(String, Vec<String>),
     RemoveAttachment(String, String),
     SaveAttachment(String, String, String, String),
@@ -115,9 +116,11 @@ pub(super) struct Environment {
 
 #[derive(Clone, Default)]
 pub(super) struct Scope {
-    account: String,
-    server: String,
+    pub account: String,
+    pub server: String,
+    pub route: String,
 }
+pub(super) type DraftEdits = Mutex<BTreeMap<(String, String, String), (String, Zeroizing<String>)>>;
 pub(super) struct Envelope {
     pub command: Command,
     pub expected: Scope,
@@ -213,6 +216,7 @@ struct AttachmentUpload {
     scope: Scope,
     route: String,
     body: String,
+    revision: Option<String>,
     attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
 }
 
@@ -329,6 +333,8 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         channels: Vec::new(),
         messages: Vec::new(),
         attachment_drafts: Vec::new(),
+        composer_text: String::new(),
+        composer_revision: String::new(),
         supports_attachments: false,
         transfer_id: 0,
         transfer_route: String::new(),
@@ -383,6 +389,7 @@ pub(super) struct Worker {
     channel_by_server: BTreeMap<String, String>,
     server_order: Vec<String>,
     scope: Arc<Mutex<Scope>>,
+    draft_edits: Arc<DraftEdits>,
     sync_cursor: usize,
     server_health: BTreeMap<String, (bool, String, bool)>,
     loaded_routes: BTreeMap<String, Vec<String>>,
@@ -427,6 +434,8 @@ impl Worker {
         transfers: Arc<TransferSignal>,
         environment: Arc<Environment>,
         alerts: Arc<Mutex<VecDeque<ffi::Alert>>>,
+        draft_edits: Arc<DraftEdits>,
+        phase: &Cell<&'static str>,
     ) {
         let registry = match AccountRegistry::open(&state, &migrations, ca.as_deref()).await {
             Ok(registry) => registry,
@@ -456,6 +465,7 @@ impl Worker {
             channel_by_server: BTreeMap::new(),
             server_order: Vec::new(),
             scope,
+            draft_edits,
             sync_cursor: 0,
             server_health: BTreeMap::new(),
             loaded_routes: BTreeMap::new(),
@@ -491,8 +501,11 @@ impl Worker {
         worker.publish();
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut draft_tick = tokio::time::interval(Duration::from_millis(350));
+        draft_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut previous = Instant::now();
         loop {
+            phase.set("live subscription maintenance");
             if stopping.load(Ordering::Acquire) {
                 break;
             }
@@ -504,10 +517,12 @@ impl Worker {
             tokio::select! {
                 biased;
                 () = lock.wait() => {
+                    phase.set("vault lock");
                     worker.priority_close(&lock, &mut input).await;
                 }
                 result = worker.transfer_jobs.join_next(), if !worker.transfer_jobs.is_empty() => {
                     if let Some(result) = result {
+                        phase.set("attachment handoff");
                         tokio::select! {
                             biased;
                             () = lock.wait() => worker.priority_close(&lock, &mut input).await,
@@ -527,10 +542,24 @@ impl Worker {
                 command = input.recv() => {
                     let Some(envelope) = command else { break };
                     if stopping.load(Ordering::Acquire) { break; }
+                    phase.set(match &envelope.command {
+                        Command::Add(..) | Command::Remove(..) => "MLS roster change",
+                        Command::Publish => "MLS KeyPackage publication",
+                        Command::Sync => "manual synchronization",
+                        _ => "account command",
+                    });
                     worker.execute(envelope, &lock, &mut input).await;
                     previous = Instant::now();
                 }
+                _ = draft_tick.tick(), if worker.client.is_some() => {
+                    phase.set("composer draft storage");
+                    if let Err(error) = worker.save_draft_edits().await {
+                        worker.view.error = format!("Could not save composer draft: {error:#}");
+                        worker.publish();
+                    }
+                }
                 Some(event) = events.recv(), if worker.live_pending.is_empty() => {
+                    phase.set("live event handling");
                     worker.live_pending.extend(worker.live.receive(event));
                     for _ in 0..127 {
                         let Ok(event) = events.try_recv() else { break };
@@ -538,6 +567,7 @@ impl Worker {
                     }
                 }
                 _ = tick.tick() => {
+                    phase.set("periodic synchronization");
                     let now = Instant::now();
                     if activity.swap(false, Ordering::AcqRel) { worker.last_activity = now; }
                     let suspended = now.duration_since(previous) > Duration::from_secs(20);
@@ -557,6 +587,7 @@ impl Worker {
                     worker.publish();
                 }
                 () = std::future::ready(()), if !worker.live_pending.is_empty() => {
+                    phase.set("live synchronization");
                     if let Some(server) = worker.live_pending.pop_first() {
                         worker.run_background_sync(Some(&server), &lock, &mut input).await;
                         previous = Instant::now();
@@ -564,6 +595,7 @@ impl Worker {
                 }
             }
         }
+        phase.set("shutdown");
         worker.close(false).await;
     }
 
@@ -658,11 +690,12 @@ impl Worker {
                     self.client
                         .as_mut()
                         .context("Account locked")?
-                        .stage_uploaded_message(
+                        .stage_uploaded_composer_message(
                             &upload.scope.server,
                             &upload.route,
                             &upload.body,
                             upload.attachments,
+                            upload.revision.as_deref(),
                         )
                         .await?;
                     self.view.recorded_attachment_submission =
@@ -758,6 +791,7 @@ impl Worker {
                 *scope = Scope {
                     account: self.view.account.clone(),
                     server: self.view.server.clone(),
+                    route: self.view.route.clone(),
                 }
             }
             Err(error) => eprintln!("Cords scope exchange failed: {error}"),
@@ -1074,11 +1108,44 @@ impl Worker {
         self.channel_by_server = channels;
         Ok(())
     }
+    async fn save_draft_edits(&self) -> Result<()> {
+        let edits = {
+            let mut edits = self
+                .draft_edits
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Composer draft exchange failed"))?;
+            std::mem::take(&mut *edits)
+        };
+        let Some(client) = &self.client else {
+            return Ok(());
+        };
+        let mut failure = None;
+        for ((account, server, route), (revision, text)) in edits {
+            if account == self.view.account
+                && let Err(error) = client
+                    .save_composer_draft(&server, &route, &revision, &text)
+                    .await
+            {
+                failure = Some(error);
+                if let Ok(mut pending) = self.draft_edits.lock() {
+                    pending
+                        .entry((account, server, route))
+                        .or_insert((revision, text));
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     async fn close(&mut self, sign_out: bool) {
         self.live.clear();
         self.live_pending.clear();
         self.transfer_jobs.shutdown().await;
         self.transfers.activate(0);
+        let draft_failure = self.save_draft_edits().await.err();
+        if let Ok(mut pending) = self.draft_edits.lock() {
+            pending.clear();
+        }
         let mut failure = None;
         if let Some(mut client) = self.client.take() {
             if sign_out {
@@ -1120,10 +1187,15 @@ impl Worker {
         }
         if let Some(error) = failure {
             self.view.error = format!("Sign-out could not remove session: {error:#}");
+        } else if let Some(error) = draft_failure {
+            self.view.error = format!("Account locked. Could not save composer draft: {error:#}");
         }
     }
 
     async fn scoped_apply(&mut self, envelope: Envelope) -> Result<()> {
+        self.save_draft_edits()
+            .await
+            .context("Could not save composer draft")?;
         let account_scoped = !matches!(
             envelope.command,
             Command::Refresh
@@ -1715,7 +1787,7 @@ impl Worker {
                     client.discard_attachment_staging(object).await?;
                 }
             }
-            Command::Send(route, body, objects) => {
+            Command::Send(route, body, objects, revision) => {
                 ensure!(
                     route == self.view.route,
                     "Channel changed before send; review the current conversation"
@@ -1738,6 +1810,7 @@ impl Worker {
                     let scope = Scope {
                         account: self.view.account.clone(),
                         server: self.view.server.clone(),
+                        route: route.clone(),
                     };
                     self.view.transfer_id = id;
                     self.view.transfer_kind = "Uploading attachments".into();
@@ -1758,11 +1831,17 @@ impl Worker {
                             () = cancel.wait(id) => anyhow::bail!("Upload cancelled. Send again to retry your attachment draft."),
                             result = upload => result?,
                         };
-                        Ok(AttachmentCompletion::Upload(AttachmentUpload { scope, route, body, attachments }))
+                        Ok(AttachmentCompletion::Upload(AttachmentUpload { scope, route, body, revision, attachments }))
                     });
                     return Ok(());
                 }
-                client.stage_send(&route, &body).await?;
+                client
+                    .stage_composer_message(&route, &body, Vec::new(), revision.as_deref())
+                    .await?;
+                if revision.as_deref() == Some(self.view.composer_revision.as_str()) {
+                    self.view.composer_revision.clear();
+                    self.view.composer_text.clear();
+                }
                 self.view.recorded_submission = self.view.recorded_submission.wrapping_add(1);
                 self.history_end = None;
                 self.history_limit = 100;
@@ -2321,6 +2400,9 @@ impl Worker {
         self.history_limit = 100;
         self.view.route.clear();
         self.view.messages.clear();
+        self.view.composer_text.clear();
+        self.view.composer_revision.clear();
+        self.view.attachment_drafts.clear();
         self.view.members.clear();
         self.view.devices.clear();
         self.view.requests.clear();
@@ -2993,6 +3075,20 @@ impl Worker {
 
     async fn refresh_messages(&mut self) -> Result<()> {
         let client = self.client.as_ref().context("Account locked")?;
+        self.view.composer_text.clear();
+        self.view.composer_revision.clear();
+        if !self.view.route.is_empty() {
+            match client.composer_draft(&self.view.route).await {
+                Ok(Some((revision, text))) => {
+                    self.view.composer_text = text.to_string();
+                    self.view.composer_revision = revision;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.view.error = format!("Could not restore composer draft: {error:#}")
+                }
+            }
+        }
         self.view.supports_attachments = client.supports_attachments();
         self.view.attachment_drafts.clear();
         if self.view.supports_attachments

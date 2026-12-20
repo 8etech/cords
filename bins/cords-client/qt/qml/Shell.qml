@@ -14,8 +14,7 @@ Item {
     property bool showAdmin: false
     property var channel: ({})
     property string search: ""
-    // Sensitive presentation state stays in this unlocked shell's memory.
-    // Destroying the shell on lock drops every draft; never write plaintext to Settings.
+    // Only the unlocked shell presents composer text. Rust seals durable edits.
     ComposerDrafts { id: drafts }
     property string editingScope: ""
     property bool restoringDraft: false
@@ -41,6 +40,7 @@ Item {
         chooseAttachmentFiles.close();
         saveAttachmentFile.close();
         editingScope = draftScope;
+        drafts.restore(editingScope, desktop.state.composerText || "", desktop.state.composerRevision || "");
         restoringDraft = true;
         composer.text = drafts.textFor(editingScope);
         restoringDraft = false;
@@ -140,8 +140,11 @@ Item {
             const textScope = drafts.reconcile(shell.desktop.state.recordedSubmission, shell.desktop.busy);
             const attachmentScope = drafts.reconcileAttachment(shell.desktop.state.recordedAttachmentSubmission,
                                                               shell.desktop.busy, shell.uploading);
-            if (shell.editingScope && (textScope === shell.editingScope || attachmentScope === shell.editingScope))
+            if (shell.editingScope && (textScope === shell.editingScope || attachmentScope === shell.editingScope)) {
+                shell.restoringDraft = true;
                 composer.clear();
+                shell.restoringDraft = false;
+            }
         }
         function onNotificationsRequested() {
             activity.open();
@@ -958,8 +961,10 @@ Item {
                                     Accessible.name: "Message composer"
                                     Accessible.description: shell.composerRestriction || "Enter to send. Shift+Enter for a new line."
                                     onTextChanged: {
-                                        if (!shell.restoringDraft && shell.editingScope)
-                                            drafts.edit(shell.editingScope, text);
+                                        if (!shell.restoringDraft && shell.route && shell.desktop.state.unlocked) {
+                                            const revision = shell.desktop.editComposerDraft(shell.route, text);
+                                            drafts.edit(shell.editingScope, text, revision);
+                                        }
                                     }
                                     Keys.onReturnPressed: event => {
                                         if (!(event.modifiers & Qt.ShiftModifier)) {
@@ -985,10 +990,11 @@ Item {
                                         return;
                                     if (shell.attachmentDrafts.length) {
                                         drafts.beginAttachment(shell.editingScope, shell.desktop.state.recordedAttachmentSubmission);
-                                        shell.desktop.sendWithAttachments(shell.route, composer.text, shell.attachmentDrafts.map(file => file.id));
+                                        shell.desktop.sendComposerDraft(shell.route, composer.text,
+                                            shell.attachmentDrafts.map(file => file.id), drafts.vaultRevisionFor(shell.editingScope));
                                     } else {
                                         drafts.begin(shell.editingScope, shell.desktop.state.recordedSubmission);
-                                        shell.desktop.sendMessage(shell.route, composer.text);
+                                        shell.desktop.sendComposerDraft(shell.route, composer.text, [], drafts.vaultRevisionFor(shell.editingScope));
                                     }
                                 }
                             }
@@ -996,7 +1002,7 @@ Item {
                     }
                     CordsLabel {
                         objectName: "composerFeedback"
-                        text: shell.composerRestriction || (shell.route && !shell.desktop.state.connected ? "Offline. Your draft stays in this unlocked session; reconnect to send." : "Enter to send · Shift+Enter for a new line")
+                        text: shell.composerRestriction || (shell.route && !shell.desktop.state.connected ? "Offline. Reconnect to send your draft." : "Enter to send · Shift+Enter for a new line")
                         color: Theme.muted
                         font.pixelSize: Theme.captionSize
                         Layout.fillWidth: true

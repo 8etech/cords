@@ -43,6 +43,16 @@ TestCase {
         compare(unlockedAgain.textFor("alpha/two"), "")
     }
 
+    function test_reopened_vault_draft_keeps_its_version_and_local_edits_win() {
+        drafts.restore("account/server/route", "restored caption", "original revision")
+        compare(drafts.vaultRevisionFor("account/server/route"), "original revision")
+        drafts.edit("account/server/route", "new caption", "current revision")
+        drafts.restore("account/server/route", "stale snapshot", "original revision")
+        compare(drafts.textFor("account/server/route"), "new caption")
+        compare(drafts.vaultRevisionFor("account/server/route"), "current revision")
+        compare(drafts.textFor("another/server/route"), "")
+    }
+
     function test_attachment_and_text_receipts_are_independent() {
         drafts.edit("alpha/one", "with attachment")
         drafts.beginAttachment("alpha/one", 0)

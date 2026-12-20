@@ -1,5 +1,6 @@
 //! Native client orchestration shared by the CLI and desktop frontends.
 mod attachment_transfer;
+mod composer_drafts;
 pub(crate) mod server_tls;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_crypto::{
@@ -1158,6 +1159,16 @@ impl Client {
         messages: &[(String, u64, Message)],
         events: &[RouteEvent],
     ) -> Result<()> {
+        self.persist_with_composer_handoff(messages, events, None)
+            .await
+    }
+
+    async fn persist_with_composer_handoff(
+        &mut self,
+        messages: &[(String, u64, Message)],
+        events: &[RouteEvent],
+        submitted_draft: Option<(&str, &str)>,
+    ) -> Result<()> {
         self.durable.identity = encode(self.identity.export_secret()?.as_slice());
         self.durable.crypto = encode(self.crypto.snapshot()?.as_slice());
         if !self.durable.server_id.is_empty() {
@@ -1214,6 +1225,16 @@ impl Client {
         for event in events {
             sqlx::query("INSERT INTO ciphertext_cache(server_id,route_id,sequence,envelope) VALUES(?1,?2,?3,?4) ON CONFLICT(server_id,route_id,sequence) DO NOTHING")
                 .bind(&self.durable.server_id).bind(&event.envelope.route_id).bind(i64::try_from(event.server_sequence)?).bind(protection::seal(&self.key, format!("{}/event/{}/{}/{}", self.installation, self.durable.server_id, event.envelope.route_id, event.server_sequence).as_bytes(), &Zeroizing::new(serde_json::to_vec(event)?))?).execute(&mut *tx).await?;
+        }
+        if let Some((route, revision)) = submitted_draft {
+            sqlx::query(
+                "DELETE FROM composer_drafts WHERE server_id=?1 AND route_id=?2 AND revision=?3",
+            )
+            .bind(&self.durable.server_id)
+            .bind(route)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1407,6 +1428,10 @@ impl Client {
             &Zeroizing::new(serde_json::to_vec(&self.durable)?),
         )?;
         let mut tx = self.store.pool().begin().await?;
+        sqlx::query("DELETE FROM composer_drafts WHERE server_id=?1")
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE client_state SET sealed=?1 WHERE singleton=1")
             .bind(sealed)
             .execute(&mut *tx)
@@ -4224,6 +4249,20 @@ impl Client {
         body: &str,
         attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
     ) -> Result<String> {
+        self.stage_composer_message(route, body, attachments, None)
+            .await
+    }
+
+    /// Record the outgoing message and consume its matching composer draft in one transaction.
+    /// # Errors
+    /// Returns an error on validation, synchronization or durable storage failure.
+    pub async fn stage_composer_message(
+        &mut self,
+        route: &str,
+        body: &str,
+        attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
+        revision: Option<&str>,
+    ) -> Result<String> {
         if !attachments.is_empty() {
             self.require_attachment_support()?;
         }
@@ -4309,8 +4348,12 @@ impl Client {
             kind: "application".into(),
             route: route.into(),
         });
-        self.persist(&[(route.into(), 0, message.clone())], &[])
-            .await?;
+        self.persist_with_composer_handoff(
+            &[(route.into(), 0, message.clone())],
+            &[],
+            revision.map(|revision| (route, revision)),
+        )
+        .await?;
         crash_boundary("outbox_persisted", "application");
         Ok(message.message_id)
     }
@@ -4326,8 +4369,23 @@ impl Client {
         body: &str,
         attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
     ) -> Result<()> {
+        self.stage_uploaded_composer_message(server, route, body, attachments, None)
+            .await
+    }
+
+    /// Record a completed transfer and consume its matching draft in the originating server.
+    /// # Errors
+    /// Fails if the server is untracked, permission was lost, MLS changed, or storage failed.
+    pub async fn stage_uploaded_composer_message(
+        &mut self,
+        server: &str,
+        route: &str,
+        body: &str,
+        attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
+        revision: Option<&str>,
+    ) -> Result<()> {
         if self.durable.server_id == server {
-            self.stage_send_with_attachments(route, body, attachments)
+            self.stage_composer_message(route, body, attachments, revision)
                 .await?;
             return Ok(());
         }
@@ -4345,7 +4403,7 @@ impl Client {
         self.activate_snapshot(target)?;
         self.background_foreground = Some(Box::new(foreground));
         let result = self
-            .stage_send_with_attachments(route, body, attachments)
+            .stage_composer_message(route, body, attachments, revision)
             .await;
         // The staged write retains foreground selection. Reload both snapshots
         // before any other account command and after partial failures.

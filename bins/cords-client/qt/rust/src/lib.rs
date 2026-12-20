@@ -11,8 +11,11 @@ mod runtime;
 mod startup;
 use anyhow::{Context as _, Result};
 pub use media::{NativeImage, open_image};
-use runtime::{Command, Envelope, Environment, LockSignal, Scope, Worker};
+use runtime::{Command, DraftEdits, Envelope, Environment, LockSignal, Scope, Worker};
 use std::{
+    cell::Cell,
+    io::Write as _,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -348,6 +351,8 @@ pub mod ffi {
         channels: Vec<ChannelRow>,
         messages: Vec<MessageRow>,
         attachment_drafts: Vec<AttachmentRow>,
+        composer_text: String,
+        composer_revision: String,
         supports_attachments: bool,
         transfer_id: u32,
         transfer_route: String,
@@ -477,6 +482,22 @@ pub mod ffi {
         fn join_channel(self: &Desktop, channel: String) -> Result<()>;
         fn publish_keys(self: &Desktop) -> Result<()>;
         fn send_message(self: &Desktop, channel: String, body: String) -> Result<()>;
+        fn edit_composer_draft(
+            self: &Desktop,
+            account: String,
+            server: String,
+            channel: String,
+            body: String,
+        ) -> Result<String>;
+        fn send_composer_draft(
+            self: &Desktop,
+            account: String,
+            server: String,
+            channel: String,
+            body: String,
+            objects: Vec<String>,
+            revision: String,
+        ) -> Result<()>;
         fn send_with_attachments(
             self: &Desktop,
             channel: String,
@@ -592,12 +613,74 @@ pub struct Desktop {
     environment: Arc<Environment>,
     alerts: Arc<Mutex<std::collections::VecDeque<ffi::Alert>>>,
     scope: Arc<Mutex<Scope>>,
+    draft_edits: Arc<DraftEdits>,
     worker: Option<JoinHandle<()>>,
 }
 impl std::fmt::Debug for Desktop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Desktop").finish_non_exhaustive()
     }
+}
+
+fn report_worker_failure(
+    updates: &Mutex<Option<ffi::Snapshot>>,
+    scope: &Mutex<Scope>,
+    alerts: &Mutex<std::collections::VecDeque<ffi::Alert>>,
+    draft_edits: &DraftEdits,
+    phase: &str,
+) {
+    *scope
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Scope::default();
+    alerts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    draft_edits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let mut view = runtime::empty_snapshot();
+    view.error =
+        format!("Account worker stopped during {phase}. Restart Cords to unlock your vault.");
+    *updates
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
+    updates.clear_poison();
+    alerts.clear_poison();
+    scope.clear_poison();
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "Cords account worker stopped: {phase}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn worker_failure_replaces_the_unlocked_presentation_and_clears_alerts() {
+    let mut previous = runtime::empty_snapshot();
+    previous.unlocked = true;
+    previous.account = "synthetic account".into();
+    let updates = Mutex::new(Some(previous));
+    let scope = Mutex::new(Scope::default());
+    let alerts = Mutex::new(std::collections::VecDeque::from([ffi::Alert {
+        id: "fixture".into(),
+        title: "private title".into(),
+        body: "private content".into(),
+        label: String::new(),
+    }]));
+    let edits = DraftEdits::default();
+    edits.lock().unwrap().insert(
+        ("account".into(), "server".into(), "route".into()),
+        ("revision".into(), Zeroizing::new("private composer".into())),
+    );
+    report_worker_failure(&updates, &scope, &alerts, &edits, "MLS roster change");
+    let view = updates.into_inner().unwrap().unwrap();
+    assert!(!view.unlocked);
+    assert!(view.account.is_empty());
+    assert!(view.error.contains("MLS roster change"));
+    assert!(alerts.into_inner().unwrap().is_empty());
+    assert!(edits.into_inner().unwrap().is_empty());
 }
 
 /// Start one account runtime. Paths are supplied by the native platform adapter.
@@ -621,6 +704,8 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
     let worker_environment = environment.clone();
     let alerts = Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let worker_alerts = alerts.clone();
+    let draft_edits = Arc::new(DraftEdits::default());
+    let worker_edits = draft_edits.clone();
     let worker = std::thread::Builder::new()
         .name("cords-account".into())
         // MLS and TLS chain validation also run here in debug packages.
@@ -631,20 +716,37 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
                 .enable_all()
                 .build();
             match result {
-                Ok(runtime) => runtime.block_on(Worker::run(
-                    PathBuf::from(state),
-                    PathBuf::from(migrations),
-                    (!ca.is_empty()).then(|| PathBuf::from(ca)),
-                    receiver,
-                    output,
-                    input_activity,
-                    worker_stopping,
-                    worker_scope,
-                    worker_lock,
-                    worker_transfers,
-                    worker_environment,
-                    worker_alerts,
-                )),
+                Ok(runtime) => {
+                    let phase = Cell::new("startup");
+                    if catch_unwind(AssertUnwindSafe(|| {
+                        runtime.block_on(Worker::run(
+                            PathBuf::from(state),
+                            PathBuf::from(migrations),
+                            (!ca.is_empty()).then(|| PathBuf::from(ca)),
+                            receiver,
+                            output.clone(),
+                            input_activity,
+                            worker_stopping,
+                            worker_scope.clone(),
+                            worker_lock,
+                            worker_transfers,
+                            worker_environment,
+                            worker_alerts.clone(),
+                            worker_edits.clone(),
+                            &phase,
+                        ))
+                    }))
+                    .is_err()
+                    {
+                        report_worker_failure(
+                            &output,
+                            &worker_scope,
+                            &worker_alerts,
+                            &worker_edits,
+                            phase.get(),
+                        );
+                    }
+                }
                 Err(error) => {
                     if let Ok(mut slot) = output.lock() {
                         let mut snapshot = runtime::empty_snapshot();
@@ -665,21 +767,26 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
         environment,
         alerts,
         scope,
+        draft_edits,
         worker: Some(worker),
     }))
 }
 
 impl Desktop {
     fn submit(&self, command: Command) -> Result<()> {
-        anyhow::ensure!(
-            !self.lock.pending(),
-            "Account is locking; wait for the locked picker"
-        );
         let expected = self
             .scope
             .lock()
             .map_err(|_| anyhow::anyhow!("Account scope exchange failed"))?
             .clone();
+        self.submit_in_scope(command, expected)
+    }
+
+    fn submit_in_scope(&self, command: Command, expected: Scope) -> Result<()> {
+        anyhow::ensure!(
+            !self.lock.pending(),
+            "Account is locking; wait for the locked picker"
+        );
         self.sender
             .as_ref()
             .context("Desktop is shutting down")?
@@ -1049,7 +1156,88 @@ impl Desktop {
         body: String,
         objects: Vec<String>,
     ) -> Result<()> {
-        self.submit(Command::Send(channel, body, objects))
+        self.submit(Command::Send(channel, body, objects, None))
+    }
+
+    /// Queue an edit without occupying the native command queue or blocking the composer.
+    /// # Errors
+    /// Rejects edits outside the current unlocked conversation or above the storage bound.
+    pub fn edit_composer_draft(
+        &self,
+        account: String,
+        server: String,
+        channel: String,
+        body: String,
+    ) -> Result<String> {
+        let body = Zeroizing::new(body);
+        anyhow::ensure!(!self.lock.pending(), "Account is locking");
+        anyhow::ensure!(
+            self.sender
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed()),
+            "Account worker stopped; restart Cords"
+        );
+        anyhow::ensure!(
+            body.len() <= cords_protocol::messaging::MAX_TEXT,
+            "Draft exceeds the message text limit"
+        );
+        let scope = self
+            .scope
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Account scope exchange failed"))?
+            .clone();
+        anyhow::ensure!(
+            !account.is_empty()
+                && !server.is_empty()
+                && !channel.is_empty()
+                && account == scope.account
+                && server == scope.server
+                && channel == scope.route,
+            "Composer scope changed"
+        );
+        let key = (account, server, channel);
+        let mut edits = self
+            .draft_edits
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Composer draft exchange failed"))?;
+        anyhow::ensure!(
+            edits.len() < 32 || edits.contains_key(&key),
+            "Too many pending draft edits"
+        );
+        let revision = uuid::Uuid::now_v7().to_string();
+        edits.insert(key, (revision.clone(), body));
+        Ok(revision)
+    }
+
+    /// Submit the current composer version. A later edit remains a separate draft.
+    /// # Errors
+    /// Returns a worker submission or invalid revision error.
+    pub fn send_composer_draft(
+        &self,
+        account: String,
+        server: String,
+        channel: String,
+        body: String,
+        objects: Vec<String>,
+        revision: String,
+    ) -> Result<()> {
+        if !revision.is_empty() {
+            let _: uuid::Uuid = revision.parse()?;
+        }
+        let expected = Scope {
+            account,
+            server,
+            route: channel.clone(),
+        };
+        self.submit_in_scope(
+            Command::Send(
+                channel,
+                body,
+                objects,
+                (!revision.is_empty()).then_some(revision),
+            ),
+            expected,
+        )
     }
     /// # Errors
     /// Returns an error if the worker cannot accept the selected files.

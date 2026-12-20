@@ -69,6 +69,15 @@ authorization and disclosure model.
 
 ### Local draft ownership
 
+The native composer in the encrypted vault persists caption text with an
+authenticated server, channel and edit revision. Text and existing sealed
+attachment stages share that conversation scope. The durable outbox
+handoff consumes the submitted text revision in the same SQLite
+transaction as the outgoing record and attachment ownership. An edited
+caption remains a separate draft even when its text matches the submitted
+version. Session and minimal cache policies retain the limits in
+`AGENTS.md` §20.3 when those policies are exposed.
+
 | State | Required local behavior |
 |---|---|
 | Unsubmitted draft | Keep sealed ciphertext in the originating vault, server and channel until the user removes it or submits it. Removal discards the stage and requests reservation cancellation. An unreachable reservation expires at the server. |

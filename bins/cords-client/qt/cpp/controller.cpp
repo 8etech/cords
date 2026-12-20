@@ -125,13 +125,17 @@ void Controller::apply(const cords::Snapshot &s) {
     for (const auto &file : s.attachment_drafts)
         attachmentDrafts.append(QVariantMap{{"id", qs(file.id)}, {"name", qs(file.name)}});
     m_state.insert("attachmentDrafts", attachmentDrafts);
+    m_state.insert("composerText", qs(s.composer_text));
+    m_state.insert("composerRevision", qs(s.composer_revision));
     m_state.insert("historyNewer", s.history_newer);
     m_state.insert("historyBrowsing", s.history_browsing);
     m_state.insert("historyLoaded", s.history_loaded);
     m_state.insert("canRecover", s.can_recover);
     m_state.insert("recoveriesLoaded", s.recoveries_loaded);
     m_state.insert("recoveryAfter", qs(s.recovery_after));
-    if (s.completed != m_completed) { m_completed = s.completed; m_busy = false; emit busyChanged(); }
+    if (s.completed != m_completed || (m_busy && !s.unlocked && !s.error.empty())) {
+        m_completed = s.completed; m_busy = false; emit busyChanged();
+    }
     emit stateChanged();
 }
 void Controller::loadChannelOverrides(QString route) { submit([&] { m_desktop->load_channel_overrides(rs(route)); }); }
@@ -387,6 +391,19 @@ void Controller::saveAttachment(QString channel, QString message, QString object
 }
 void Controller::sendWithAttachments(QString channel, QString body, QStringList objects) {
     submit([&] { m_desktop->send_with_attachments(rs(channel), rs(body), rustStrings(objects)); });
+}
+QString Controller::editComposerDraft(QString channel, QString body) {
+    try { return qs(m_desktop->edit_composer_draft(rs(m_state.value("account").toString()),
+        rs(m_state.value("server").toString()), rs(channel), rs(body))); }
+    catch (const std::exception &error) {
+        m_state["error"] = QString::fromUtf8(error.what());
+        emit stateChanged();
+        return {};
+    }
+}
+void Controller::sendComposerDraft(QString channel, QString body, QStringList objects, QString revision) {
+    submit([&] { m_desktop->send_composer_draft(rs(m_state.value("account").toString()),
+        rs(m_state.value("server").toString()), rs(channel), rs(body), rustStrings(objects), rs(revision)); });
 }
 void Controller::stageAttachments(QString channel, QVariantList files) {
     submit([&] {
