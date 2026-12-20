@@ -24,6 +24,12 @@ from the uploading account with server acceptance while a separate MLS
 attachment upload still showed 13% progress. See the timestamped
 [attachment report](linux-native-attachment-acceptance.md).
 
+In a later transport-phase process-loss check, reopening the packaged
+sender restored its sealed attachment draft. The independent recipient
+observed one accepted message and one association after explicit retry.
+The earlier accepted durable handoff and relay-response boundary cases
+retain their original scope.
+
 Candidate `0bfb50b644767ab7659c5ddd432f88dbf99128eb`. The native procedure ran
 with harness `739b57767d56faef4b632bd375e368f8c1582143` in a disposable Ubuntu
 guest on the dedicated test host. The procedures retested

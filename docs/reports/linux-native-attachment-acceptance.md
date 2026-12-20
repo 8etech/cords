@@ -1,5 +1,33 @@
 # Linux native attachment acceptance
 
+## Packaged client process-loss recovery
+
+Used the unchanged Linux AMD64 `9c07d57` development package and independent
+owner and recipient sessions on the disposable direct HTTPS fixture.
+On December 20 the recipient showed 4% download progress at 18:30:22.662
+UTC. The test sent SIGKILL to that desktop process at 18:30:22.832 UTC.
+The selected destination remained absent and the directory had no named
+`.cords-download-*` file. The reopened recipient restored the attachment
+message and accepted an explicit Save. The retry saved 16,777,216 bytes
+with a byte-for-byte match and SHA-256
+`341aacac661ccb210720bedaa9ead5d668fe5ea41a73532fc147c71e34040df1`.
+
+At 18:31:16.203 UTC the owner showed 7% upload progress. The test sent
+SIGKILL at 18:31:16.418 UTC. The peer did not display the interrupted
+caption. Reopening the owner's vault restored the sealed attachment draft
+to its public channel. Composer text was session-local. An explicit retry
+with a fresh caption produced one message and one attachment association
+in the independent peer's history. The peer saved 16,777,216 bytes with
+the same verified source digest. Read-only staging counts around the retry
+went from two unowned stages and 128 chunks to one unrelated unowned stage
+and 64 chunks. The completed retry left zero owned stages. The download
+directory again had no named temporary download files.
+
+The `process-loss-*` captures cover the active transfers, reopened vaults,
+and the peer's verified retry. This procedure targeted process loss during
+transport. The separate historical cases cover loss after durable outbox
+recording and after relay acceptance. The server remained running.
+
 ## Timed upload responsiveness follow-up
 
 Two native Linux AMD64 sessions using package `9c07d57` exercised the
@@ -23,11 +51,21 @@ timestamps have one-second precision.
 Evidence uses the `responsive-*` screenshot and diagnostic prefixes. The
 timed runs established channel navigation, incoming public text, ordinary
 outgoing text and returning to the originating draft while the upload was
-active. They did not establish live incoming MLS text or an attachment
-notification on the uploading client before completion. An independent
-peer sent a public attachment during the second upload and observed server
-acceptance, but receipt timing on the uploading client was unverified.
-No scheduling change was needed for the timed cases that passed.
+active. Another run enrolled the independent peer through the native MLS
+roster workflow. At 18:36:26.240 UTC the uploading client displayed the
+peer's decrypted ordinary MLS message and its distinct MLS attachment
+with a Save action. The owner's progress showed file 2 of 2 at 23%.
+Progress reached 41% at 18:36:31.345 UTC and the owner's attachment-bearing
+message appeared with both files at 18:36:48 UTC. Independent sender and
+recipient captures use the `active-mls-*` prefix. These runs required no
+scheduling change. After the active transfer, the original uploader saved
+the peer's 2,097,152-byte MLS attachment. It matched the source bytes and
+SHA-256 `91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938`.
+
+The in-channel arrival and Save action are verified. The Linux package's
+native presenter deliberately suppresses OS alerts because notification
+privacy and Do Not Disturb integration is unavailable. The
+OS notification procedure remains **BLOCKED** on that platform integration.
 
 ### Cross-vault retry and existing destination
 
@@ -71,8 +109,50 @@ and removed only the first. The second file and its caption appeared in
 both the Windows and independent Linux clients. After closing and
 relaunching the package, the public history showed one copy of the Windows
 submission. The isolated profile kept the diagnostic and restart receipts.
-Windows account creation, MLS, active transfer cancellation and retry,
-account switching, channel draft round trips and deployment remain open.
+On the same package, a fresh profile created a local identity through the
+native account picker. Switch identity locked it. A clean package invocation
+reopened it via the supported stdin entry point and captured the correct
+empty server list at `windows-new-vault-reopened.png`. The Create Server
+wizard opened with Advanced collapsed, Docker selected, and Native gated on
+SSH compatibility. Integrated provisioning still requires a designated
+disposable installation target and explicit confirmation of host changes.
+
+The admitted Windows vault published a KeyPackage and the Linux owner
+enrolled its device in the encrypted channel. The initial Windows instance
+reported a stopped account worker after this update. A clean diagnostic
+relaunch recovered the enrolled channel and did not reproduce the stop.
+The Linux owner received the Windows MLS reply at 18:45:12 UTC. A new Linux
+MLS marker at 18:45:23 UTC appeared on Windows without refresh. The Windows
+diagnostic log recorded WSS upgrade and activity for the matching server.
+The initial stop remains unexplained.
+
+During a 96 MiB public download, Windows loaded encrypted history and
+restored its separate staged file and caption with 27% progress visible.
+Cancel was invoked while the progress display reached 44%. The package
+offered an explicit retry, and the cancelled destination and named
+temporary files were absent. The retry saved all 100,663,296 bytes and
+matched SHA-256
+`5a310b10d915ba9166406006738169f7e56e1e6525cc8ee0a2e608f013c49d57`.
+
+Windows then staged this verified binary as a public upload. At 35%,
+encrypted history, its independent caption and staged attachment were
+visible. Switch identity immediately returned to the picker. After closing
+the desktop, the second synthetic vault reopened independently via the
+supported stdin entry point and showed no transfer or draft from the
+first account. Its own historical endpoint was offline. Reopening the
+original vault restored its encrypted attachment in its own channel and
+the interrupted public binary in the public composer. Text drafts remained
+session-local across lock and restart. The independent Linux peer loaded one
+explicit Windows retry at 18:52:03 UTC with one file and did not show the
+interrupted caption. Its saved 100,663,296 bytes matched the original
+synthetic fixture byte for byte and by the same SHA-256 above.
+
+These are scoped functional passes for the existing package. The Windows
+vault switch used the picker to stop the active transfer and a clean
+package invocation with the second account to reopen it. Integrated Windows
+deployment remains **BLOCKED** pending an approved Windows SSH
+authentication path to a disposable installation target and confirmation
+of host changes. Windows acceptance remains separate from the Linux scope.
 
 ## WSS-enabled Linux development candidate
 
@@ -97,11 +177,10 @@ certificate on the terminating test fixture expired.
 Screenshots use the `attachment-wss-*`, `attachment-direct-*`, and
 `attachment-active-lock-*` prefixes
 under the development evidence directory. These checks used Qt's file chooser
-on the isolated X11 guest. The later timed runs above establish active
-navigation, public activity and cross-vault retry. Live incoming MLS text,
-attachment notifications during unrelated activity and process exit with
-an active transfer still require current packaged evidence. The
-active-transfer backend restart procedure is **BLOCKED**.
+on the isolated X11 guest. The later evidence above establishes active
+navigation, incoming public and encrypted activity, cross-vault retry, and
+process exit with an active transfer. The active-transfer backend restart
+procedure is **BLOCKED**.
 The execution policy rejected the stop/start command before it ran.
 Historical tests and approval-gated BLOCKED procedures
 retain the scope recorded below. Production acceptance remains withheld.

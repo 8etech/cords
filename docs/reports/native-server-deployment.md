@@ -1,5 +1,19 @@
 # Native server deployment implementation and acceptance
 
+## Development branch publication
+
+On December 20, read-only diagnostics traced Git's temporary-object-directory
+error to shared Forgejo storage. Both the Cords repository and the
+`actions/gh-sync` comparison repository served Git reads and had writable
+object-directory permissions for Forgejo's UID 1000. Both resolve to the
+same read-write ext4 volume, with 0 available blocks and 9,735,293 free
+inodes at inspection. The root filesystem had 31 GiB available. Forgejo's
+container logs confirmed `no space left on device` for archive writes
+across four repository IDs and for an Actions artifact finalization under
+the same data mount. Later inspections still found zero available blocks.
+Branch publication remains blocked until the shared volume has writable
+capacity.
+
 ## Linux deployment workflow closure
 
 The operator formally closed the ordinary packaged Linux deployment
