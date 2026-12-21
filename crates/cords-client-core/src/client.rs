@@ -3321,11 +3321,12 @@ impl Client {
             .map(|local| local.channel.clone())
             .collect()
     }
-    /// Presentation label from a locally verified channel bound to this server.
+    /// Presentation label only while the channel remains listed on this server.
     #[must_use]
     pub fn cached_channel_name(&self, server: &str, route: &str) -> Option<String> {
-        let channel = &self.durable.channel_identities.get(route)?.channel;
-        (channel.identity.as_ref()?.value.server_id == server).then(|| channel.name.clone())
+        let local = self.durable.channel_identities.get(route)?;
+        (local.listed && local.channel.identity.as_ref()?.value.server_id == server)
+            .then(|| local.channel.name.clone())
     }
     /// List pending requests visible to a server manager.
     /// # Errors

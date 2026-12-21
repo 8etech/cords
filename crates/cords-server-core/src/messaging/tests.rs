@@ -1997,6 +1997,8 @@ async fn readable_channels_initialize_without_user_join_and_hide_access_loss() -
     member
         .send(&secret, "Encrypted reply without joining")
         .await?;
+    let server = member.status().server_id;
+    assert!(member.cached_channel_name(&server, &secret).is_some());
     assert!(
         member
             .cached_channels()
@@ -2014,6 +2016,7 @@ async fn readable_channels_initialize_without_user_join_and_hide_access_loss() -
             .any(|c| c.channel_id == secret)
     );
     assert!(member.sync_route(&secret).await.is_err());
+    assert!(member.cached_channel_name(&server, &secret).is_none());
     member.shutdown().await;
     let mut member = Client::open(&member_path, &migrations, Some(pass), Some(&ca)).await?;
     member.synchronize().await?;

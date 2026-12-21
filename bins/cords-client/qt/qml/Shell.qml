@@ -665,7 +665,9 @@ Item {
                         Layout.fillHeight: true
                         model: shell.desktop.messages
                         clip: true
-                        reuseItems: true
+                        // Pooled TextAreas retain their previous accessible text
+                        // after a channel is removed from the authorized list.
+                        reuseItems: false
                         spacing: 0
                         leftMargin: 14
                         rightMargin: 14

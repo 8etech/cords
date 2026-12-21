@@ -2395,6 +2395,12 @@ impl Worker {
                     target.account == client.status().account_id,
                     "Notification belongs to another locked account"
                 );
+                ensure!(
+                    client
+                        .cached_channel_name(&target.route.server, &target.route.channel)
+                        .is_some(),
+                    "Notification channel is unavailable"
+                );
                 self.channel_by_server
                     .insert(client.status().server_id, self.view.route.clone());
                 client.select_server(&target.route.server).await?;
@@ -3061,12 +3067,24 @@ impl Worker {
 
     fn refresh_notifications(&mut self) -> Result<()> {
         let client = self.client.as_ref().context("Account locked")?;
+        // An archive may still exist in the vault after loss of access.
+        // Neither pending previews nor their activation targets may outlive
+        // the latest authorized listing, including on background servers.
+        self.alert_targets.retain(|alert| {
+            client
+                .cached_channel_name(&alert.route.server, &alert.route.channel)
+                .is_some()
+        });
         let servers = client.servers();
         if self.environment.visible.load(Ordering::Acquire) {
             self.alert_targets.retain(|alert| {
                 alert.route.server != self.view.server || alert.route.channel != self.view.route
             });
         }
+        self.alerts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Notification exchange failed"))?
+            .retain(|queued| self.alert_targets.iter().any(|target| target.id == queued.id));
         self.view.notifications = self
             .alert_targets
             .iter()

@@ -6,6 +6,7 @@
 #include <QQmlEngine>
 #include <QDir>
 #include <QFile>
+#include <QPointer>
 #include <QThreadPool>
 #include <QQuickWindow>
 #include <QTcpServer>
@@ -606,6 +607,21 @@ private slots:
         QTest::keyClick(&window, Qt::Key_Return, Qt::ShiftModifier);
         QVERIFY(composer->property("text").toString().contains('\n'));
         QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT) + "/messenger-composer-offline.png"));
+        // Revocation must dispose of the old accessible text, even when
+        // there is no replacement conversation to populate the list.
+        auto *list = shell->findChild<QQuickItem *>("messageList");
+        QVERIFY(list);
+        controller.messages()->replace({{{"id", "old"}, {"account", "other"}, {"author", "Peer"},
+                                         {"body", "Previously readable"}, {"timestamp", 1700000000}}});
+        list->setProperty("currentIndex", 0);
+        QTRY_VERIFY(list->property("currentItem").value<QQuickItem *>());
+        QPointer<QQuickItem> previous(list->property("currentItem").value<QQuickItem *>());
+        controller.messages()->replace({});
+        controller.channels()->replace({});
+        controller.m_state["route"] = "";
+        emit controller.stateChanged();
+        QTRY_VERIFY(previous.isNull());
+        QVERIFY(composer->property("text").toString().isEmpty());
         item->setParentItem(nullptr);
     }
     void nativeComponentThemesAndSizing() {
