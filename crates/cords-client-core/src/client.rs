@@ -2572,6 +2572,9 @@ impl Client {
                                     failure.code,
                                     "CORDS_CHANNEL_REMOVAL_PENDING" | "CORDS_MLS_EPOCH_CONFLICT"
                                 ))
+                            // Roster admission checks a matching receipt before returning a
+                            // state conflict (already enrolled or no available KeyPackage).
+                            || (pending.kind == "roster" && failure.code == "CORDS_STATE_CONFLICT")
                             || (matches!(pending.kind.as_str(), "replace" | "retire")
                                 && matches!(
                                     failure.code,
@@ -5106,6 +5109,107 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite")
     }
     const PASS: &[u8] = b"independent test installation passphrase";
+    #[tokio::test]
+    async fn definite_roster_conflict_does_not_block_corrected_requests_after_restart() -> Result<()> {
+        use cords_protocol::messaging::Membership;
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+        let directory = tempfile::tempdir()?;
+        let mut client = Client::create(directory.path(), &migrations(), PASS, None).await?;
+        let certificate = rcgen::generate_simple_self_signed(["localhost".into()])?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("https://localhost:{}", listener.local_addr()?.port());
+        client.origin_transports.insert(
+            origin.clone(),
+            server_tls::Transport::from_pem(certificate.cert.pem().as_bytes())?,
+        );
+        client.durable.origin = origin;
+        client.durable.session = Some(Session {
+            token: "synthetic transport fixture".into(),
+            expires_at: u64::MAX,
+            membership: Signed {
+                value: Membership {
+                    version: 1,
+                    server_id: "test-server".into(),
+                    member_id: "test-member".into(),
+                    account_id: client.status().account_id,
+                    device_id: client.status().device_id,
+                    generation: 1,
+                    issued_at: 0,
+                    capabilities: Vec::new(),
+                    status: "active".into(),
+                },
+                signature: String::new(),
+            },
+        });
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
+                certificate.signing_key.serialize_der(),
+            )),
+        )?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut stream = tokio::io::BufReader::new(acceptor.accept(socket).await?);
+            let mut line = String::new();
+            stream.read_line(&mut line).await?;
+            assert!(line.starts_with("POST /api/v1/channels/route/roster-requests "));
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = length.trim().parse()?;
+                }
+            }
+            let mut request = vec![0; content_length];
+            stream.read_exact(&mut request).await?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request)?["target_device_id"],
+                "first-device"
+            );
+            let body = r#"{"code":"CORDS_STATE_CONFLICT"}"#;
+            let response = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.get_mut().write_all(response.as_bytes()).await?;
+            stream.get_mut().shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let error = client
+            .queue(
+                "/api/v1/channels/route/roster-requests".into(),
+                RosterRequest {
+                    action: RosterAction::Add,
+                    target_device_id: "first-device".into(),
+                    idempotency_key: id(),
+                },
+                "roster",
+                "route",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ApiFailure>().unwrap().code,
+            "CORDS_STATE_CONFLICT"
+        );
+        server.await??;
+        client.shutdown().await;
+        let mut reopened = Client::open_existing(directory.path(), &migrations(), PASS, None).await?;
+        assert!(reopened.durable.pending.is_none());
+        assert!(reopened.flush().await?.is_null());
+        Ok(())
+    }
     #[tokio::test]
     async fn password_change_is_atomic_and_preserves_account_state() -> Result<()> {
         let temp = tempfile::tempdir()?;
