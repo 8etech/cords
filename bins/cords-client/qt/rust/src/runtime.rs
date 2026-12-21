@@ -853,7 +853,9 @@ impl Worker {
             })
             .collect();
         if servers.is_empty() {
-            return Ok(());
+            // A healthy socket postpones relay polling, never the independent
+            // role, directory and profile deadlines of the foreground account.
+            return self.refresh_metadata(started, live_server).await;
         }
         self.sync_cursor %= servers.len();
         let pending = servers[self.sync_cursor].admission_state == "pending";
@@ -896,6 +898,25 @@ impl Worker {
             }
         }
         self.live.synced(id);
+        self.refresh_metadata(started, live_server).await
+    }
+
+    async fn refresh_metadata(
+        &mut self,
+        started: Instant,
+        live_server: Option<&str>,
+    ) -> Result<()> {
+        // The signed server actions are refreshed by relay synchronization.
+        // Bring the workspace forward on a new revision, without fetching
+        // the directory on every application message.
+        if self
+            .client
+            .as_ref()
+            .and_then(|client| client.cached_effective_actions(None))
+            .is_some_and(|actions| actions.policy_revision > self.view.revision)
+        {
+            self.role_due = Instant::now();
+        }
         if live_server.is_some() {
             return Ok(());
         }

@@ -3821,6 +3821,186 @@ async fn role_member_pages_are_bounded_complete_and_default_is_implicit() -> Res
     Ok(())
 }
 
+/// The packaged member is the only process that opens the member vault after
+/// ready. Drive the other two actors through authenticated client operations.
+/// Each marker allows the operator to inspect the desktop before the next change.
+#[tokio::test]
+#[ignore = "manual packaged WSS policy transitions; requires a fresh fixture directory"]
+async fn packaged_policy_fixture() -> Result<()> {
+    use cords_client_core::accounts::AccountRegistry;
+    use cords_protocol::roles::{ADMIN_ROLE, Override};
+    let root = std::path::PathBuf::from(std::env::var("CORDS_PACKAGED_POLICY_FIXTURE")?);
+    anyhow::ensure!(
+        root.is_absolute() && !root.exists(),
+        "expected new fixture directory"
+    );
+    std::fs::create_dir(&root)?;
+    let (service, _directory, code) = fixture_with_state(false).await?;
+    activate_candidate(&service).await?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let ca = root.join("ca.pem");
+    std::fs::write(&ca, certificate.cert.pem())?;
+    let migrations =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+    let registry = AccountRegistry::open(&root.join("member"), &migrations, Some(&ca)).await?;
+    let actors = AccountRegistry::open(&root.join("actors"), &migrations, Some(&ca)).await?;
+    let password = "Local packaged policy fixture only 2786!";
+    let mut owner = actors.create("Policy owner", password, false).await?;
+    owner.trust(&tls.origin).await?;
+    owner.claim_ownership(&code).await?;
+    let mut admin = actors
+        .create("Policy administrator", password, false)
+        .await?;
+    admin.trust(&tls.origin).await?;
+    admin.authenticate().await?;
+    let mut member = registry.create("Policy member", password, false).await?;
+    member.trust(&tls.origin).await?;
+    member.authenticate().await?;
+    let account = member.status().account_id;
+    let device = member.status().device_id;
+    owner
+        .change_role_policy(&request(
+            0,
+            RoleChange::AssignRole {
+                account_id: admin.status().account_id,
+                role_id: ADMIN_ROLE.into(),
+            },
+        ))
+        .await?;
+    let role = Role {
+        id: id(),
+        name: "Reviewers".into(),
+        color: "#88bbcc".into(),
+        description: String::new(),
+        priority: 20,
+        permissions: Default::default(),
+        mentionable: false,
+    };
+    owner
+        .change_role_policy(&request(1, RoleChange::PutRole { role: role.clone() }))
+        .await?;
+    owner
+        .change_role_policy(&request(
+            2,
+            RoleChange::AssignRole {
+                account_id: account.clone(),
+                role_id: role.id.clone(),
+            },
+        ))
+        .await?;
+    assert!(
+        member
+            .create_channel("ordinary member cannot create")
+            .await
+            .is_err()
+    );
+    let public = admin
+        .create_channel_with_mode("Review public", ConfidentialityMode::Public)
+        .await?;
+    let secure = owner.create_channel("Review encrypted").await?;
+    member.publish_key_package().await?;
+    owner.add_member(&secure, &device).await?;
+    member.join_channel(&secure).await?;
+    member.publish_key_package().await?;
+    admin.send(&public, "Administrator public baseline").await?;
+    owner.send(&secure, "Owner encrypted baseline").await?;
+    member.synchronize().await?;
+    member.shutdown().await;
+    let wait = |name: &'static str| {
+        let marker = root.join(name);
+        async move {
+            println!("Waiting for {name}");
+            tokio::time::timeout(Duration::from_mins(12), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+        }
+    };
+    std::fs::write(root.join("ready"), &account)?;
+    let rule = |route: &str, allow: Option<Permission>, deny: Option<Permission>| {
+        RoleChange::SetChannelOverride {
+            channel_id: route.into(),
+            role_id: role.id.clone(),
+            rule: Override {
+                allow: allow.into_iter().collect(),
+                deny: deny.into_iter().collect(),
+            },
+        }
+    };
+    wait("deny-send").await?;
+    owner
+        .change_role_policy(&request(
+            3,
+            rule(&public, None, Some(Permission::SendMessages)),
+        ))
+        .await?;
+    wait("allow-send").await?;
+    owner
+        .change_role_policy(&request(
+            4,
+            rule(&public, Some(Permission::SendMessages), None),
+        ))
+        .await?;
+    wait("deny-read").await?;
+    owner
+        .change_role_policy(&request(
+            5,
+            rule(&public, None, Some(Permission::ReadMessages)),
+        ))
+        .await?;
+    owner
+        .change_role_policy(&request(
+            6,
+            rule(&secure, None, Some(Permission::ReadMessages)),
+        ))
+        .await?;
+    owner.synchronize().await?;
+    assert!(owner.pending_removals(&secure).await?.is_empty());
+    owner.send(&secure, "Excluded epoch marker").await?;
+    wait("inherit").await?;
+    owner
+        .change_role_policy(&request(7, rule(&public, None, None)))
+        .await?;
+    owner
+        .change_role_policy(&request(8, rule(&secure, None, None)))
+        .await?;
+    admin
+        .send(&public, "Administrator restored public access")
+        .await?;
+    wait("enroll").await?;
+    owner.add_member(&secure, &device).await?;
+    owner.send(&secure, "Fresh welcome marker").await?;
+    owner
+        .change_role_policy(&request(
+            9,
+            RoleChange::RevokeRole {
+                account_id: account.clone(),
+                role_id: role.id,
+            },
+        ))
+        .await?;
+    wait("stop").await?;
+    for (actor, route, body) in [
+        (&mut admin, public, "Public receipt"),
+        (&mut owner, secure, "Encrypted receipt"),
+    ] {
+        actor.sync_route(&route).await?;
+        let messages = actor.history(&route).await?;
+        anyhow::ensure!(
+            messages
+                .iter()
+                .filter(|message| message.sender_account_id == account && message.body == body)
+                .count()
+                == 1,
+            "expected exactly one packaged {body}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "manual real Qt role acceptance; requires explicit fixture directory and stop file"]
 async fn native_role_management_fixture() -> Result<()> {
