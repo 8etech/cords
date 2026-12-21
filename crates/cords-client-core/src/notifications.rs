@@ -119,8 +119,10 @@ impl Classifier {
                 account: context.account.into(),
                 route,
                 title: "Cords".into(),
-                body: if preferences.previews {
-                    message.body.chars().take(256).collect()
+                body: if preferences.previews && !message.body.trim().is_empty() {
+                    message.body.trim().chars().take(256).collect()
+                } else if preferences.previews && !message.attachments.is_empty() {
+                    "New attachment".into()
                 } else {
                     "New message".into()
                 },
@@ -151,6 +153,49 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn captionless_attachment_respects_previews_and_route_mute() -> Result<()> {
+        let mut classifier = Classifier::default();
+        let context = Context {
+            account: "self",
+            unlocked: true,
+            visible_route: None,
+            platform_allowed: true,
+        };
+        let mut prefs = Preferences::default();
+        classifier.classify("server", &result("initial", "other"), &context, &prefs)?;
+        let mut delivery = result("file", "other");
+        delivery.messages[0].body.clear();
+        delivery.messages[0].attachments.push(
+            cords_protocol::attachments::AttachmentDescriptorV1 {
+                format: 1,
+                server_id: "server".into(),
+                object_id: uuid::Uuid::now_v7(),
+                ciphertext_len: 32,
+                ciphertext_hash: [0; 32],
+                plaintext_len: 1,
+                filename: "private-name.txt".into(),
+                media_type: "text/plain".into(),
+                stream_header: [0; 16],
+                attachment_key: [0; 32],
+            },
+        );
+        let hidden = classifier.classify("server", &delivery, &context, &prefs)?;
+        assert_eq!(hidden[0].body, "New message");
+        prefs.previews = true;
+        delivery.messages[0].message_id = "preview".into();
+        let preview = classifier.classify("server", &delivery, &context, &prefs)?;
+        assert_eq!(preview[0].body, "New attachment");
+        prefs.muted_routes.insert(preview[0].route.clone());
+        delivery.messages[0].message_id = "muted".into();
+        assert!(
+            classifier
+                .classify("server", &delivery, &context, &prefs)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
     #[test]
     fn suppresses_history_duplicates_own_visible_muted_locked_and_dnd() -> Result<()> {
         let mut classifier = Classifier::default();

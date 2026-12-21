@@ -560,6 +560,27 @@ private slots:
         QVERIFY(composer && send && feedback);
         QVERIFY(composer->isEnabled());
         composer->setProperty("text", "Draft for A");
+        const auto local = QUrl::fromLocalFile(state.filePath("draft.txt"));
+        QVERIFY(controller.canDropAttachments({local}, 1));
+        QVERIFY(!controller.canDropAttachments({local, local}, 1));
+        QVERIFY(!controller.canDropAttachments({}, 8));
+        QVERIFY(!controller.canDropAttachments({local, QUrl("https://example.test/file")}, 8));
+        QVERIFY(!controller.canDropAttachments({QUrl("file://other/share/file")}, 8));
+        QVERIFY(!controller.canDropAttachments({QUrl("file:relative")}, 8));
+        controller.m_state["supportsAttachments"] = true;
+        auto *drop = shell->findChild<QQuickItem *>("attachmentDrop");
+        QVERIFY(drop);
+        for (bool allowed : {false, true}) {
+            controller.channels()->replace({{{"id", "channel-a"}, {"name", "general"}, {"mode", "public"}, {"joined", true},
+                                             {"permissionsKnown", true}, {"canSendMessages", allowed}},
+                                            {{"id", "channel-b"}, {"name", "other"}, {"mode", "encrypted"}, {"joined", false}}});
+            emit controller.stateChanged();
+            QCOMPARE(composer->isEnabled(), allowed);
+            QCOMPARE(send->isEnabled(), allowed);
+            QCOMPARE(drop->isEnabled(), allowed);
+            QCOMPARE(feedback->property("text").toString().contains("permission"), !allowed);
+            QCOMPARE(composer->property("text").toString(), QString("Draft for A"));
+        }
         controller.m_state["route"] = "channel-b"; emit controller.stateChanged();
         QCOMPARE(composer->property("text").toString(), QString());
         QVERIFY(!composer->isEnabled() && !send->isEnabled());

@@ -1,5 +1,6 @@
 #include "controller.h"
 #include <QClipboard>
+#include <QDir>
 #include <QGuiApplication>
 #include <QHostAddress>
 #include <QRegularExpression>
@@ -404,6 +405,18 @@ QString Controller::editComposerDraft(QString channel, QString body) {
 void Controller::sendComposerDraft(QString channel, QString body, QStringList objects, QString revision) {
     submit([&] { m_desktop->send_composer_draft(rs(m_state.value("account").toString()),
         rs(m_state.value("server").toString()), rs(channel), rs(body), rustStrings(objects), rs(revision)); });
+}
+bool Controller::canDropAttachments(const QVariantList &files, int remaining) const {
+    if (files.isEmpty() || files.size() > remaining || files.size() > 8) return false;
+    // Only inspect syntax here. Hovering must not open files or contact a network share.
+    for (const auto &entry : files) {
+        const auto url = entry.toUrl();
+        const auto path = QDir::fromNativeSeparators(url.toLocalFile());
+        if (!url.isValid() || !url.isLocalFile() || !url.authority().isEmpty()
+            || url.hasQuery() || url.hasFragment() || path.contains(QChar::Null)
+            || path.startsWith("//") || !QDir::isAbsolutePath(path)) return false;
+    }
+    return true;
 }
 void Controller::stageAttachments(QString channel, QVariantList files) {
     submit([&] {

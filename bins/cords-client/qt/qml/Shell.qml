@@ -29,7 +29,7 @@ Item {
         matchingMessages = count;
     }
     readonly property string draftScope: JSON.stringify([desktop.state.account || "", desktop.state.server || "", route])
-    readonly property string composerRestriction: desktop.state.burned ? "This identity has been burned. Sending is unavailable." : desktop.state.revoked ? "This device has been revoked. Sending is unavailable." : desktop.state.admission === "pending" ? "Waiting for administrator approval before you can send." : desktop.state.admission === "rejected" ? "Your membership request was denied. Submit a new request to join." : !route ? "Choose a channel to write a message." : channel.retired ? "This archived channel is read-only." : channel.acknowledgement ? "Acknowledge this channel's public successor before sending." : channel.mode === "encrypted" && !channel.joined ? "Secure access is not ready on this device. Waiting for authorization." : ""
+    readonly property string composerRestriction: desktop.state.burned ? "This identity has been burned. Sending is unavailable." : desktop.state.revoked ? "This device has been revoked. Sending is unavailable." : desktop.state.admission === "pending" ? "Waiting for administrator approval before you can send." : desktop.state.admission === "rejected" ? "Your membership request was denied. Submit a new request to join." : !route ? "Choose a channel to write a message." : channel.retired ? "This archived channel is read-only." : channel.permissionsKnown && !channel.canSendMessages ? "You do not have permission to send messages in this channel." : channel.acknowledgement ? "Acknowledge this channel's public successor before sending." : channel.mode === "encrypted" && !channel.joined ? "Secure access is not ready on this device. Waiting for authorization." : ""
     function restoreDraft() {
         if (editingScope === draftScope)
             return;
@@ -77,7 +77,7 @@ Item {
         fileMode: FileDialog.OpenFiles
         property string contextScope: ""
         onAccepted: {
-            if (contextScope === shell.draftScope)
+            if (contextScope === shell.draftScope && attachFiles.enabled && attachFiles.visible)
                 shell.desktop.stageAttachments(shell.route, selectedFiles);
         }
     }
@@ -924,12 +924,41 @@ Item {
                         color: Theme.input
                         radius: Theme.popoverRadius
                         border.width: composer.activeFocus ? 2 : 1
-                        border.color: composer.activeFocus ? Theme.focus : Theme.divider
+                        border.color: composer.activeFocus || attachmentDrop.containsDrag ? Theme.focus : Theme.divider
+                        DropArea {
+                            id: attachmentDrop
+                            objectName: "attachmentDrop"
+                            anchors.fill: parent
+                            z: 1
+                            enabled: attachFiles.visible && attachFiles.enabled && !shell.settingsOpen
+                            property string scope: ""
+                            function eligible(event) {
+                                return event.hasUrls && (event.supportedActions & Qt.CopyAction) !== 0
+                                    && shell.desktop.canDropAttachments(event.urls, 8 - shell.attachmentDrafts.length);
+                            }
+                            onEntered: drag => {
+                                drag.accepted = eligible(drag);
+                                scope = drag.accepted ? shell.draftScope : "";
+                            }
+                            onExited: scope = ""
+                            onDropped: drop => {
+                                const valid = enabled && scope === shell.draftScope && eligible(drop);
+                                scope = "";
+                                if (!valid) {
+                                    drop.accepted = false;
+                                    return;
+                                }
+                                // Staging never transfers ownership of the source file.
+                                drop.accept(Qt.CopyAction);
+                                shell.desktop.stageAttachments(shell.route, drop.urls);
+                            }
+                        }
                         RowLayout {
                             anchors.fill: parent
                             anchors.margins: 6
                             spacing: 4
                             CordsButton {
+                                id: attachFiles
                                 objectName: "chooseAttachments"
                                 text: "Attach files"
                                 visible: !!shell.desktop.state.supportsAttachments && !!shell.route
@@ -1002,7 +1031,7 @@ Item {
                     }
                     CordsLabel {
                         objectName: "composerFeedback"
-                        text: shell.composerRestriction || (shell.route && !shell.desktop.state.connected ? "Offline. Reconnect to send your draft." : "Enter to send · Shift+Enter for a new line")
+                        text: attachmentDrop.containsDrag ? "Drop files to attach to this draft" : shell.composerRestriction || (shell.route && !shell.desktop.state.connected ? "Offline. Reconnect to send your draft." : "Enter to send · Shift+Enter for a new line")
                         color: Theme.muted
                         font.pixelSize: Theme.captionSize
                         Layout.fillWidth: true

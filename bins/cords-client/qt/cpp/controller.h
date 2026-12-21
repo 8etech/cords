@@ -86,6 +86,7 @@ public:
     Q_INVOKABLE void sendWithAttachments(QString channel, QString body, QStringList objects);
     Q_INVOKABLE QString editComposerDraft(QString channel, QString body);
     Q_INVOKABLE void sendComposerDraft(QString channel, QString body, QStringList objects, QString revision);
+    Q_INVOKABLE bool canDropAttachments(const QVariantList &files, int remaining) const;
     Q_INVOKABLE void stageAttachments(QString channel, QVariantList files);
     Q_INVOKABLE void removeAttachment(QString channel, QString object);
     Q_INVOKABLE void cancelTransfer(quint32 id);
