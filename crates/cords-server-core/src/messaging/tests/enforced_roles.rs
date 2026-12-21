@@ -228,15 +228,50 @@ async fn live_tls_notifications_recheck_channel_policy() -> Result<()> {
     // emit a notice, while the same established connection remains useful.
     for (expected_route, sequence) in [(&routes[0], 1), (&routes[2], 2), (&routes[1], 5)] {
         if sequence == 5 {
-            deny_channel(&service, &routes[0], Permission::ReadMessages).await?;
-            deny_channel(&service, &routes[2], Permission::ReadMessages).await?;
-            service.0.notifications.send((routes[0].clone(), 3))?;
-            service.0.notifications.send((routes[2].clone(), 4))?;
+            for route in [&routes[0], &routes[2]] {
+                let editor = channel_overrides_for_test(&service, &owner, route).await?;
+                let deny = request(
+                    editor.revision.try_into()?,
+                    RoleChange::SetChannelOverride {
+                        channel_id: route.clone(),
+                        role_id: cords_protocol::roles::DEFAULT_ROLE.into(),
+                        rule: cords_protocol::roles::Override {
+                            allow: [].into(),
+                            deny: [Permission::ReadMessages].into(),
+                        },
+                    },
+                );
+                change(&service, &owner, deny.clone()).await?;
+                assert_eq!(
+                    next_notice(&mut socket).await?.as_ref(),
+                    notification("", 0)?.as_slice()
+                );
+                // Repeating the exact request must not broadcast again.
+                change(&service, &owner, deny).await?;
+            }
+            service.0.notifications.send(Notice::DeviceAccessChanged(
+                owner.membership.value.device_id.clone(),
+            ))?;
+            service.0.notifications.send(Notice::DeviceAccessChanged(
+                member.membership.value.device_id.clone(),
+            ))?;
+            assert_eq!(
+                next_notice(&mut socket).await?.as_ref(),
+                notification("", 0)?.as_slice()
+            );
+            service
+                .0
+                .notifications
+                .send(Notice::Route(routes[0].clone(), 3))?;
+            service
+                .0
+                .notifications
+                .send(Notice::Route(routes[2].clone(), 4))?;
         }
         service
             .0
             .notifications
-            .send((expected_route.clone(), sequence))?;
+            .send(Notice::Route(expected_route.clone(), sequence))?;
         let received = next_notice(&mut socket).await?;
         assert_eq!(
             received.as_ref(),
@@ -246,7 +281,10 @@ async fn live_tls_notifications_recheck_channel_policy() -> Result<()> {
     socket.close(None).await?;
     let mut reconnected = connect().await?;
     for (route, sequence) in [(&routes[0], 6), (&routes[2], 7), (&routes[1], 8)] {
-        service.0.notifications.send((route.clone(), sequence))?;
+        service
+            .0
+            .notifications
+            .send(Notice::Route(route.clone(), sequence))?;
     }
     assert_eq!(
         next_notice(&mut reconnected).await?.as_ref(),

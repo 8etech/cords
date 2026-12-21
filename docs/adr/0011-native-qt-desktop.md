@@ -86,7 +86,12 @@ stalled-TLS tests are separate from an actual workstation lock/suspend test.
 The Rust worker opens one authenticated WSS connection per admitted server in
 the unlocked account. The connection uses that origin's existing TLS trust.
 An upgrade or an existing `route.advanced` notification schedules HTTPS
-synchronization on the originating server. Nearby notifications in the queue
+synchronization on the originating server. The reserved empty route and sequence zero
+invalidate the authorized channel list after committed policy or channel changes.
+A removed MLS device can receive the same hint without learning a forbidden
+route, sequence or new epoch. Normal event notices retain all delivery checks.
+Hints confer no authority. Clients reconcile through authenticated HTTPS.
+Nearby notifications in the queue
 coalesce by server. The single vault worker advances existing cursors, applies
 membership and MLS state, reconciles sends, and publishes the Qt snapshot.
 Socket tasks never mutate the vault. Lock, shutdown and server removal close

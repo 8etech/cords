@@ -273,7 +273,7 @@ pub(super) async fn change(
             }
         }
     }
-    let mut affected_routes = Vec::new();
+    let mut changed = false;
     let revision = if let Some(revision) =
         persistence::committed_revision(&mut tx, &member.value.device_id, &request).await?
     {
@@ -296,10 +296,8 @@ pub(super) async fn change(
             &request,
         )
         .await?;
-        affected_routes = reconcile_channel_access(&s, &mut tx, revision).await?;
-        if let RoleChange::SetChannelOverride { channel_id, .. } = &request.change {
-            affected_routes.push(channel_id.clone());
-        }
+        reconcile_channel_access(&s, &mut tx, revision).await?;
+        changed = true;
         revision
     };
     let response = s.sign(RoleChangeReceipt {
@@ -312,8 +310,8 @@ pub(super) async fn change(
     })?;
     // A prepared transaction is never acknowledged as committed.
     tx.commit().await?;
-    for route in affected_routes {
-        let _ = s.0.notifications.send((route, 0));
+    if changed {
+        let _ = s.0.notifications.send(super::Notice::AccessChanged);
     }
     Ok(Json(response))
 }
@@ -382,18 +380,13 @@ pub(super) async fn channel_overrides(
 
 /// Role mutations can only subtract existing delivery here. A role grant never
 /// creates an MLS leaf, clears an exclusion, or restores historical delivery.
-async fn reconcile_channel_access(
-    s: &Service,
-    tx: &mut Tx<'_>,
-    revision: i64,
-) -> Result<Vec<String>> {
+async fn reconcile_channel_access(s: &Service, tx: &mut Tx<'_>, revision: i64) -> Result<()> {
     let snapshot = persistence::load(tx).await?;
     if !snapshot.active {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let policy = snapshot.policy.ok_or_else(denied)?;
     let mut after = (String::new(), String::new());
-    let mut routes = std::collections::BTreeSet::new();
     loop {
         let rows = sqlx::query("SELECT c.id,c.epoch,p.account_restricted,p.overrides,COALESCE(g.overrides,'{}') category_overrides,m.device_id,d.account_id,EXISTS(SELECT 1 FROM server_ownership o WHERE o.account_id=d.account_id) owner,EXISTS(SELECT 1 FROM channel_account_access a WHERE a.channel_id=c.id AND a.account_id=d.account_id) included,ARRAY(SELECT role_id FROM account_roles a WHERE a.account_id=d.account_id ORDER BY role_id) roles FROM channels c JOIN channel_access_policy p ON p.channel_id=c.id LEFT JOIN channel_categories g ON g.id=p.category_id JOIN channel_members m ON m.channel_id=c.id JOIN device_contacts d ON d.device_id=m.device_id WHERE c.confidentiality_mode='encrypted' AND NOT c.retired AND m.active AND m.delivery_active AND (c.id,m.device_id)>($1,$2) ORDER BY c.id,m.device_id LIMIT 256")
             .bind(&after.0).bind(&after.1).fetch_all(&mut **tx).await?;
@@ -445,10 +438,9 @@ async fn reconcile_channel_access(
                 .bind(&route).bind(&device).bind(json(&proof)?).execute(&mut **tx).await?;
             sqlx::query("UPDATE channel_members SET delivery_active=FALSE WHERE channel_id=$1 AND device_id=$2")
                 .bind(&route).bind(&device).execute(&mut **tx).await?;
-            routes.insert(route);
         }
     }
-    Ok(routes.into_iter().collect())
+    Ok(())
 }
 
 pub(super) async fn account_roles(

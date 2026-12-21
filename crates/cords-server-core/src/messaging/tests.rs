@@ -1679,7 +1679,7 @@ async fn websocket_requires_normal_session_protocol_and_enforces_limits() -> Res
         .execute(s.0.store.pool())
         .await?;
     // A queued notification must recheck normal session authorization before delivery.
-    s.0.notifications.send((id(), 1))?;
+    s.0.notifications.send(Notice::Route(id(), 1))?;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match socket.next().await {

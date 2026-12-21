@@ -33,11 +33,19 @@ type Result<T> = std::result::Result<T, ApiError>;
 
 #[derive(Clone, Debug)]
 pub struct Service(Arc<Inner>);
+#[derive(Clone, Debug)]
+enum Notice {
+    Route(String, u64),
+    // No channel identifier may be disclosed following loss of read access.
+    AccessChanged,
+    DeviceAccessChanged(String),
+}
+
 #[derive(Debug)]
 struct Inner {
     store: PostgresStore,
     identity: crate::ServerIdentity,
-    notifications: broadcast::Sender<(String, u64)>,
+    notifications: broadcast::Sender<Notice>,
     challenge_seconds: u64,
     session_seconds: u64,
     authentication_budget: Mutex<(Instant, u32)>,
@@ -1820,6 +1828,7 @@ async fn create_channel(
         .await?;
     remember(&mut tx, &scope, &request.idempotency_key, &request, &route).await?;
     tx.commit().await?;
+    let _ = s.0.notifications.send(Notice::AccessChanged);
     Ok(Json(route))
 }
 async fn channel_view(s: &Service, route: &str) -> Result<Channel> {
@@ -1986,7 +1995,7 @@ async fn replace_channel(
     )
     .await?;
     tx.commit().await?;
-    let _ = s.0.notifications.send((route, 0));
+    let _ = s.0.notifications.send(Notice::AccessChanged);
     Ok(Json(v.successor_channel_id.clone()))
 }
 
@@ -2027,7 +2036,7 @@ async fn retire_channel(
         .await?;
     remember(&mut tx, &scope, &key, &key, &true).await?;
     tx.commit().await?;
-    let _ = s.0.notifications.send((route, 0));
+    let _ = s.0.notifications.send(Notice::AccessChanged);
     Ok(Json(true))
 }
 fn roster_contact(record: &str) -> Result<Contact> {
@@ -2268,6 +2277,9 @@ async fn roster(
         }
         remember(&mut tx, &scope, &request.idempotency_key, &request, &result).await?;
         tx.commit().await?;
+        let _ =
+            s.0.notifications
+                .send(Notice::DeviceAccessChanged(request.target_device_id));
         return Ok(Json(result));
     }
     if exists {
@@ -2457,7 +2469,12 @@ async fn commit(
     lifecycle::snapshot_epoch(&mut tx, &route).await?;
     remember(&mut tx, &scope, &request.idempotency_key, &request, &event).await?;
     tx.commit().await?;
-    let _ = s.0.notifications.send((route, event.server_sequence));
+    if removing {
+        let _ = s.0.notifications.send(Notice::DeviceAccessChanged(target));
+    }
+    let _ =
+        s.0.notifications
+            .send(Notice::Route(route, event.server_sequence));
     Ok(Json(event))
 }
 async fn welcome(
@@ -2603,7 +2620,9 @@ async fn upload_event(
     attachments::associate(&s, &mut tx, &member.value, &event).await?;
     remember(&mut tx, &scope, &request.idempotency_key, &request, &event).await?;
     tx.commit().await?;
-    let _ = s.0.notifications.send((route, event.server_sequence));
+    let _ =
+        s.0.notifications
+            .send(Notice::Route(route, event.server_sequence));
     Ok(Json(event))
 }
 #[derive(Deserialize)]
@@ -2687,7 +2706,7 @@ async fn socket_loop(
     mut socket: WebSocket,
     s: Service,
     token: String,
-    mut receiver: broadcast::Receiver<(String, u64)>,
+    mut receiver: broadcast::Receiver<Notice>,
 ) {
     let mut headers = HeaderMap::new();
     let Ok(authorization) = format!("Bearer {token}").parse() else {
@@ -2699,9 +2718,9 @@ async fn socket_loop(
     loop {
         tokio::select! {
             notice=receiver.recv()=>{
-                let Ok((route,sequence))=notice else {break;};
+                let Ok(notice)=notice else {break;};
                 let Ok(member)=s.authenticate_token(&token,"channel.read").await else {break;};
-                match socket_notice(&s, &mut socket, &headers, &member, &route, sequence).await {
+                match socket_notice(&s, &mut socket, &headers, &member, &notice).await {
                     Ok(()) => (),
                     Err(error) if error.0 == StatusCode::FORBIDDEN => (),
                     Err(_) => break,
@@ -2721,24 +2740,40 @@ async fn socket_notice(
     socket: &mut WebSocket,
     headers: &HeaderMap,
     member: &Signed<Membership>,
-    route: &str,
-    sequence: u64,
+    notice: &Notice,
 ) -> Result<()> {
+    if matches!(notice, Notice::DeviceAccessChanged(target) if target != &member.value.device_id) {
+        return Ok(());
+    }
     let mut tx = s.0.store.pool().begin().await?;
     s.authorize_session(&mut tx, headers, member).await?;
-    s.require_current_policy(
-        &mut tx,
-        &member.value,
-        cords_protocol::roles::Permission::ReadMessages,
-        Some(route),
-    )
-    .await?;
-    let accessible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels c WHERE c.id=$1 AND (c.confidentiality_mode='public' OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id=c.id AND m.device_id=$2 AND m.active AND m.delivery_active)))")
+    let bytes = match notice {
+        Notice::Route(route, sequence) => {
+            s.require_current_policy(
+                &mut tx,
+                &member.value,
+                cords_protocol::roles::Permission::ReadMessages,
+                Some(route),
+            )
+            .await?;
+            let accessible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels c WHERE c.id=$1 AND (c.confidentiality_mode='public' OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id=c.id AND m.device_id=$2 AND m.active AND m.delivery_active)))")
         .bind(route).bind(&member.value.device_id).fetch_one(&mut *tx).await?;
-    if !accessible {
-        return Err(denied());
-    }
-    let bytes = notification(route, sequence)?;
+            if !accessible {
+                return Err(denied());
+            }
+            notification(route, *sequence)?
+        }
+        Notice::AccessChanged | Notice::DeviceAccessChanged(_) => {
+            s.require_current_policy(
+                &mut tx,
+                &member.value,
+                cords_protocol::roles::Permission::ViewServer,
+                None,
+            )
+            .await?;
+            notification("", 0)?
+        }
+    };
     // Serialize delivery against account/policy revocation. Bound the write so
     // an unresponsive peer cannot retain authorization locks indefinitely.
     tokio::time::timeout(
