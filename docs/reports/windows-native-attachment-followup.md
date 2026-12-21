@@ -1,5 +1,16 @@
 # Windows native attachment follow-up
 
+## Scoped component acceptance
+
+The operator formally accepted the demonstrated Windows AMD64 attachment lifecycle at
+`dbd461d904cbece7f22f401732fbe22c782fda6d` on December 21, 2026. The scoped
+verdict covers concurrent public and MLS delivery, in-channel attachment arrival,
+ordinary cancellation, vault isolation, durable text and attachment drafts, client
+process-loss recovery, explicit retry, and byte-verified file integrity. It includes
+the earlier packaged cancellation and vault-switch evidence referenced below. Native
+notifications, service restart during transfers, and other unverified procedures
+retain independent verdicts. Production acceptance remains withheld.
+
 ## Worker stop after MLS enrollment
 
 The original stop occurred in the local Windows AMD64 package at
