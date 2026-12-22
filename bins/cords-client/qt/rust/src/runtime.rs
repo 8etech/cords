@@ -548,6 +548,14 @@ impl Worker {
                     phase.set(match &envelope.command {
                         Command::Add(..) | Command::Remove(..) => "MLS roster change",
                         Command::Publish => "MLS KeyPackage publication",
+                        Command::CreateChannel(..) => "channel creation",
+                        Command::ReplaceChannel(..) | Command::RecoverChannel(..) => "channel succession",
+                        Command::Join(..) | Command::SelectChannel(..) => "channel initialization",
+                        Command::Unlock(..) => "vault unlock",
+                        Command::Send(..) => "outgoing submission",
+                        Command::StageAttachments(..) | Command::PastePng(..) => "attachment staging",
+                        Command::SaveAttachment(..) => "attachment retrieval",
+                        Command::SaveChannelOverride(..) => "channel permissions",
                         Command::Sync => "manual synchronization",
                         _ => "account command",
                     });

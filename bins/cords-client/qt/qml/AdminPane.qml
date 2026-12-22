@@ -41,6 +41,7 @@ Item {
     onRouteChanged: clearChannelDraft()
     function clearChannelDraft() {
         targetDevice.clear();
+        directoryDevice.currentIndex = -1;
         replacementName.clear();
         replacementPublic.checked = false;
         confirmation.close();
@@ -266,6 +267,36 @@ Item {
                                 text: "Restore inheritance"
                                 enabled: overrideEditor.editable && !admin.desktop.busy
                                 onClicked: overrideEditor.save(0, 0, 0)
+                            }
+                        }
+                    }
+                    CordsComboBox {
+                        id: directoryDevice
+                        objectName: "rosterDevicePicker"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        visible: !!admin.channelActions.canRoster
+                        enabled: !admin.desktop.busy && count > 0
+                        Accessible.name: "Select a device from loaded members"
+                        displayText: "Choose a member device…"
+                        model: admin.desktop.devices
+                        textRole: "row"
+                        delegate: ItemDelegate {
+                            id: deviceChoice
+                            required property var row
+                            width: directoryDevice.width
+                            text: row.account + " / " + row.id
+                            Accessible.name: text
+                            contentItem: CordsLabel {
+                                text: deviceChoice.text
+                                wrapMode: Text.WrapAnywhere
+                            }
+                        }
+                        onActivated: index => {
+                            const selected = admin.desktop.devices.get(index);
+                            if (selected.id && admin.channelActions.canRoster) {
+                                targetDevice.text = selected.id;
+                                targetDevice.forceActiveFocus();
                             }
                         }
                     }

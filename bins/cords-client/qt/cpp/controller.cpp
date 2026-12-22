@@ -50,7 +50,7 @@ void Controller::poll() {
             emit previewReady(QStringLiteral("data:image/png;base64,") + QString::fromLatin1(buffer.data().toBase64()), {});
         }
         for (const auto &alert : m_desktop->take_alerts())
-            if (!m_locking && m_state.value("unlocked").toBool()) emit notificationApproved(qs(alert.title), qs(alert.body));
+            if (!m_locking && m_state.value("unlocked").toBool()) emit notificationApproved(qs(alert.id), qs(alert.title), qs(alert.body));
     }
     catch (const std::exception &error) { m_state["error"] = QString::fromUtf8(error.what()); emit stateChanged(); }
 }
@@ -229,8 +229,9 @@ void Controller::muteServer(bool muted) { submit([&] { m_desktop->mute_server(mu
 void Controller::muteRoute(QString route, bool muted) { submit([&] { m_desktop->mute_route(rs(route), muted); }); }
 void Controller::openNotifications() {
     if (!m_state.value("unlocked").toBool()) return;
-    if (m_notifications.rowCount() == 1) activateAlert(m_notifications.get(0).value("id").toString());
-    else emit notificationsRequested();
+    // A tray click carries no alert ID. An old OS notification must never
+    // navigate to a different, more recent alert or another account.
+    if (m_notifications.rowCount() > 0) emit notificationsRequested();
 }
 void Controller::changePassword(QString account, QString old, QString password, bool weak) { submit([&] { m_desktop->change_password(rs(account), rs(old), rs(password), weak); }); }
 void Controller::removeServer(QString server, bool local) { submit([&] { m_desktop->remove_server(rs(server), local); }); }

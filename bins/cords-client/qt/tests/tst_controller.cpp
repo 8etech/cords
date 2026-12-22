@@ -4,6 +4,7 @@
 #include "jxlimage.h"
 #include <QQmlComponent>
 #include <QQmlEngine>
+#include <QClipboard>
 #include <QDir>
 #include <QFile>
 #include <QPointer>
@@ -14,6 +15,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QSignalSpy>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #ifdef Q_OS_WIN
@@ -563,6 +565,17 @@ private slots:
         QImage pixels(16, 16, QImage::Format_ARGB32);
         pixels.fill(Qt::red);
         pixels.setText("Comment", "private metadata");
+        if (QGuiApplication::platformName() == "offscreen") {
+            // Offscreen QPA owns an isolated, in-memory clipboard. The fake
+            // account has no upload feature so paste must explain the block.
+            QGuiApplication::clipboard()->setImage(pixels);
+            composer->forceActiveFocus();
+            QTRY_VERIFY(composer->hasActiveFocus());
+            QTest::keySequence(&window, QKeySequence::Paste);
+            QTRY_VERIFY(controller.state()["error"].toString().contains("paste images"));
+            QGuiApplication::clipboard()->clear();
+            controller.m_state.remove("error");
+        }
         const auto png = Controller::clipboardPng(pixels);
         QVERIFY(!png.contains("private metadata"));
         QCOMPARE(QImage::fromData(png).pixelColor(0, 0), QColor(Qt::red));
@@ -682,6 +695,160 @@ private slots:
         QTRY_VERIFY(!menu->property("opened").toBool());
         item->setParentItem(nullptr);
     }
+    void trayClickCannotActivateAnUnrelatedAlert() {
+        QTemporaryDir state;
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.state().isEmpty(), 5000);
+        controller.m_poll.stop();
+        controller.m_state["unlocked"] = true;
+        QSignalSpy pending(&controller, &Controller::notificationsRequested);
+        QSignalSpy navigation(&controller, &Controller::conversationRequested);
+        controller.notifications()->replace({{{"id", "another-alert"}}});
+        controller.openNotifications();
+        QCOMPARE(pending.count(), 1);
+        QCOMPARE(navigation.count(), 0);
+        controller.notifications()->replace({});
+        controller.openNotifications();
+        QCOMPARE(pending.count(), 1);
+        controller.m_state["unlocked"] = false;
+        controller.notifications()->replace({{{"id", "unavailable"}}});
+        controller.openNotifications();
+        QCOMPARE(pending.count(), 1);
+        QCOMPARE(navigation.count(), 0);
+    }
+
+    // Explicit local companion to packaged_admin_fixture. All requests go
+    // through the production controller, actor and authenticated TLS API.
+    void liveDesktopAdministration() {
+        const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
+        if (root.isEmpty()) QSKIP("No disposable desktop administration fixture selected");
+        const auto read = [&](const QString &name) {
+            QFile file(root + "/" + name + ".json");
+            if (!file.open(QIODevice::ReadOnly)) return QJsonObject{};
+            return QJsonDocument::fromJson(file.readAll()).object();
+        };
+        const auto ready = read("ready");
+        QCOMPARE(ready["fixture"].toString(), QString("desktop-admin-v1"));
+        Controller owner(root + "/owner", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        Controller admin(root + "/admin", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state().isEmpty() && !admin.state().isEmpty(), 10000);
+        const auto wait = [](Controller &who) {
+            if (!QTest::qWaitFor([&] { return !who.busy(); }, 30000)) return false;
+            const auto error = who.state().value("error").toString();
+            if (!error.isEmpty()) qWarning().noquote() << error;
+            return error.isEmpty() && who.state().value("unlocked").toBool();
+        };
+        const auto password = QStringLiteral("Local admin desktop fixture 84136!");
+        owner.unlockAccount(ready["owner"].toString(), password);
+        admin.unlockAccount(ready["admin"].toString(), password);
+        QVERIFY(wait(owner));
+        QVERIFY(wait(admin));
+        const auto member = ready["member"].toString();
+        const auto device = ready["device"].toString();
+        const auto count = [&](const QString &name, const QString &field) {
+            for (const auto &entry : read("current")["member"].toArray())
+                if (entry.toObject()["name"].toString() == name)
+                    return entry.toObject()[field].toVariant().toInt();
+            return -1;
+        };
+        admin.createChannel("Garden", true);
+        QVERIFY(wait(admin));
+        const auto garden = admin.state()["route"].toString();
+        QVERIFY(!garden.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(count("Garden", "count"), 1, 30000);
+        admin.sendMessage(garden, "Public receipt");
+        QVERIFY(wait(admin));
+        QTRY_COMPARE_WITH_TIMEOUT(count("Garden", "admin_messages"), 1, 30000);
+
+        admin.loadRoles();
+        QVERIFY(wait(admin));
+        const auto revision = [&] { return admin.state()["revision"].toULongLong(); };
+        const auto id = admin.newId();
+        QVariantMap role{{"id", id}, {"name", "Reviewers"}, {"priority", 10}, {"color", "#88bbcc"}};
+        admin.putRole(role, revision(), admin.newId());
+        QVERIFY(wait(admin));
+        QVERIFY(admin.roles()->indexOf(id) >= 0);
+        role["name"] = "Review team";
+        admin.putRole(role, revision(), admin.newId());
+        QVERIFY(wait(admin));
+        QVariantList positions;
+        for (int i = 0; i < admin.roles()->rowCount(); ++i) {
+            auto row = admin.roles()->get(i);
+            if (row["id"] == id) row["priority"] = 20;
+            positions << row;
+        }
+        admin.reorderRoles(positions, revision(), admin.newId());
+        QVERIFY(wait(admin));
+        const auto updated = admin.roles()->get(admin.roles()->indexOf(id));
+        QCOMPARE(updated["priority"].toInt(), 20);
+        QCOMPARE(updated["name"].toString(), QString("Review team"));
+        admin.assignRole(member, id, false, revision(), admin.newId());
+        QVERIFY(wait(admin));
+        for (const auto choice : {2, 1, 0}) {
+            admin.loadChannelOverrides(garden);
+            QVERIFY(wait(admin));
+            const auto policy = QJsonDocument::fromJson(admin.state()["channelOverrides"].toByteArray()).object();
+            QCOMPARE(policy["channel_id"].toString(), garden);
+            admin.saveChannelOverride(garden, id, policy["revision"].toInteger(), 0, choice, choice);
+            QVERIFY(wait(admin));
+            QTRY_COMPARE_WITH_TIMEOUT(count("Garden", "count"), choice == 2 ? -1 : 2, 30000);
+        }
+        admin.loadRoles();
+        QVERIFY(wait(admin));
+        admin.assignRole(member, id, true, revision(), admin.newId());
+        QVERIFY(wait(admin));
+        admin.deleteRole(id, revision(), admin.newId());
+        QVERIFY(wait(admin));
+        QVERIFY(admin.roles()->indexOf(id) < 0);
+        owner.createChannel("Sequoia", false);
+        QVERIFY(wait(owner));
+        const auto route = owner.state()["route"].toString();
+        QVERIFY(!route.isEmpty());
+        owner.addDevice(route, device);
+        QVERIFY(wait(owner));
+        QTRY_COMPARE_WITH_TIMEOUT(count("Sequoia", "count"), 1, 30000);
+        owner.sendMessage(route, "First epoch");
+        QVERIFY(wait(owner));
+        QTRY_COMPARE_WITH_TIMEOUT(count("Sequoia", "owner_messages"), 1, 30000);
+        owner.removeDevice(route, device);
+        QVERIFY(wait(owner));
+        QTRY_COMPARE_WITH_TIMEOUT(count("Sequoia", "count"), -1, 30000);
+        owner.sendMessage(route, "Excluded epoch");
+        QVERIFY(wait(owner));
+        owner.addDevice(route, device);
+        QVERIFY(wait(owner));
+        owner.sendMessage(route, "Fresh enrollment");
+        QVERIFY(wait(owner));
+        QTRY_COMPARE_WITH_TIMEOUT(count("Sequoia", "fresh"), 1, 30000);
+        QCOMPARE(count("Sequoia", "excluded"), 0);
+
+        owner.replaceChannel(route, "Next season", false);
+        QVERIFY(wait(owner));
+        QVERIFY(owner.state()["route"].toString() != route);
+        const auto retired = [&](const QString &name) {
+            for (const auto &entry : read("current")["channels"].toArray()) {
+                const auto channel = entry.toArray();
+                if (channel.at(0).toString() == name) return channel.at(4).toBool();
+            }
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(retired("Sequoia"), 30000);
+        // The built-in administrator can create channels but lacks retire.
+        // Check both the presented capability and independent server denial.
+        QVERIFY(admin.channels()->indexOf(garden) >= 0);
+        QVERIFY(!admin.channels()->get(admin.channels()->indexOf(garden))["canRetire"].toBool());
+        admin.retireChannel(garden);
+        QTRY_VERIFY_WITH_TIMEOUT(!admin.busy(), 30000);
+        QVERIFY(admin.state()["error"].toString().contains("CORDS_PERMISSION_DENIED"));
+        QVERIFY(!retired("Garden"));
+        owner.retireChannel(garden);
+        QVERIFY(wait(owner));
+        QTRY_VERIFY_WITH_TIMEOUT(retired("Garden"), 30000);
+        owner.lockAccount();
+        admin.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !admin.busy(), 30000);
+    }
+
     void liveRoleManagementWorkflow() {
         const auto fixturePath = qEnvironmentVariable("CORDS_NATIVE_ROLE_FIXTURE");
         if (fixturePath.isEmpty()) QSKIP("Explicit disposable native role fixture not selected");
@@ -1481,6 +1648,15 @@ private slots:
                 QCOMPARE(admin->findChild<QObject *>(field)->property("text").toString(), QString());
         }
         auto *target = admin->findChild<QObject *>("targetDevice");
+        controller.channels()->replace({{{"id", "picker-channel"}, {"canRoster", true}}});
+        controller.devices()->replace({{{"id", "first"}, {"account", "member"}},
+                                       {{"id", "second"}, {"account", "member"}}});
+        admin->setProperty("route", "picker-channel");
+        auto *picker = admin->findChild<QObject *>("rosterDevicePicker");
+        QVERIFY(picker);
+        QTRY_COMPARE(picker->property("count").toInt(), 2);
+        QVERIFY(QMetaObject::invokeMethod(picker, "activated", Q_ARG(int, 1)));
+        QCOMPARE(target->property("text").toString(), QString("second"));
         target->setProperty("text", "previous-channel-device");
         QVERIFY(QMetaObject::invokeMethod(confirmation, "open"));
         admin->setProperty("route", "different-channel");

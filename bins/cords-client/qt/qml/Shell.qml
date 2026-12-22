@@ -428,6 +428,7 @@ Item {
                         implicitWidth: 32
                         visible: !!shell.desktop.state.canCreate
                         enabled: !shell.desktop.busy
+                        Accessible.name: "Create channel"
                         help: "Create channel"
                         onClicked: createChannel.open()
                     }
@@ -2018,6 +2019,7 @@ Item {
     CordsDialog {
         id: createChannel
         title: "Create channel"
+        onOpened: channelName.forceActiveFocus()
         onAboutToShow: {
             channelName.clear();
             publicChannel.checked = false;
@@ -2027,6 +2029,10 @@ Item {
             spacing: 12
             CordsField {
                 id: channelName
+                onAccepted: {
+                    if (createChannelAction.enabled)
+                        createChannelAction.clicked();
+                }
                 placeholderText: "Channel name"
                 maximumLength: 100
                 Layout.fillWidth: true
@@ -2040,6 +2046,7 @@ Item {
                 Layout.fillWidth: true
             }
             CordsButton {
+                id: createChannelAction
                 text: "Create"
                 primary: true
                 enabled: !shell.desktop.busy && channelName.text.trim().length > 0

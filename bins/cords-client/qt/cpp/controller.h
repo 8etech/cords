@@ -143,7 +143,7 @@ signals:
     void stateChanged();
     void busyChanged();
     void previewReady(QString image, QString text);
-    void notificationApproved(QString title, QString body);
+    void notificationApproved(QString id, QString title, QString body);
     void notificationsRequested();
     void conversationRequested();
 private:

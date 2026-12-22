@@ -1,4 +1,5 @@
 //! Current-policy enforcement, upgrade and native-client acceptance.
+mod desktop;
 use super::*;
 use cords_protocol::roles::{Permission, Role, RoleChange, RoleChangeRequest};
 

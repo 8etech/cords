@@ -641,6 +641,7 @@ fn report_worker_failure(
     scope: &Mutex<Scope>,
     alerts: &Mutex<std::collections::VecDeque<ffi::Alert>>,
     draft_edits: &DraftEdits,
+    transfers: &runtime::TransferSignal,
     phase: &str,
 ) {
     *scope
@@ -654,6 +655,11 @@ fn report_worker_failure(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
+    // A panic can race the UI poll after a verified preview was published.
+    // Clear it even if publishing poisoned the exchange itself.
+    transfers.preview.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    transfers.preview.clear_poison();
+    draft_edits.clear_poison();
     let mut view = runtime::empty_snapshot();
     view.error =
         format!("Account worker stopped during {phase}. Restart Cords to unlock your vault.");
@@ -688,7 +694,18 @@ fn worker_failure_replaces_the_unlocked_presentation_and_clears_alerts() {
         ("account".into(), "server".into(), "route".into()),
         ("revision".into(), Zeroizing::new("private composer".into())),
     );
-    report_worker_failure(&updates, &scope, &alerts, &edits, "MLS roster change");
+    let transfers = runtime::TransferSignal::default();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut slot = transfers.preview.lock().unwrap();
+        *slot = Some(ffi::FilePreview {
+            text: "private text".into(),
+            ..Default::default()
+        });
+        panic!("synthetic worker failure");
+    }));
+    assert!(transfers.preview.is_poisoned());
+    report_worker_failure(&updates, &scope, &alerts, &edits, &transfers, "MLS roster change");
+    assert!(transfers.preview.lock().unwrap().is_none());
     let view = updates.into_inner().unwrap().unwrap();
     assert!(!view.unlocked);
     assert!(view.account.is_empty());
@@ -743,7 +760,7 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
                             worker_stopping,
                             worker_scope.clone(),
                             worker_lock,
-                            worker_transfers,
+                            worker_transfers.clone(),
                             worker_environment,
                             worker_alerts.clone(),
                             worker_edits.clone(),
@@ -757,6 +774,7 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
                             &worker_scope,
                             &worker_alerts,
                             &worker_edits,
+                            &worker_transfers,
                             phase.get(),
                         );
                     }

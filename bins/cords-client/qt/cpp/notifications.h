@@ -3,6 +3,10 @@
 #include <QObject>
 #include <QSystemTrayIcon>
 #include <QTimer>
+#ifdef CORDS_PLASMA_DBUS
+#include <QElapsedTimer>
+#include <QFutureWatcher>
+#endif
 
 class Controller;
 class QQuickWindow;
@@ -21,4 +25,14 @@ private:
     QMenu m_menu;
     QSystemTrayIcon m_tray;
     QTimer m_timer;
+#ifdef CORDS_PLASMA_DBUS
+    enum class Privacy { Unknown, Locked, Inhibited, Available };
+    static Privacy probePlasma();
+    void checkPlasma();
+    QFutureWatcher<Privacy> m_probe;
+    QElapsedTimer m_probeAge;
+    Privacy m_privacy = Privacy::Unknown;
+    QStringList m_waiting, m_checking;
+    bool m_probing = false;
+#endif
 };
