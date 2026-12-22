@@ -849,6 +849,91 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !admin.busy(), 30000);
     }
 
+    void liveClipboardAndFileDelivery() {
+        const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
+        if (root.isEmpty() || QGuiApplication::platformName() != "offscreen")
+            QSKIP("Needs an isolated offscreen clipboard and disposable administration fixture");
+        QFile file(root + "/ready.json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto ready = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(ready["fixture"].toString(), QString("desktop-admin-v1"));
+        Controller owner(root + "/owner", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state().isEmpty(), 10000);
+        owner.unlockAccount(ready["owner"].toString(), "Local admin desktop fixture 84136!");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["unlocked"].toBool(), 30000);
+        // Vault opening restores cached history before the network is ready.
+        QTRY_VERIFY_WITH_TIMEOUT(owner.state()["connected"].toBool()
+            && owner.state()["supportsAttachments"].toBool(), 30000);
+        QString lobby;
+        for (int i = 0; i < owner.channels()->rowCount(); ++i) {
+            const auto row = owner.channels()->get(i);
+            if (row["name"] == "Lobby") lobby = row["id"].toString();
+        }
+        QVERIFY(!lobby.isEmpty());
+        owner.selectChannel(lobby);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["route"] == lobby, 30000);
+        QTemporaryDir files;
+        QVERIFY(files.isValid());
+        QFile note(files.filePath("note.txt"));
+        QVERIFY(note.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        const QByteArray content("Local fixture text");
+        QCOMPARE(note.write(content), content.size());
+        note.close();
+        QImage image(9, 7, QImage::Format_RGBA8888);
+        image.fill(QColor("#239caa"));
+        const auto clean = Controller::clipboardPng(image);
+        QGuiApplication::clipboard()->setImage(image);
+        const auto pasted = owner.pasteImage(lobby);
+        QGuiApplication::clipboard()->clear();
+        QVERIFY(pasted);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy(), 30000);
+        QVERIFY2(owner.state()["error"].toString().isEmpty(), qPrintable(owner.state()["error"].toString()));
+        QCOMPARE(owner.state()["attachmentDrafts"].toList().size(), 1);
+        owner.stageAttachments(lobby, {QUrl::fromLocalFile(note.fileName())});
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy(), 30000);
+        QStringList objects;
+        for (const auto &draft : owner.state()["attachmentDrafts"].toList())
+            objects << draft.toMap()["id"].toString();
+        QCOMPARE(objects.size(), 2);
+        const auto caption = owner.newId();
+        owner.sendWithAttachments(lobby, caption, objects);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !owner.state()["transferId"].toUInt()
+            && owner.state()["attachmentDrafts"].toList().isEmpty(), 45000);
+        const auto delivered = [&] {
+            for (int i = 0; i < owner.messages()->rowCount(); ++i) {
+                const auto row = owner.messages()->get(i);
+                if (row["body"] == caption) return row;
+            }
+            return QVariantMap{};
+        };
+        // Outbox handoff may appear before the server has accepted the
+        // association. Download actions are deliberately unavailable then.
+        QTRY_COMPARE_WITH_TIMEOUT(delivered()["transmission"].toString(), QString("Accepted by server"), 60000);
+        const auto message = delivered();
+        const auto attached = message["attachments"].toList();
+        QCOMPARE(attached.size(), 2);
+        QSignalSpy previews(&owner, &Controller::previewReady);
+        for (const auto &entry : attached) {
+            const auto attachment = entry.toMap();
+            const bool text = attachment["name"] == "note.txt";
+            const auto id = attachment["id"].toString();
+            owner.openAttachment(lobby, message["id"].toString(), id);
+            QTRY_COMPARE_WITH_TIMEOUT(previews.size(), 1, 30000);
+            const auto viewed = previews.takeFirst();
+            if (text) QCOMPARE(viewed[1].toByteArray(), content);
+            else QVERIFY(viewed[0].toString().startsWith("data:image/png;base64,"));
+            const auto path = files.filePath(text ? "received.txt" : "received.png");
+            owner.saveAttachment(lobby, message["id"].toString(), id, QUrl::fromLocalFile(path));
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(path) && !owner.busy()
+                && !owner.state()["transferId"].toUInt(), 30000);
+            QFile saved(path);
+            QVERIFY(saved.open(QIODevice::ReadOnly));
+            QCOMPARE(saved.readAll(), text ? content : clean);
+        }
+        owner.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !owner.state()["unlocked"].toBool(), 30000);
+    }
+
     void liveRoleManagementWorkflow() {
         const auto fixturePath = qEnvironmentVariable("CORDS_NATIVE_ROLE_FIXTURE");
         if (fixturePath.isEmpty()) QSKIP("Explicit disposable native role fixture not selected");

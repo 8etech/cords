@@ -186,8 +186,32 @@ async fn packaged_admin_fixture() -> Result<()> {
     }
 
     socket.abort();
-    let expected: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE creator=$1 AND confidentiality_mode='encrypted') AND EXISTS(SELECT 1 FROM channels WHERE creator=$2 AND confidentiality_mode='public')")
-        .bind(&owner_device).bind(&admin_device).fetch_one(pool).await?;
-    anyhow::ensure!(expected, "missing packaged channel creations");
+    if std::fs::read_to_string(root.join("stop"))?.trim() == "clipboard" {
+        let delivered = peer.history(&lobby).await?;
+        let mut from_owner = delivered
+            .iter()
+            .filter(|m| m.sender_device_id == owner_device);
+        let message = from_owner.next().context("missing clipboard delivery")?;
+        anyhow::ensure!(from_owner.next().is_none(), "duplicate clipboard delivery");
+        let files = &message.attachments;
+        anyhow::ensure!(
+            files.len() == 2
+                && files.iter().any(|f| f.filename == "note.txt")
+                && files
+                    .iter()
+                    .any(|f| f.filename.starts_with("pasted-") && f.filename.ends_with(".png")),
+            "expected clipboard image and text in one message"
+        );
+    } else {
+        let expected: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE creator=$1 AND confidentiality_mode='encrypted')
+             AND EXISTS(SELECT 1 FROM channels WHERE creator=$2 AND confidentiality_mode='public')",
+        )
+        .bind(&owner_device)
+        .bind(&admin_device)
+        .fetch_one(pool)
+        .await?;
+        anyhow::ensure!(expected, "missing packaged channel creations");
+    }
     Ok(())
 }
