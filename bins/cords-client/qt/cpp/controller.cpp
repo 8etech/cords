@@ -1,5 +1,8 @@
 #include "controller.h"
+#include <QBuffer>
 #include <QClipboard>
+#include <QImage>
+#include <QMimeData>
 #include <QDir>
 #include <QGuiApplication>
 #include <QHostAddress>
@@ -29,6 +32,23 @@ Controller::Controller(QString statePath, QString migrations, QString ca, QObjec
 void Controller::poll() {
     try {
         for (const auto &snapshot : m_desktop->take_updates()) apply(snapshot);
+        for (const auto &preview : m_desktop->take_previews()) {
+            if (m_locking || !m_state.value("unlocked").toBool() ||
+                m_state.value("account").toString() != qs(preview.account) ||
+                m_state.value("server").toString() != qs(preview.server) ||
+                m_state.value("route").toString() != qs(preview.route)) continue;
+            if (!preview.text.empty()) {
+                emit previewReady({}, qs(preview.text));
+                continue;
+            }
+            if (!preview.width || !preview.height || preview.width > 1024 || preview.height > 1024 ||
+                preview.rgba.size() != preview.width * preview.height * 4) continue;
+            const QImage image(preview.rgba.data(), int(preview.width), int(preview.height), QImage::Format_RGBA8888);
+            QBuffer buffer;
+            if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG"))
+                throw std::runtime_error("Could not display the verified image");
+            emit previewReady(QStringLiteral("data:image/png;base64,") + QString::fromLatin1(buffer.data().toBase64()), {});
+        }
         for (const auto &alert : m_desktop->take_alerts())
             if (!m_locking && m_state.value("unlocked").toBool()) emit notificationApproved(qs(alert.title), qs(alert.body));
     }
@@ -376,6 +396,41 @@ void Controller::testDeployment(QString host, int port, QString username, int me
         m_desktop->test_deployment(rs(host), static_cast<uint16_t>(port), rs(username), static_cast<uint8_t>(method),
                                   rs(key.toLocalFile()), rs(secret));
     });
+}
+QByteArray Controller::clipboardPng(const QImage &source) {
+    if (source.isNull() || qint64(source.width()) * source.height() > 16777216 ||
+        source.width() > 8192 || source.height() > 8192)
+        throw std::runtime_error("Paste an image up to 16 megapixels and 8192 pixels per side");
+    // Rebuild from pixels to avoid carrying clipboard comments, paths or source metadata.
+    const auto pixels = source.convertToFormat(QImage::Format_RGBA8888);
+    if (pixels.isNull()) throw std::runtime_error("Could not read clipboard image");
+    const QImage clean(pixels.constBits(), pixels.width(), pixels.height(), pixels.bytesPerLine(), pixels.format());
+    QBuffer buffer;
+    if (!buffer.open(QIODevice::WriteOnly) || !clean.save(&buffer, "PNG"))
+        throw std::runtime_error("Could not encode clipboard image");
+    if (buffer.size() > 8 * 1024 * 1024)
+        throw std::runtime_error("Clipboard PNG exceeds 8 MiB. Choose Attach files instead.");
+    return buffer.data();
+}
+
+bool Controller::pasteImage(QString channel) {
+    if (m_locking || !m_state.value("unlocked").toBool() || channel.isEmpty() ||
+        channel != m_state.value("route").toString()) return false;
+    auto *clipboard = QGuiApplication::clipboard();
+    const auto *mime = clipboard->mimeData();
+    if (!mime || !mime->hasImage() || mime->hasUrls()) return false;
+    submit([&] {
+        if (!m_state.value("supportsAttachments").toBool() || !m_state.value("connected").toBool())
+            throw std::runtime_error("Connect to a server that supports attachments to paste images");
+        if (m_state.value("attachmentDrafts").toList().size() >= 8)
+            throw std::runtime_error("Choose at most eight attachments");
+        const auto png = clipboardPng(clipboard->image());
+        m_desktop->paste_png(rs(channel), {reinterpret_cast<const std::uint8_t *>(png.constData()), size_t(png.size())});
+    });
+    return true;
+}
+void Controller::openAttachment(QString channel, QString message, QString object) {
+    submit([&] { m_desktop->open_attachment(rs(channel), rs(message), rs(object)); });
 }
 void Controller::saveAttachment(QString channel, QString message, QString object, QUrl destination) {
     submit([&] {

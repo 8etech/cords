@@ -134,7 +134,19 @@ Item {
     }
     Connections {
         target: shell.desktop
+        function onPreviewReady(image, text) {
+            if (!shell.desktop.state.unlocked || !shell.route || shell.settingsOpen)
+                return;
+            fileViewer.contextScope = shell.draftScope;
+            fileImage.source = image;
+            fileText.text = text;
+            fileViewer.open();
+        }
         function onStateChanged() {
+            if (fileViewer.contextScope && (!shell.desktop.state.unlocked || fileViewer.contextScope !== shell.draftScope)) {
+                fileViewer.clearPreview();
+                fileViewer.close();
+            }
             shell.selectCurrentChannel();
             shell.restoreDraft();
             const textScope = drafts.reconcile(shell.desktop.state.recordedSubmission, shell.desktop.busy);
@@ -784,16 +796,27 @@ Item {
                                         }
                                         Repeater {
                                             model: message.row.attachments || []
-                                            delegate: CordsButton {
+                                            delegate: RowLayout {
+                                                id: fileActions
                                                 required property var modelData
-                                                text: "Save " + modelData.name
-                                                enabled: !shell.desktop.busy && shell.desktop.state.connected
+                                                Layout.fillWidth: true
+                                                enabled: !shell.desktop.busy && !!shell.desktop.state.connected
                                                     && !shell.desktop.state.transferId
-                                                onClicked: {
-                                                    saveAttachmentFile.contextScope = shell.draftScope
-                                                    saveAttachmentFile.messageId = message.row.id
-                                                    saveAttachmentFile.attachmentId = modelData.id
-                                                    saveAttachmentFile.open()
+                                                CordsButton {
+                                                    Layout.fillWidth: true
+                                                    text: "Open " + fileActions.modelData.name
+                                                    help: "Open verified images or plain text inside Cords"
+                                                    onClicked: shell.desktop.openAttachment(shell.route, message.row.id, fileActions.modelData.id)
+                                                }
+                                                CordsButton {
+                                                    text: "Save"
+                                                    Accessible.name: "Save " + fileActions.modelData.name
+                                                    onClicked: {
+                                                        saveAttachmentFile.contextScope = shell.draftScope;
+                                                        saveAttachmentFile.messageId = message.row.id;
+                                                        saveAttachmentFile.attachmentId = fileActions.modelData.id;
+                                                        saveAttachmentFile.open();
+                                                    }
                                                 }
                                             }
                                         }
@@ -997,6 +1020,10 @@ Item {
                                             drafts.edit(shell.editingScope, text, revision);
                                         }
                                     }
+                                    Keys.onPressed: event => {
+                                        if (event.matches(StandardKey.Paste) && shell.desktop.pasteImage(shell.route))
+                                            event.accepted = true;
+                                    }
                                     Keys.onReturnPressed: event => {
                                         if (!(event.modifiers & Qt.ShiftModifier)) {
                                             send.clicked();
@@ -1083,6 +1110,54 @@ Item {
             anchors.fill: parent
             desktop: shell.desktop
             onProfileRequested: (account, anchor) => shell.openProfile(account, anchor)
+        }
+    }
+    CordsDialog {
+        id: fileViewer
+        objectName: "attachmentViewer"
+        property string contextScope: ""
+        title: "Verified attachment"
+        width: Math.min(760, shell.width - 32)
+        function clearPreview() {
+            contextScope = "";
+            fileImage.source = "";
+            fileText.text = "";
+        }
+        onClosed: clearPreview()
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            Image {
+                id: fileImage
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(480, shell.height * 0.55)
+                visible: source.toString().length > 0
+                cache: false
+                fillMode: Image.PreserveAspectFit
+                Accessible.name: "Verified image, first frame"
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(480, shell.height * 0.55)
+                visible: fileText.text.length > 0
+                clip: true
+                TextArea {
+                    id: fileText
+                    objectName: "attachmentPlainText"
+                    readOnly: true
+                    textFormat: TextEdit.PlainText
+                    selectByMouse: true
+                    wrapMode: TextEdit.Wrap
+                    color: Theme.text
+                    background: null
+                    Accessible.name: "Verified attachment text"
+                }
+            }
+            CordsButton {
+                text: "Close"
+                Layout.alignment: Qt.AlignRight
+                onClicked: fileViewer.close()
+            }
         }
     }
     CordsDialog {

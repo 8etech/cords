@@ -90,6 +90,8 @@ public:
     Q_INVOKABLE void stageAttachments(QString channel, QVariantList files);
     Q_INVOKABLE void removeAttachment(QString channel, QString object);
     Q_INVOKABLE void cancelTransfer(quint32 id);
+    Q_INVOKABLE bool pasteImage(QString channel);
+    Q_INVOKABLE void openAttachment(QString channel, QString message, QString object);
     Q_INVOKABLE void saveAttachment(QString channel, QString message, QString object, QUrl destination);
     Q_INVOKABLE void synchronize();
     Q_INVOKABLE void loadDirectory(QString after = {});
@@ -140,11 +142,13 @@ public:
 signals:
     void stateChanged();
     void busyChanged();
+    void previewReady(QString image, QString text);
     void notificationApproved(QString title, QString body);
     void notificationsRequested();
     void conversationRequested();
 private:
     friend class ControllerTest;
+    static QByteArray clipboardPng(const QImage &source);
     void submit(const std::function<void()> &operation);
     void apply(const cords::Snapshot &snapshot);
     void hideWhileLocking();

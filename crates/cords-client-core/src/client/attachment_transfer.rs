@@ -732,6 +732,12 @@ fn attachment_binding(server: &str, manifest: &AttachmentManifestV1) -> Result<A
 }
 
 impl PreparedAttachmentDownload {
+    /// Declared size from the authenticated message, before any network I/O.
+    #[must_use]
+    pub fn plaintext_len(&self) -> u64 {
+        self.descriptor.plaintext_len
+    }
+
     /// Verify the complete attachment into an unpublished local stream.
     ///
     /// # Errors

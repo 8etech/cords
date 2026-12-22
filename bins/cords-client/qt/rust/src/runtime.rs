@@ -74,8 +74,9 @@ pub(super) enum Command {
     Publish,
     Send(String, String, Vec<String>, Option<String>),
     StageAttachments(String, Vec<String>),
+    PastePng(String, Zeroizing<Vec<u8>>),
     RemoveAttachment(String, String),
-    SaveAttachment(String, String, String, String),
+    SaveAttachment(String, String, String, Option<String>),
     Sync,
     Directory(String),
     Requests,
@@ -170,6 +171,7 @@ impl LockSignal {
 
 #[derive(Default)]
 pub(super) struct TransferSignal {
+    pub(super) preview: Mutex<Option<ffi::FilePreview>>,
     // Store the active ID and its cancellation bit in one atomic so a
     // delayed click cannot cancel a new transfer or erase its cancellation.
     state: AtomicU64,
@@ -204,6 +206,7 @@ impl TransferSignal {
 }
 
 enum AttachmentCompletion {
+    Preview(ffi::FilePreview),
     Upload(AttachmentUpload),
     Download {
         account: String,
@@ -703,6 +706,15 @@ impl Worker {
                     self.live_pending.insert(upload.scope.server);
                     self.view.notice = "Attachment message queued".into();
                 }
+                AttachmentCompletion::Preview(item) => {
+                    ensure!(self.view.unlocked && !self.view.revoked && !self.view.burned
+                        && self.view.account == item.account && self.view.server == item.server
+                        && self.view.route == item.route && self.client.as_ref().is_some_and(|client|
+                            client.cached_channel_name(&item.server, &item.route).is_some()),
+                        "Conversation changed before opening the attachment");
+                    *self.transfers.preview.lock()
+                        .map_err(|_| anyhow::anyhow!("Preview exchange failed"))? = Some(item);
+                }
                 AttachmentCompletion::Download {
                     account,
                     destination,
@@ -1162,6 +1174,9 @@ impl Worker {
         self.live.clear();
         self.live_pending.clear();
         self.transfer_jobs.shutdown().await;
+        if let Ok(mut preview) = self.transfers.preview.lock() {
+            *preview = None;
+        }
         self.transfers.activate(0);
         let draft_failure = self.save_draft_edits().await.err();
         if let Ok(mut pending) = self.draft_edits.lock() {
@@ -1749,6 +1764,14 @@ impl Worker {
                 client.publish_key_package().await?;
                 self.view.notice = "KeyPackage published".into();
             }
+            Command::PastePng(route, bytes) => {
+                ensure!(route == self.view.route, "Channel changed before pasting");
+                let route = route.parse()?;
+                ensure!(client.attachment_drafts(route).await?.len() < 8, "Choose at most eight attachments");
+                client.stage_attachment(route, u64::try_from(bytes.len())?,
+                    format!("pasted-{}.png", uuid::Uuid::now_v7().simple()),
+                    "image/png".into(), bytes.as_slice()).await?;
+            }
             Command::StageAttachments(route, paths) => {
                 ensure!(
                     route == self.view.route,
@@ -1886,11 +1909,9 @@ impl Worker {
                     route == self.view.route,
                     "Channel changed before saving the attachment"
                 );
-                let destination = PathBuf::from(destination);
-                ensure!(
-                    destination.is_absolute() && destination.file_name().is_some(),
-                    "Choose a local destination file"
-                );
+                let destination = destination.map(PathBuf::from);
+                ensure!(destination.as_ref().is_none_or(|path| path.is_absolute() && path.file_name().is_some()),
+                    "Choose a local destination file");
                 let download = client
                     .prepare_attachment_download(&route, &message, object.parse()?)
                     .await?;
@@ -1899,8 +1920,9 @@ impl Worker {
                 self.transfers.activate(id);
                 let account = self.view.account.clone();
                 self.view.transfer_id = id;
-                self.view.transfer_kind = "Downloading attachment".into();
-                self.view.transfer_route = route;
+                let server = self.view.server.clone();
+                self.view.transfer_kind = if destination.is_some() { "Downloading attachment" } else { "Opening attachment" }.into();
+                self.view.transfer_route.clone_from(&route);
                 self.view.transfer_server.clone_from(&self.view.server);
                 self.view.transfer_file = 1;
                 self.view.transfer_files = 1;
@@ -1909,6 +1931,19 @@ impl Worker {
                 let progress = self.transfer_progress.clone();
                 let cancel = self.transfers.clone();
                 self.transfer_jobs.spawn(async move {
+                    let Some(destination) = destination else {
+                        let mut item = tokio::select! {
+                            biased;
+                            () = cancel.wait(id) => anyhow::bail!("Open cancelled. Choose Open to retry."),
+                            result = crate::preview::verified(download, |done, total| {
+                                progress.send_replace(TransferProgress { id, file: 1, done, total });
+                            }) => result?,
+                        };
+                        item.account = account;
+                        item.server = server;
+                        item.route = route;
+                        return Ok(AttachmentCompletion::Preview(item));
+                    };
                     let directory = destination.parent().context("Choose a destination directory")?;
                     ensure!(!destination.try_exists()?, "A file already exists at the selected destination");
                     let (mut private, linkable) = private_file(directory)

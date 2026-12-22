@@ -7,6 +7,7 @@ mod avatar;
 mod download_publication;
 mod live;
 mod media;
+mod preview;
 mod runtime;
 mod startup;
 use anyhow::{Context as _, Result};
@@ -298,6 +299,16 @@ pub mod ffi {
         administrator_certificate: bool,
         certificate: String,
     }
+    #[derive(Default)]
+    struct FilePreview {
+        account: String,
+        server: String,
+        route: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        text: String,
+    }
     #[derive(Clone, Debug)]
     struct Snapshot {
         completed: u64,
@@ -504,6 +515,9 @@ pub mod ffi {
             body: String,
             objects: Vec<String>,
         ) -> Result<()>;
+        fn paste_png(self: &Desktop, channel: String, bytes: &[u8]) -> Result<()>;
+        fn open_attachment(self: &Desktop, channel: String, message: String, object: String) -> Result<()>;
+        fn take_previews(self: &Desktop) -> Result<Vec<FilePreview>>;
         fn stage_attachments(self: &Desktop, channel: String, paths: Vec<String>) -> Result<()>;
         fn remove_attachment(self: &Desktop, channel: String, object: String) -> Result<()>;
         fn cancel_transfer(self: &Desktop, id: u32);
@@ -1241,6 +1255,32 @@ impl Desktop {
     }
     /// # Errors
     /// Returns an error if the worker cannot accept the selected files.
+    pub fn paste_png(&self, channel: String, bytes: &[u8]) -> Result<()> {
+        anyhow::ensure!(
+            bytes.len() <= preview::MAX_BYTES && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "Paste a PNG image up to 8 MiB"
+        );
+        self.submit(Command::PastePng(channel, zeroize::Zeroizing::new(bytes.to_vec())))
+    }
+    /// # Errors
+    /// Returns a submission error if the account worker cannot accept a request.
+    pub fn open_attachment(&self, channel: String, message: String, object: String) -> Result<()> {
+        self.submit(Command::SaveAttachment(channel, message, object, None))
+    }
+    /// Consume bounded local previews only while the originating view remains active.
+    /// # Errors
+    /// Fails closed if the transfer exchange cannot be read.
+    pub fn take_previews(&self) -> Result<Vec<ffi::FilePreview>> {
+        let preview = self.transfers.preview.lock()
+            .map_err(|_| anyhow::anyhow!("Preview exchange failed"))?.take();
+        let scope = self.scope.lock().map_err(|_| anyhow::anyhow!("Preview scope unavailable"))?;
+        Ok(preview.into_iter().filter(|item| {
+            !self.lock.pending() && item.account == scope.account &&
+                item.server == scope.server && item.route == scope.route
+        }).collect())
+    }
+    /// # Errors
+    /// Returns a submission error if the account worker cannot accept files.
     pub fn stage_attachments(&self, channel: String, paths: Vec<String>) -> Result<()> {
         self.submit(Command::StageAttachments(channel, paths))
     }
@@ -1266,7 +1306,7 @@ impl Desktop {
             channel,
             message,
             object,
-            destination,
+            Some(destination),
         ))
     }
     /// # Errors

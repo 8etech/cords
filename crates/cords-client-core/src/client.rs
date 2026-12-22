@@ -1,5 +1,6 @@
 //! Native client orchestration shared by the CLI and desktop frontends.
 mod attachment_transfer;
+pub use attachment_transfer::PreparedAttachmentDownload;
 mod composer_drafts;
 pub(crate) mod server_tls;
 use anyhow::{Context as _, Result, bail, ensure};
