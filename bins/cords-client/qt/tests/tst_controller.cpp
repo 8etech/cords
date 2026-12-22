@@ -1095,7 +1095,9 @@ private slots:
         QVERIFY(avatarFile.open(QIODevice::ReadOnly));
         const auto expectedAvatar = "data:image/jxl;base64," + avatarFile.readAll().toBase64();
         QTRY_COMPARE_WITH_TIMEOUT(requestAvatar->property("source").toUrl().toString(), QString::fromLatin1(expectedAvatar), 30000);
-        QTRY_VERIFY_WITH_TIMEOUT(requestAvatar->property("ready").toBool(), 30000);
+        // Use the native media suite's budget for debug JPEG XL decoding.
+        // Authorization and network waits retain their shorter deadlines.
+        QTRY_VERIFY_WITH_TIMEOUT(requestAvatar->property("ready").toBool(), 90000);
         QCOMPARE(requestAvatar->property("shape").toString(), QString("square"));
         ownerWindow.raise(); ownerWindow.requestActivate();
         QTest::mouseMove(&ownerWindow, requestAvatar->mapToScene(QPointF(50, 10)).toPoint());
