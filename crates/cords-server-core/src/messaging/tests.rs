@@ -1999,6 +1999,7 @@ async fn readable_channels_initialize_without_user_join_and_hide_access_loss() -
         .await?;
     let server = member.status().server_id;
     assert!(member.cached_channel_name(&server, &secret).is_some());
+    assert!(member.cached_channel_name("other-server", &secret).is_none());
     assert!(
         member
             .cached_channels()
@@ -2020,6 +2021,8 @@ async fn readable_channels_initialize_without_user_join_and_hide_access_loss() -
     member.shutdown().await;
     let mut member = Client::open(&member_path, &migrations, Some(pass), Some(&ca)).await?;
     member.synchronize().await?;
+    assert!(member.cached_channel_name(&server, &secret).is_none());
+    assert!(member.cached_channel_name(&server, &public).is_some());
     assert_eq!(
         member
             .cached_channels()
