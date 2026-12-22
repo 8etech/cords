@@ -11,8 +11,9 @@ inodes at inspection. The root filesystem had 31 GiB available. Forgejo's
 container logs confirmed `no space left on device` for archive writes
 across four repository IDs and for an Actions artifact finalization under
 the same data mount. Later inspections still found zero available blocks.
-Branch publication remains blocked until the shared volume has writable
-capacity.
+Publication was blocked until storage maintenance. A subsequent normal
+push and [verified development builds](desktop-policy-and-drafts.md#local-development-and-ci)
+confirmed that the repository and artifact store accepted writes again.
 
 ## Linux deployment workflow closure
 
