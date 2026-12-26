@@ -21,6 +21,7 @@ It covers the wizard's supported hosts, required privileges, persistent state, H
 - [Path B: unpacked tarball without a container](#path-b-unpacked-tarball-without-a-container)
 - [Confirm public reachability](#confirm-public-reachability)
 - [Claim the first server owner](#claim-the-first-server-owner)
+- [Enable message interactions](#enable-message-interactions)
 - [Routine operation](#routine-operation)
 - [Common failures](#common-failures)
 
@@ -69,6 +70,7 @@ explicit command-line overrides. Nested TOML names use a double underscore in en
 | `server.public_origin`             | `CORDS_SERVER__PUBLIC_ORIGIN`             | Bare HTTPS origin clients join                  |
 | `server.name`                      | `CORDS_SERVER__NAME`                      | Public server display name                      |
 | `server.join_policy`               | `CORDS_SERVER__JOIN_POLICY`               | `moderator_approval` (default) or `public`      |
+| `server.message_actions`           | `CORDS_SERVER__MESSAGE_ACTIONS`           | Opt in after all readers upgrade (default off) |
 | `server.data_dir`                  | `CORDS_SERVER__DATA_DIR`                  | Persistent server signing-key directory         |
 | `database.url`                     | `CORDS_DATABASE__URL`                     | PostgreSQL connection URL                       |
 | `database.migrations_dir`          | `CORDS_DATABASE__MIGRATIONS_DIR`          | Migrations packaged with the running release    |
@@ -565,6 +567,37 @@ intended new owner. In the client, click the red exclamation server icon and sub
 Incorrect submissions do not consume it or automatically prompt again. Ordinary members cannot
 obtain the code. Normal messaging/membership mutation resumes only after an atomic successful
 claim. A burned root cannot be reused for recovery. Existing server data is retained.
+
+## Enable message interactions
+
+Upgrade **all readers first**, including devices that may be offline.
+Older clients can stop synchronizing at the first unfamiliar inner event.
+If you cannot coordinate the upgrade, leave the option off. It defaults
+to disabled for existing installations.
+
+For an upgraded community, add `message_actions = true` inside the existing
+`[server]` section of the active TOML file. In a container, the corresponding
+server environment variable is `CORDS_SERVER__MESSAGE_ACTIONS=true`.
+Apply the configuration at your next planned server restart. Confirm
+`message-actions-v1` appears in signed discovery at
+`/.well-known/cords/server`. Clients cache capabilities. Refresh signed
+discovery against the same trusted server if the new actions do not appear.
+Keep the existing pins and local history.
+
+Try a reply in a test channel. Right-click a message or focus it and press
+Shift+F10. A writer can reply, mention a directory member, react or pin.
+Select your reaction again to remove it. Open the pinned list to jump
+within your own accessible history. Only the author can edit or request
+deletion. Deletion hides content in participating clients. It does not
+erase copies, event history or downloaded files. Turning off advertisement
+later cannot remove earlier actions or make them readable on old clients.
+
+Website previews are independent of this switch. The receiving client
+asks before contacting a website, including in an encrypted channel.
+Approving one request reveals the network address and path to the site.
+The displayed website title is unverified and does not become part of
+the sender's message. See [ADR 0016](adr/0016-message-interactions.md)
+for the trust boundaries and retrieval limits.
 
 ## Routine operation
 
