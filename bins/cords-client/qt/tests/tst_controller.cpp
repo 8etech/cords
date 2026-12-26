@@ -466,6 +466,18 @@ private slots:
         QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT) + "/ui-fixture-message-menu.png"));
         QTest::keyClick(&window, Qt::Key_Escape);
         QTRY_VERIFY(!messageMenu->property("opened").toBool());
+        message->forceActiveFocus();
+        QTest::keyClick(&window, Qt::Key_F10, Qt::ShiftModifier);
+        QTRY_VERIFY(messageMenu->property("opened").toBool());
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QTRY_VERIFY(!messageMenu->property("opened").toBool());
+        auto *body = findVisible(message, "messageText");
+        QVERIFY(body && body->property("selectByMouse").toBool());
+        QTest::mouseClick(&window, Qt::RightButton, Qt::NoModifier,
+                          body->mapToScene(QPointF(4, body->height() / 2)).toPoint());
+        QTRY_VERIFY(messageMenu->property("opened").toBool());
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QTRY_VERIFY(!messageMenu->property("opened").toBool());
         auto *profile = item->findChild<QObject *>("expandedProfile");
         QVERIFY(profile);
         profile->setProperty("account", "test-person");

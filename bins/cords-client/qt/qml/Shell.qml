@@ -869,6 +869,7 @@ Item {
                                                 messages.focusedAnchor === message.row.id ? "Selected message" : ""].filter(s => !!s).join(" · ")
                                         }
                                         TextArea {
+                                            objectName: "messageText"
                                             text: message.row.body
                                             textFormat: TextEdit.PlainText
                                             readOnly: true
@@ -881,6 +882,13 @@ Item {
                                             background: null
                                             Accessible.name: "Message from " + message.row.author + ", " + new Date(message.row.timestamp * 1000).toLocaleString()
                                             Accessible.description: message.row.body
+                                            // TextArea consumes secondary clicks before the row
+                                            // handler. Leave primary selection and copy intact.
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                acceptedButtons: Qt.RightButton
+                                                onClicked: messageMenu.popup()
+                                            }
                                         }
                                         Flow {
                                             visible: (message.row.reactions || []).length > 0
@@ -2210,7 +2218,9 @@ Item {
                 items.push({id: "", label: kind === "Mention" ? "Choose a member" : "No mention"});
                 for (let i = 0; i < shell.desktop.members.count; ++i) {
                     const member = shell.desktop.members.get(i);
-                    items.push({id: member.id, label: "@" + (member.name || member.id) + " · " + member.id.slice(0, 12)});
+                    const label = member.name && member.name !== member.id
+                        ? member.name + " · " + member.id.slice(0, 12) : member.id;
+                    items.push({id: member.id, label: "@" + label});
                 }
             }
             choices = items;
