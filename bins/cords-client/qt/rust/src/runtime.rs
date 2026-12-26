@@ -64,6 +64,8 @@ pub(super) enum Command {
     SelectChannel(String),
     OlderMessages(String),
     LatestMessages(String),
+    Jump(String, String),
+    Interact(String, cords_client_core::client::interactions::Action),
     CreateChannel(String, bool),
     ReplaceChannel(String, String, bool),
     RetireChannel(String),
@@ -76,6 +78,7 @@ pub(super) enum Command {
     StageAttachments(String, Vec<String>),
     PastePng(String, Zeroizing<Vec<u8>>),
     RemoveAttachment(String, String),
+    PreviewLink(String, String, String),
     SaveAttachment(String, String, String, Option<String>),
     Sync,
     Directory(String),
@@ -287,6 +290,7 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
     ffi::Snapshot {
         completed: 0,
         recorded_submission: 0,
+        recorded_interaction: 0,
         recorded_attachment_submission: 0,
         unlocked: false,
         legacy: false,
@@ -339,6 +343,9 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         composer_text: String::new(),
         composer_revision: String::new(),
         supports_attachments: false,
+        supports_interactions: false,
+        pinned_ids: Vec::new(),
+        history_anchor: String::new(),
         transfer_id: 0,
         transfer_route: String::new(),
         transfer_server: String::new(),
@@ -552,8 +559,10 @@ impl Worker {
                         Command::ReplaceChannel(..) | Command::RecoverChannel(..) => "channel succession",
                         Command::Join(..) | Command::SelectChannel(..) => "channel initialization",
                         Command::Unlock(..) => "vault unlock",
+                        Command::Interact(..) => "message interaction",
                         Command::Send(..) => "outgoing submission",
                         Command::StageAttachments(..) | Command::PastePng(..) => "attachment staging",
+                        Command::PreviewLink(..) => "website preview",
                         Command::SaveAttachment(..) => "attachment retrieval",
                         Command::SaveChannelOverride(..) => "channel permissions",
                         Command::Sync => "manual synchronization",
@@ -715,12 +724,31 @@ impl Worker {
                     self.view.notice = "Attachment message queued".into();
                 }
                 AttachmentCompletion::Preview(item) => {
-                    ensure!(self.view.unlocked && !self.view.revoked && !self.view.burned
-                        && self.view.account == item.account && self.view.server == item.server
-                        && self.view.route == item.route && self.client.as_ref().is_some_and(|client|
-                            client.cached_channel_name(&item.server, &item.route).is_some()),
-                        "Conversation changed before opening the attachment");
-                    *self.transfers.preview.lock()
+                    ensure!(
+                        self.view.unlocked
+                            && !self.view.revoked
+                            && !self.view.burned
+                            && self.view.account == item.account
+                            && self.view.server == item.server
+                            && self.view.route == item.route
+                            && self.client.as_ref().is_some_and(|client| client
+                                .cached_channel_name(&item.server, &item.route)
+                                .is_some()),
+                        "Conversation changed before opening the attachment"
+                    );
+                    ensure!(
+                        item.remote_url.is_empty()
+                            || self
+                                .view
+                                .messages
+                                .iter()
+                                .any(|m| m.actionable && m.link == item.remote_url),
+                        "Website link changed"
+                    );
+                    *self
+                        .transfers
+                        .preview
+                        .lock()
                         .map_err(|_| anyhow::anyhow!("Preview exchange failed"))? = Some(item);
                 }
                 AttachmentCompletion::Download {
@@ -1694,6 +1722,38 @@ impl Worker {
                 self.history_end = Some(self.view.messages[end_index].id.clone());
                 self.history_limit = (self.history_limit + 100).min(300);
             }
+            Command::Jump(route, target) => {
+                ensure!(route == self.view.route, "Conversation changed");
+                client
+                    .history_window(&route, Some(&target), 1)
+                    .await
+                    .context("Original message unavailable in local history")?;
+                self.history_end = Some(target);
+                self.history_limit = 100;
+            }
+            Command::Interact(route, action) => {
+                ensure!(route == self.view.route, "Conversation changed");
+                let posting = matches!(
+                    action,
+                    cords_client_core::client::interactions::Action::Post { .. }
+                );
+                client.stage_action(&route, action).await?;
+                // Ownership passed to the durable outbox. A lost acknowledgement
+                // must not invite the composer to issue a second operation.
+                self.view.recorded_interaction = self.view.recorded_interaction.wrapping_add(1);
+                if posting {
+                    self.history_end = None;
+                    self.history_limit = 100;
+                }
+                self.refresh_messages().await?;
+                self.publish();
+                self.client
+                    .as_mut()
+                    .context("Account locked")?
+                    .flush()
+                    .await?;
+                self.view.notice = "Action accepted by server".into();
+            }
             Command::LatestMessages(route) => {
                 ensure!(
                     route == self.view.route,
@@ -1907,6 +1967,50 @@ impl Worker {
                     .flush()
                     .await?;
                 self.view.notice = "Accepted by server".into();
+            }
+            Command::PreviewLink(route, message, url) => {
+                ensure!(self.transfer_jobs.is_empty(), "Another transfer is active");
+                ensure!(
+                    route == self.view.route && !url.is_empty(),
+                    "Conversation changed"
+                );
+                let body = self
+                    .view
+                    .messages
+                    .iter()
+                    .find(|m| m.id == message && m.link == url && m.actionable)
+                    .context("Message link changed")?
+                    .body
+                    .clone();
+                self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
+                let id = self.transfer_serial;
+                self.transfers.activate(id);
+                let account = self.view.account.clone();
+                let server = self.view.server.clone();
+                self.view.transfer_id = id;
+                self.view.transfer_kind = "Fetching website title".into();
+                self.view.transfer_route.clone_from(&route);
+                self.view.transfer_server.clone_from(&server);
+                self.view.transfer_file = 1;
+                self.view.transfer_files = 1;
+                self.view.transfer_done = 0;
+                self.view.transfer_total = 0;
+                let cancel = self.transfers.clone();
+                self.transfer_jobs.spawn(async move {
+                    let text = tokio::select! {
+                        biased;
+                        () = cancel.wait(id) => anyhow::bail!("Website preview cancelled"),
+                        result = cords_client_core::links::fetch(&body,&url) => result?,
+                    };
+                    Ok(AttachmentCompletion::Preview(ffi::FilePreview {
+                        account,
+                        server,
+                        route,
+                        remote_url: url,
+                        text,
+                        ..Default::default()
+                    }))
+                });
             }
             Command::SaveAttachment(route, message, object, destination) => {
                 ensure!(
@@ -3172,6 +3276,8 @@ impl Worker {
             }
         }
         self.view.supports_attachments = client.supports_attachments();
+        self.view.supports_interactions = client.supports_interactions();
+        self.view.pinned_ids = client.pinned_messages(&self.view.route);
         self.view.attachment_drafts.clear();
         if self.view.supports_attachments
             && let Ok(route) = self.view.route.parse()
@@ -3181,6 +3287,8 @@ impl Worker {
                 .await?
                 .into_iter()
                 .map(|(id, name)| ffi::AttachmentRow {
+                    size: 0,
+                    media: String::new(),
                     id: id.to_string(),
                     name,
                 })
@@ -3199,6 +3307,7 @@ impl Worker {
         self.view.history_older = false;
         self.view.history_newer = false;
         self.view.history_browsing = self.history_end.is_some();
+        self.view.history_anchor = self.history_end.clone().unwrap_or_default();
         self.view.history_loaded = self
             .loaded_routes
             .get(&self.view.server)
@@ -3216,6 +3325,7 @@ impl Worker {
             self.view.history_older = window.has_older;
             self.view.history_newer = window.has_newer;
             let outgoing = window.outgoing;
+            let mut decorations = window.decorations;
             window
                 .messages
                 .into_iter()
@@ -3228,6 +3338,14 @@ impl Worker {
                         Some(OutgoingState::Uncertain) => "Transmission outcome unknown",
                         None => "",
                     };
+                    let meta = decorations.remove(&message.message_id).unwrap_or_default();
+                    let mention = meta.mention.unwrap_or_default();
+                    let mention_name = self
+                        .view
+                        .members
+                        .iter()
+                        .find(|m| m.id == mention && !m.name.is_empty())
+                        .map_or_else(|| mention.clone(), |m| m.name.clone());
                     let account = message.sender_account_id;
                     let author = client
                         .cached_account_profile_state(&account)?
@@ -3236,6 +3354,26 @@ impl Worker {
                         .filter(|name| !name.is_empty())
                         .unwrap_or_else(|| account.clone());
                     Ok(ffi::MessageRow {
+                        link: cords_client_core::links::candidate(&message.body)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        edited: meta.edited,
+                        deleted: meta.deleted,
+                        pinned: meta.pinned,
+                        actionable: !meta.deleted
+                            && matches!(transmission, "" | "Accepted by server"),
+                        reply: meta.reply.unwrap_or_default(),
+                        mention,
+                        mention_name,
+                        reactions: meta
+                            .reactions
+                            .into_iter()
+                            .map(|(emoji, count, mine)| ffi::ReactionRow {
+                                emoji,
+                                count: u32::try_from(count).unwrap_or(u32::MAX),
+                                mine,
+                            })
+                            .collect(),
                         id: message.message_id.clone(),
                         account,
                         author,
@@ -3255,6 +3393,8 @@ impl Worker {
                                 .attachments
                                 .iter()
                                 .map(|file| ffi::AttachmentRow {
+                                    size: file.plaintext_len,
+                                    media: file.media_type.clone(),
                                     id: file.object_id.to_string(),
                                     name: file.filename.clone(),
                                 })

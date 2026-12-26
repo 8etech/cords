@@ -82,6 +82,14 @@ impl Classifier {
         let mut routes = BTreeSet::new();
         let mut alerts = Vec::new();
         for (message, channel) in result.messages.iter().zip(&result.message_routes) {
+            let post = message.action();
+            let (text, mentioned) = match &post {
+                Some(cords_protocol::interactions::Action::Post { text, mention, .. }) => {
+                    (text.as_str(), mention.as_deref() == Some(context.account))
+                }
+                None if message.event_kind == "message.create" => (message.body.as_str(), false),
+                _ => continue,
+            };
             let route = Route {
                 server: server.into(),
                 channel: channel.clone(),
@@ -119,8 +127,13 @@ impl Classifier {
                 account: context.account.into(),
                 route,
                 title: "Cords".into(),
-                body: if preferences.previews && !message.body.trim().is_empty() {
-                    message.body.trim().chars().take(256).collect()
+                body: if preferences.previews && mentioned {
+                    format!(
+                        "Mentioned you · {}",
+                        text.trim().chars().take(230).collect::<String>()
+                    )
+                } else if preferences.previews && !text.trim().is_empty() {
+                    text.trim().chars().take(256).collect()
                 } else if preferences.previews && !message.attachments.is_empty() {
                     "New attachment".into()
                 } else {
@@ -153,6 +166,46 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn mentions_respect_preview_privacy_and_mutations_are_silent() -> Result<()> {
+        use cords_protocol::interactions::{Action, KIND};
+        let mut classifier = Classifier::default();
+        let account = cords_protocol::messaging::encode([2u8; 32]);
+        let context = Context {
+            account: &account,
+            unlocked: true,
+            visible_route: None,
+            platform_allowed: true,
+        };
+        let mut prefs = Preferences::default();
+        classifier.classify("server", &result("initial", "other"), &context, &prefs)?;
+        let mut incoming = result("post", "other");
+        incoming.messages[0].event_kind = KIND.into();
+        incoming.messages[0].body = serde_json::to_string(&Action::Post {
+            text: "private body".into(),
+            reply: None,
+            mention: Some(account.clone()),
+        })?;
+        prefs.previews = false;
+        let generic = classifier.classify("server", &incoming, &context, &prefs)?;
+        assert_eq!(generic[0].body, "New message");
+        prefs.previews = true;
+        incoming.messages[0].message_id = "next".into();
+        let alert = classifier.classify("server", &incoming, &context, &prefs)?;
+        assert_eq!(alert[0].body, "Mentioned you · private body");
+        incoming.messages[0].message_id = "change".into();
+        incoming.messages[0].body = serde_json::to_string(&Action::Edit {
+            text: "no alert".into(),
+            target: uuid::Uuid::now_v7().to_string(),
+        })?;
+        assert!(
+            classifier
+                .classify("server", &incoming, &context, &prefs)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
     #[test]
     fn captionless_attachment_respects_previews_and_route_mute() -> Result<()> {
         let mut classifier = Classifier::default();

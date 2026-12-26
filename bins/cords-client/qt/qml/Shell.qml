@@ -115,6 +115,19 @@ Item {
     function openProfile(account, anchor) {
         accountCard.openFor(account, anchor || null);
     }
+    readonly property bool actionsAllowed: !!desktop.state.supportsInteractions
+        && !composerRestriction && !!desktop.state.connected && !desktop.busy
+    function jumpTo(id) {
+        messageSearch.clear();
+        desktop.jumpMessage(route, id);
+    }
+    function previewTitle(id) {
+        const index = desktop.messages.indexOf(id);
+        if (index < 0)
+            return "Message " + id;
+        const row = desktop.messages.get(index);
+        return row.author + " · " + row.body.slice(0, 100);
+    }
     function confirm(title, explanation, action) {
         confirmation.title = title;
         confirmation.explanation = explanation;
@@ -134,15 +147,33 @@ Item {
     }
     Connections {
         target: shell.desktop
+        function onLinkReady(url, title) {
+            if (!shell.desktop.state.unlocked || !shell.route || shell.settingsOpen)
+                return;
+            fileViewer.clearPreview();
+            fileViewer.contextScope = shell.draftScope;
+            fileViewer.website = url;
+            fileText.text = title;
+            fileViewer.open();
+        }
         function onPreviewReady(image, text) {
             if (!shell.desktop.state.unlocked || !shell.route || shell.settingsOpen)
                 return;
             fileViewer.contextScope = shell.draftScope;
+            fileViewer.website = "";
             fileImage.source = image;
             fileText.text = text;
             fileViewer.open();
         }
         function onStateChanged() {
+            if (interaction.scope && (interaction.scope !== shell.draftScope || !shell.desktop.state.unlocked))
+                interaction.clearContext();
+            if (shell.desktop.state.historyAnchor && shell.desktop.state.historyAnchor !== messages.focusedAnchor) {
+                messages.focusedAnchor = shell.desktop.state.historyAnchor;
+                Qt.callLater(messages.focusTarget);
+            } else if (!shell.desktop.state.historyAnchor) {
+                messages.focusedAnchor = "";
+            }
             if (fileViewer.contextScope && (!shell.desktop.state.unlocked || fileViewer.contextScope !== shell.draftScope)) {
                 fileViewer.clearPreview();
                 fileViewer.close();
@@ -528,6 +559,22 @@ Item {
                         elide: Text.ElideRight
                         wrapMode: Text.NoWrap
                     }
+                    CordsButton {
+                        text: "Pins " + (shell.desktop.state.pinnedIds || []).length
+                        objectName: "showPins"
+                        visible: !!shell.route && !shell.showSettings && !shell.showAdmin && (shell.desktop.state.pinnedIds || []).length > 0
+                        enabled: !shell.desktop.busy
+                        onClicked: interaction.begin("Pinned messages", {})
+                    }
+                    CordsButton {
+                        text: "@"
+                        implicitWidth: 36
+                        Accessible.name: "Mention a member"
+                        help: "Mention a member"
+                        visible: !!shell.route && !shell.showSettings && !shell.showAdmin && !!shell.desktop.state.supportsInteractions
+                        enabled: shell.actionsAllowed && shell.desktop.members.count > 0
+                        onClicked: interaction.begin("Mention", {})
+                    }
                     CordsField {
                         id: messageSearch
                         objectName: "messageSearch"
@@ -674,6 +721,15 @@ Item {
                     HistoryView {
                         id: messages
                         objectName: "messageList"
+                        property string focusedAnchor: ""
+                        function focusTarget() {
+                            const index = shell.desktop.messages.indexOf(focusedAnchor);
+                            if (index < 0 || !focusedAnchor) return;
+                            forceLayout();
+                            positionViewAtIndex(index, ListView.Contain);
+                            currentIndex = index;
+                            if (currentItem) currentItem.forceActiveFocus();
+                        }
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         model: shell.desktop.messages
@@ -705,6 +761,14 @@ Item {
                             Accessible.name: "Message from " + row.author + ", " + new Date(row.timestamp * 1000).toLocaleString()
                             Accessible.description: row.body
                             Keys.onMenuPressed: messageMenu.popup()
+                            Keys.onPressed: event => {
+                                if (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)) {
+                                    messageMenu.popup();
+                                    event.accepted = true;
+                                }
+                            }
+                            readonly property bool canAct: shell.actionsAllowed && !!row.actionable
+                            readonly property bool ownMessage: row.account === shell.desktop.state.account
                             HoverHandler {
                                 id: messageHover
                             }
@@ -781,6 +845,29 @@ Item {
                                                 elide: Text.ElideRight
                                             }
                                         }
+                                        CordsButton {
+                                            visible: !!message.row.reply
+                                            Layout.fillWidth: true
+                                            quiet: true
+                                            text: message.row.reply ? "↳ " + shell.previewTitle(message.row.reply) : ""
+                                            help: "Go to original message in local history"
+                                            enabled: !shell.desktop.busy
+                                            onClicked: shell.jumpTo(message.row.reply)
+                                        }
+                                        CordsButton {
+                                            visible: !!message.row.mention
+                                            text: "@" + (message.row.mentionName || "")
+                                            Layout.maximumWidth: parent.width
+                                            help: message.row.mention || ""
+                                            quiet: true
+                                            onClicked: shell.openProfile(message.row.mention, this)
+                                        }
+                                        CordsLabel {
+                                            visible: !!message.row.pinned || !!message.row.edited || messages.focusedAnchor === message.row.id
+                                            color: Theme.secondary
+                                            text: [message.row.pinned ? "Pinned" : "", message.row.edited ? "Edited" : "",
+                                                messages.focusedAnchor === message.row.id ? "Selected message" : ""].filter(s => !!s).join(" · ")
+                                        }
                                         TextArea {
                                             text: message.row.body
                                             textFormat: TextEdit.PlainText
@@ -795,6 +882,22 @@ Item {
                                             Accessible.name: "Message from " + message.row.author + ", " + new Date(message.row.timestamp * 1000).toLocaleString()
                                             Accessible.description: message.row.body
                                         }
+                                        Flow {
+                                            visible: (message.row.reactions || []).length > 0
+                                            Layout.fillWidth: true
+                                            spacing: 4
+                                            Repeater {
+                                                model: message.row.reactions || []
+                                                delegate: CordsButton {
+                                                    required property var modelData
+                                                    text: modelData.emoji + " " + modelData.count
+                                                    primary: !!modelData.mine
+                                                    enabled: message.canAct
+                                                    Accessible.name: (modelData.mine ? "Remove your reaction " : "React ") + text
+                                                    onClicked: shell.desktop.react(shell.route, message.row.id, modelData.emoji, !modelData.mine)
+                                                }
+                                            }
+                                        }
                                         Repeater {
                                             model: message.row.attachments || []
                                             delegate: RowLayout {
@@ -806,7 +909,7 @@ Item {
                                                 CordsButton {
                                                     Layout.fillWidth: true
                                                     text: "Open " + fileActions.modelData.name
-                                                    help: "Open verified images or plain text inside Cords"
+                                                    help: (fileActions.modelData.media || "File") + " · " + Number(fileActions.modelData.size || 0).toLocaleString(Qt.locale(), "f", 0) + " bytes · Verified image or plain-text preview up to 8 MiB"
                                                     onClicked: shell.desktop.openAttachment(shell.route, message.row.id, fileActions.modelData.id)
                                                 }
                                                 CordsButton {
@@ -849,6 +952,36 @@ Item {
                             CordsMenu {
                                 id: messageMenu
                                 objectName: "messageContextMenu"
+                                CordsMenuItem {
+                                    text: "Preview link…"
+                                    visible: !!message.row.link && !!message.row.actionable
+                                    onTriggered: interaction.begin("Preview link", message.row)
+                                }
+                                CordsMenuItem {
+                                    text: "Reply…"
+                                    visible: message.canAct
+                                    onTriggered: interaction.begin("Reply", message.row)
+                                }
+                                CordsMenuItem {
+                                    text: "React…"
+                                    visible: message.canAct
+                                    onTriggered: interaction.begin("React", message.row)
+                                }
+                                CordsMenuItem {
+                                    text: message.row.pinned ? "Unpin" : "Pin for channel"
+                                    visible: message.canAct
+                                    onTriggered: shell.desktop.pinMessage(shell.route, message.row.id, !message.row.pinned)
+                                }
+                                CordsMenuItem {
+                                    text: "Edit…"
+                                    visible: message.canAct && message.ownMessage
+                                    onTriggered: interaction.begin("Edit", message.row)
+                                }
+                                CordsMenuItem {
+                                    text: "Delete…"
+                                    visible: message.canAct && message.ownMessage
+                                    onTriggered: interaction.begin("Delete", message.row)
+                                }
                                 CordsMenuItem {
                                     text: "Copy message"
                                     onTriggered: shell.desktop.copy(message.row.body)
@@ -1117,10 +1250,14 @@ Item {
         id: fileViewer
         objectName: "attachmentViewer"
         property string contextScope: ""
-        title: "Verified attachment"
+        property string website: ""
+        property bool actualSize: false
+        title: website ? "Website title · unverified" : "Verified attachment"
         width: Math.min(760, shell.width - 32)
         function clearPreview() {
             contextScope = "";
+            website = "";
+            actualSize = false;
             fileImage.source = "";
             fileText.text = "";
         }
@@ -1128,14 +1265,46 @@ Item {
         ColumnLayout {
             width: parent.width
             spacing: 12
-            Image {
-                id: fileImage
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: !!fileViewer.website
+                text: fileViewer.website
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                maximumLineCount: 3
+                elide: Text.ElideMiddle
+            }
+            RowLayout {
+                visible: imageViewport.visible
+                CordsLabel {
+                    Layout.fillWidth: true
+                    text: "First frame · " + fileImage.sourceSize.width + " × " + fileImage.sourceSize.height + " px preview"
+                }
+                CordsButton {
+                    text: fileViewer.actualSize ? "Fit to window" : "Actual preview size"
+                    onClicked: fileViewer.actualSize = !fileViewer.actualSize
+                }
+            }
+            Flickable {
+                id: imageViewport
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(480, shell.height * 0.55)
-                visible: source.toString().length > 0
-                cache: false
-                fillMode: Image.PreserveAspectFit
-                Accessible.name: "Verified image, first frame"
+                visible: fileImage.source.toString().length > 0
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                contentWidth: fileViewer.actualSize ? Math.max(width, fileImage.sourceSize.width) : width
+                contentHeight: fileViewer.actualSize ? Math.max(height, fileImage.sourceSize.height) : height
+                ScrollBar.horizontal: ScrollBar {}
+                ScrollBar.vertical: ScrollBar {}
+                Image {
+                    id: fileImage
+                    anchors.centerIn: parent
+                    width: fileViewer.actualSize ? sourceSize.width : imageViewport.width
+                    height: fileViewer.actualSize ? sourceSize.height : imageViewport.height
+                    cache: false
+                    fillMode: Image.PreserveAspectFit
+                    Accessible.name: "Verified image, first frame"
+                }
             }
             ScrollView {
                 Layout.fillWidth: true
@@ -2016,6 +2185,217 @@ Item {
             }
         }
     }
+    CordsDialog {
+        id: interaction
+        objectName: "messageInteraction"
+        property var handoff: 0
+        property var ownReactions: []
+        property string scope: ""
+        property string mode: ""
+        property string url: ""
+        property string targetId: ""
+        property bool submitting: false
+        property var choices: []
+        readonly property bool writing: mode === "Reply" || mode === "Mention" || mode === "Edit"
+        title: mode
+        function begin(kind, row) {
+            mode = kind;
+            scope = shell.draftScope;
+            url = kind === "Preview link" ? row.link : "";
+            ownReactions = (row.reactions || []).filter(r => r.mine).map(r => r.emoji);
+            targetId = row.id || "";
+            actionText.text = kind === "Edit" ? row.body : "";
+            const items = [];
+            if (kind === "Mention" || kind === "Reply") {
+                items.push({id: "", label: kind === "Mention" ? "Choose a member" : "No mention"});
+                for (let i = 0; i < shell.desktop.members.count; ++i) {
+                    const member = shell.desktop.members.get(i);
+                    items.push({id: member.id, label: "@" + (member.name || member.id) + " · " + member.id.slice(0, 12)});
+                }
+            }
+            choices = items;
+            mentionChoice.currentIndex = 0;
+            open();
+        }
+        function clearContext() {
+            scope = "";
+            url = "";
+            ownReactions = [];
+            targetId = "";
+            choices = [];
+            actionText.text = "";
+            submitting = false;
+            if (visible) close();
+        }
+        function submit() {
+            if (!submitAction.enabled) return;
+            handoff = shell.desktop.state.recordedInteraction || 0;
+            submitting = true;
+            if (mode === "Edit")
+                shell.desktop.editMessage(shell.route, targetId, actionText.text);
+            else if (mode === "Delete")
+                shell.desktop.deleteMessage(shell.route, targetId);
+            else
+                shell.desktop.referenceMessage(shell.route, actionText.text, targetId, mentionChoice.currentValue || "");
+        }
+        onClosed: clearContext()
+        onOpened: {
+            if (mode === "Mention") mentionChoice.forceActiveFocus();
+            else if (writing) actionText.forceActiveFocus();
+        }
+        Connections {
+            target: shell.desktop
+            function onStateChanged() {
+                if (!interaction.submitting) return;
+                if ((shell.desktop.state.recordedInteraction || 0) !== interaction.handoff) {
+                    interaction.close();
+                } else if (!shell.desktop.busy) {
+                    interaction.submitting = false;
+                }
+            }
+        }
+        ColumnLayout {
+            width: parent.width
+            spacing: 10
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: !!interaction.url
+                text: "Fetching the title reveals your network address and the requested path to the website, even in encrypted channels. Only the title will be displayed."
+                wrapMode: Text.WordWrap
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 90
+                visible: !!interaction.url
+                clip: true
+                TextArea {
+                    text: interaction.url
+                    readOnly: true
+                    textFormat: TextEdit.PlainText
+                    wrapMode: TextEdit.WrapAnywhere
+                    color: Theme.text
+                    background: null
+                }
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: !!interaction.targetId && !interaction.url
+                text: interaction.targetId ? shell.previewTitle(interaction.targetId) : ""
+                color: Theme.secondary
+                wrapMode: Text.WrapAnywhere
+                maximumLineCount: 3
+                elide: Text.ElideRight
+            }
+            ListView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(320, shell.height * 0.5)
+                visible: interaction.mode === "Pinned messages"
+                clip: true
+                model: shell.desktop.state.pinnedIds || []
+                delegate: CordsButton {
+                    required property string modelData
+                    width: ListView.view.width
+                    text: shell.previewTitle(modelData)
+                    quiet: true
+                    onClicked: {
+                        const id = modelData;
+                        interaction.close();
+                        shell.jumpTo(id);
+                    }
+                }
+            }
+            Flow {
+                Layout.fillWidth: true
+                visible: interaction.mode === "React"
+                spacing: 6
+                Repeater {
+                    model: ["👍", "❤️", "😂", "🎉", "👀", "✅"]
+                    delegate: CordsButton {
+                        required property string modelData
+                        text: modelData
+                        readonly property bool mine: interaction.ownReactions.includes(modelData)
+                        Accessible.name: (mine ? "Remove reaction " : "Add reaction ") + text
+                        primary: mine
+                        help: mine ? "Remove your reaction" : "Add reaction"
+                        enabled: shell.actionsAllowed && interaction.scope === shell.draftScope
+                        onClicked: {
+                            shell.desktop.react(shell.route, interaction.targetId, modelData, !mine);
+                            interaction.close();
+                        }
+                    }
+                }
+            }
+            CordsComboBox {
+                id: mentionChoice
+                objectName: "mentionChoice"
+                Layout.fillWidth: true
+                visible: interaction.mode === "Mention" || interaction.mode === "Reply"
+                model: interaction.choices
+                textRole: "label"
+                valueRole: "id"
+                Accessible.name: "Mention an account"
+            }
+            ScrollView {
+                visible: interaction.writing
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(135, shell.height * 0.25)
+                clip: true
+                TextArea {
+                    id: actionText
+                    objectName: "interactionText"
+                    Accessible.name: interaction.mode + " text"
+                    placeholderText: "Write a message…"
+                    textFormat: TextEdit.PlainText
+                    wrapMode: TextEdit.Wrap
+                    color: Theme.text
+                    readOnly: interaction.submitting
+                    Keys.onPressed: event => {
+                        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier)) {
+                            interaction.submit();
+                            event.accepted = true;
+                        }
+                    }
+                }
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: interaction.mode === "Delete"
+                text: "Request deletion for everyone? This hides the message in supporting clients. Copies and original events may remain."
+                color: Theme.warning
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: !!shell.desktop.state.error
+                text: shell.desktop.state.error || ""
+                color: Theme.danger
+            }
+            RowLayout {
+                CordsButton {
+                    text: "Fetch once"
+                    visible: !!interaction.url
+                    enabled: !shell.desktop.busy && interaction.scope === shell.draftScope && !shell.desktop.state.transferId
+                    onClicked: {
+                        shell.desktop.previewLink(shell.route, interaction.targetId, interaction.url);
+                        interaction.close();
+                    }
+                }
+                CordsButton {
+                    id: submitAction
+                    objectName: "submitInteraction"
+                    visible: interaction.writing || interaction.mode === "Delete"
+                    text: interaction.mode === "Delete" ? "Request deletion" : interaction.mode === "Edit" ? "Save edit" : "Send"
+                    primary: !destructive
+                    destructive: interaction.mode === "Delete"
+                    enabled: visible && !interaction.submitting && shell.actionsAllowed && interaction.scope === shell.draftScope
+                        && (!interaction.writing || !!actionText.text.trim())
+                        && (interaction.mode !== "Mention" || !!mentionChoice.currentValue)
+                    onClicked: interaction.submit()
+                }
+                CordsButton { text: "Close"; onClicked: interaction.close() }
+            }
+        }
+    }
+
     CordsDialog {
         id: createChannel
         title: "Create channel"

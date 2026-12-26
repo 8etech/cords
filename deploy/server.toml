@@ -3,6 +3,9 @@ listen = "0.0.0.0:4848"
 public_origin = "https://localhost:4848"
 name = "Cords Development Server"
 join_policy = "moderator_approval"
+# Enable replies, pins, mentions, edits and reactions only after upgrading
+# every reader. Older clients cannot process message.action.v1 history.
+# message_actions = true
 data_dir = "/var/lib/cords"
 
 [database]

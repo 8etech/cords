@@ -143,7 +143,19 @@ async fn packaged_admin_fixture() -> Result<()> {
                 .history(route)
                 .await
                 .map_err(|error| error.context("peer history"))?;
+            let window = peer.history_window(route, None, 100).await?;
+            let projected = window.decorations.values().any(|d| {
+                d.edited
+                    && d.pinned
+                    && d.reply.is_some()
+                    && d.mention.as_ref() == Some(&peer.status().account_id)
+                    && d.reactions
+                        .iter()
+                        .any(|(_, count, mine)| *count == 1 && !mine)
+            });
             routes.push(serde_json::json!({"name":channel.name,"count":history.len(),
+                    "projected":projected, "deleted":window.decorations.values().any(|d|d.deleted),
+                    "reactions":window.decorations.values().map(|d|d.reactions.len()).sum::<usize>(),
                     "excluded":history.iter().any(|m|m.body == "Excluded epoch"),
                     "fresh":history.iter().any(|m|m.body == "Fresh enrollment"),
                     "owner_messages":history.iter().filter(|m|m.sender_device_id==owner_device).count(),
@@ -213,5 +225,137 @@ async fn packaged_admin_fixture() -> Result<()> {
         .await?;
         anyhow::ensure!(expected, "missing packaged channel creations");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and working TLS"]
+async fn interactions_across_public_and_mls_history() -> Result<()> {
+    use cords_protocol::interactions::Action;
+    let (service, directory, code) = fixture_with_state(false).await?;
+    activate_candidate(&service).await?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let ca = directory.path().join("ca.pem");
+    std::fs::write(&ca, certificate.cert.pem())?;
+    let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+    let owner_registry =
+        AccountRegistry::open(&directory.path().join("a"), &migrations, Some(&ca)).await?;
+    let peer_registry =
+        AccountRegistry::open(&directory.path().join("b"), &migrations, Some(&ca)).await?;
+    let password = "Synthetic message events only 8744!";
+    let mut owner = owner_registry.create("Author", password, false).await?;
+    let mut peer = peer_registry.create("Reader", password, false).await?;
+    owner.trust(&tls.origin).await?;
+    owner.claim_ownership(&code).await?;
+    peer.trust(&tls.origin).await?;
+    peer.authenticate().await?;
+    let who = peer.status().account_id;
+    owner.members().await?;
+    let public = owner
+        .create_channel_with_mode("Posted", ConfidentialityMode::Public)
+        .await?;
+    peer.join_channel(&public).await?;
+    let encrypted = owner.create_channel("Private").await?;
+    peer.publish_key_package().await?;
+    owner
+        .add_member(&encrypted, &peer.status().device_id)
+        .await?;
+    peer.join_channel(&encrypted).await?;
+    for route in [&public, &encrypted] {
+        let target = owner.send(route, "original").await?;
+        peer.synchronize().await?;
+        let edit = Action::Edit {
+            target: target.clone(),
+            text: "corrected".into(),
+        };
+        let delete = Action::Delete {
+            target: target.clone(),
+        };
+        assert!(peer.stage_action(route, edit.clone()).await.is_err());
+        assert!(peer.stage_action(route, delete.clone()).await.is_err());
+        let other = if route == &public {
+            &encrypted
+        } else {
+            &public
+        };
+        assert!(owner.stage_action(other, edit.clone()).await.is_err());
+        let reaction = |active| Action::Reaction {
+            target: target.clone(),
+            emoji: "👍".into(),
+            active,
+        };
+        peer.stage_action(route, reaction(true)).await?;
+        peer.flush().await?;
+        let pin = |active| Action::Pin {
+            target: target.clone(),
+            active,
+        };
+        owner.stage_action(route, pin(true)).await?;
+        owner.flush().await?;
+        owner.stage_action(route, edit).await?;
+        owner.flush().await?;
+        let reply = owner
+            .stage_action(
+                route,
+                Action::Post {
+                    text: "follow up".into(),
+                    reply: Some(target.clone()),
+                    mention: Some(who.clone()),
+                },
+            )
+            .await?;
+        // Lose the sending session between the durable handoff and first attempt.
+        let author = owner.status().account_id;
+        owner.shutdown().await;
+        owner = owner_registry.unlock(&author, password).await?;
+        owner.flush().await?;
+        owner.flush().await?;
+        peer.synchronize().await?;
+        assert_eq!(
+            peer.history(route)
+                .await?
+                .iter()
+                .filter(|m| m.message_id == reply)
+                .count(),
+            1
+        );
+        peer.shutdown().await;
+        peer = peer_registry.unlock(&who, password).await?;
+        let view = peer.history_window(route, None, 2).await?;
+        assert_eq!(view.messages.len(), 2);
+        assert_eq!(view.messages[0].body, "corrected");
+        assert_eq!(view.messages[1].body, "follow up");
+        assert_eq!(view.decorations[&reply].reply.as_ref(), Some(&target));
+        assert_eq!(view.decorations[&reply].mention.as_ref(), Some(&who));
+        let details = &view.decorations[&target];
+        assert!(details.edited && details.pinned);
+        assert_eq!(details.reactions, vec![("👍".to_owned(), 1, true)]);
+        assert_eq!(peer.pinned_messages(route), vec![target.clone()]);
+        let jump = peer.history_window(route, Some(&target), 1).await?;
+        assert_eq!(jump.messages[0].message_id, target);
+        assert!(jump.has_newer);
+        peer.stage_action(route, reaction(false)).await?;
+        peer.flush().await?;
+        peer.stage_action(route, pin(false)).await?;
+        peer.flush().await?;
+        owner.synchronize().await?;
+        let view = owner.history_window(route, None, 2).await?;
+        assert!(view.decorations[&target].reactions.is_empty());
+        assert!(owner.pinned_messages(route).is_empty());
+        owner.stage_action(route, delete).await?;
+        owner.flush().await?;
+        peer.synchronize().await?;
+        let view = peer.history_window(route, None, 2).await?;
+        assert!(view.decorations[&target].deleted);
+        assert_eq!(view.messages[0].body, "Message deleted");
+        assert!(peer.stage_action(route, pin(true)).await.is_err());
+        println!(
+            "Verified {} actions and restart",
+            if route == &public { "public" } else { "MLS" }
+        );
+    }
+    peer.shutdown().await;
+    owner.shutdown().await;
     Ok(())
 }

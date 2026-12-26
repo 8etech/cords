@@ -37,6 +37,10 @@ void Controller::poll() {
                 m_state.value("account").toString() != qs(preview.account) ||
                 m_state.value("server").toString() != qs(preview.server) ||
                 m_state.value("route").toString() != qs(preview.route)) continue;
+            if (!preview.remote_url.empty()) {
+                emit linkReady(qs(preview.remote_url), qs(preview.text));
+                continue;
+            }
             if (!preview.text.empty()) {
                 emit previewReady({}, qs(preview.text));
                 continue;
@@ -75,8 +79,15 @@ void Controller::apply(const cords::Snapshot &s) {
     m_messages.replace(rows(s.messages, [](const auto &r) -> QVariantMap {
         QVariantList attachments;
         for (const auto &attachment : r.attachments)
-            attachments.append(QVariantMap{{"id", qs(attachment.id)}, {"name", qs(attachment.name)}});
+            attachments.append(QVariantMap{{"id", qs(attachment.id)}, {"name", qs(attachment.name)},
+                                            {"size", QVariant::fromValue(attachment.size)}, {"media", qs(attachment.media)}});
+        QVariantList reactions;
+        for (const auto &reaction : r.reactions)
+            reactions.append(QVariantMap{{"emoji", qs(reaction.emoji)}, {"count", reaction.count}, {"mine", reaction.mine}});
         return {{"id", qs(r.id)}, {"account", qs(r.account)}, {"author", qs(r.author)},
+                {"link", qs(r.link)}, {"edited", r.edited}, {"deleted", r.deleted}, {"pinned", r.pinned}, {"actionable", r.actionable},
+                {"reply", qs(r.reply)}, {"mention", qs(r.mention)}, {"mentionName", qs(r.mention_name)},
+                {"reactions", reactions},
                 {"body", qs(r.body)}, {"timestamp", QVariant::fromValue(r.timestamp)},
                 {"transmission", qs(r.transmission)}, {"attachments", attachments}};
     }));
@@ -132,8 +143,12 @@ void Controller::apply(const cords::Snapshot &s) {
         {"serverMuted", s.server_muted}, {"routeMuted", s.route_muted}, {"notificationStatus", m_notificationStatus}};
     m_state.insert("historyOlder", s.history_older);
     m_state.insert("recordedSubmission", QVariant::fromValue(s.recorded_submission));
+    m_state.insert("recordedInteraction", QVariant::fromValue(s.recorded_interaction));
     m_state.insert("recordedAttachmentSubmission", QVariant::fromValue(s.recorded_attachment_submission));
     m_state.insert("supportsAttachments", s.supports_attachments);
+    m_state.insert("supportsInteractions", s.supports_interactions);
+    m_state.insert("pinnedIds", strings(s.pinned_ids));
+    m_state.insert("historyAnchor", qs(s.history_anchor));
     m_state.insert("transferId", s.transfer_id);
     m_state.insert("transferRoute", qs(s.transfer_route));
     m_state.insert("transferServer", qs(s.transfer_server));
@@ -430,8 +445,29 @@ bool Controller::pasteImage(QString channel) {
     });
     return true;
 }
+void Controller::referenceMessage(QString route, QString text, QString reply, QString mention) {
+    submit([&] { m_desktop->reference_message(rs(route), rs(text), rs(reply), rs(mention)); });
+}
+void Controller::editMessage(QString route, QString target, QString text) {
+    submit([&] { m_desktop->edit_message(rs(route), rs(target), rs(text)); });
+}
+void Controller::deleteMessage(QString route, QString target) {
+    submit([&] { m_desktop->delete_message(rs(route), rs(target)); });
+}
+void Controller::react(QString route, QString target, QString emoji, bool active) {
+    submit([&] { m_desktop->react(rs(route), rs(target), rs(emoji), active); });
+}
+void Controller::pinMessage(QString route, QString target, bool active) {
+    submit([&] { m_desktop->pin_message(rs(route), rs(target), active); });
+}
+void Controller::jumpMessage(QString route, QString target) {
+    submit([&] { m_desktop->jump_message(rs(route), rs(target)); });
+}
 void Controller::openAttachment(QString channel, QString message, QString object) {
     submit([&] { m_desktop->open_attachment(rs(channel), rs(message), rs(object)); });
+}
+void Controller::previewLink(QString route, QString message, QString url) {
+    submit([&] { m_desktop->preview_link(rs(route), rs(message), rs(url)); });
 }
 void Controller::saveAttachment(QString channel, QString message, QString object, QUrl destination) {
     submit([&] {

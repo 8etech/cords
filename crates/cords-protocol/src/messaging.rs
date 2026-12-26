@@ -605,8 +605,7 @@ impl Signed<PublicMessage> {
             || m.device_id != a.device_id
             || m.status != "active"
             || !m.capabilities.iter().any(|c| c == "channel.write")
-            || message.schema_version != 1
-            || message.event_kind != "message.create"
+            || !message.valid_content()
             || message.sender_account_id != a.account_id
             || message.sender_device_id != a.device_id
             || message.body.len() > MAX_TEXT

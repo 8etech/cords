@@ -540,6 +540,59 @@ private slots:
         item->setParentItem(nullptr);
         QThreadPool::globalInstance()->waitForDone();
     }
+    void interactionDialogsClearOnNavigation() {
+        QTemporaryDir state;
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.state().isEmpty(), 5000);
+        controller.m_poll.stop();
+        // Presentation-only input test; this does not claim a server authorized sending.
+        controller.m_state = {{"unlocked", true}, {"account", "account-a"}, {"server", "server-a"}, {"route", "channel-a"}, {"admission", "active"}, {"connected", true}};
+        controller.channels()->replace({{{"id", "channel-a"}, {"name", "general"}, {"mode", "public"}, {"joined", true}}, {{"id", "channel-b"}, {"name", "other"}, {"mode", "encrypted"}, {"joined", false}}});
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));
+        QQuickWindow window;
+        QScopedPointer<QObject> shell(component.createWithInitialProperties({{"desktop", QVariant::fromValue(&controller)}}));
+        QVERIFY2(shell, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(shell.data());
+        QVERIFY(item);
+        window.resize(1024, 768); item->setParentItem(window.contentItem()); item->setSize(window.size()); window.show();
+        emit controller.stateChanged();
+        auto *dialog = shell->findChild<QObject *>("messageInteraction");
+        QVERIFY(dialog);
+        const QVariant row = QVariantMap{{"id", "reference"}, {"link", "https://example.org"}};
+        QVERIFY(QMetaObject::invokeMethod(dialog, "begin", Q_ARG(QVariant, QString("Preview link")), Q_ARG(QVariant, row)));
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QCOMPARE(dialog->property("url").toString(), QString("https://example.org"));
+        controller.m_state["route"] = "channel-b";
+        emit controller.stateChanged();
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QVERIFY(dialog->property("url").toString().isEmpty());
+        QVERIFY(dialog->property("targetId").toString().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "begin", Q_ARG(QVariant, QString("Reply")), Q_ARG(QVariant, row)));
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        dialog->setProperty("submitting", true);
+        controller.m_state["error"] = "Rejected before recording";
+        emit controller.stateChanged();
+        QVERIFY(dialog->property("visible").toBool());
+        QVERIFY(!dialog->property("submitting").toBool());
+        dialog->setProperty("submitting", true);
+        controller.m_state["error"] = "Transmission outcome unknown";
+        controller.m_state["recordedInteraction"] = 1;
+        emit controller.stateChanged();
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        controller.m_state["error"] = "";
+        emit controller.linkReady("https://example.org", "<b>untrusted</b>");
+        auto *viewer = shell->findChild<QObject *>("attachmentViewer");
+        auto *text = shell->findChild<QObject *>("attachmentPlainText");
+        QVERIFY(viewer && text);
+        QTRY_VERIFY(viewer->property("visible").toBool());
+        QCOMPARE(text->property("text").toString(), QString("<b>untrusted</b>"));
+        controller.m_state["unlocked"] = false;
+        emit controller.stateChanged();
+        QTRY_VERIFY(!viewer->property("visible").toBool());
+        QVERIFY(text->property("text").toString().isEmpty());
+    }
+
     void composerSeparatesDraftScopesAndExplainsDisabledSending() {
         QTemporaryDir state;
         Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
@@ -719,6 +772,92 @@ private slots:
 
     // Explicit local companion to packaged_admin_fixture. All requests go
     // through the production controller, actor and authenticated TLS API.
+    void liveDesktopInteractions() {
+        const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
+        if (root.isEmpty()) QSKIP("No disposable desktop administration fixture selected");
+        const auto read = [&](const QString &name) {
+            QFile file(root + "/" + name + ".json");
+            if (!file.open(QIODevice::ReadOnly)) return QJsonObject{};
+            return QJsonDocument::fromJson(file.readAll()).object();
+        };
+        const auto ready = read("ready");
+        QCOMPARE(ready["fixture"].toString(), QString("desktop-admin-v1"));
+        Controller owner(root + "/owner", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        Controller admin(root + "/admin", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state().isEmpty() && !admin.state().isEmpty(), 10000);
+        const auto wait = [](Controller &who) {
+            if (!QTest::qWaitFor([&] { return !who.busy(); }, 30000)) return false;
+            const auto error = who.state().value("error").toString();
+            if (!error.isEmpty()) qWarning().noquote() << error;
+            return error.isEmpty() && who.state().value("unlocked").toBool();
+        };
+        const auto password = QStringLiteral("Local admin desktop fixture 84136!");
+        owner.unlockAccount(ready["owner"].toString(), password);
+        admin.unlockAccount(ready["admin"].toString(), password);
+        QVERIFY(wait(owner));
+        QVERIFY(wait(admin));
+        const auto member = ready["member"].toString();
+        const auto device = ready["device"].toString();
+        const auto count = [&](const QString &name, const QString &field) {
+            for (const auto &entry : read("current")["member"].toArray())
+                if (entry.toObject()["name"].toString() == name)
+                    return entry.toObject()[field].toVariant().toInt();
+            return -1;
+        };
+        admin.createChannel("Garden", true);
+        QVERIFY(wait(admin));
+        const auto garden = admin.state()["route"].toString();
+        QVERIFY(!garden.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(count("Garden", "count"), 1, 30000);
+        const auto exercise = [&](Controller &client, const QString &route, const QString &name) {
+            const auto findBody = [&](const QString &body) {
+                for (int i = 0; i < client.messages()->rowCount(); ++i) {
+                    const auto row = client.messages()->get(i);
+                    if (row["body"] == body && row["actionable"].toBool()) return row["id"].toString();
+                }
+                return QString();
+            };
+            QVERIFY(client.state()["supportsInteractions"].toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(!findBody("Independent member delivery").isEmpty(), 30000);
+            const auto original = findBody("Independent member delivery");
+            client.referenceMessage(route, "Reply https://example.org", original, member);
+            QVERIFY(wait(client));
+            QTRY_VERIFY_WITH_TIMEOUT(!findBody("Reply https://example.org").isEmpty(), 30000);
+            const auto reply = findBody("Reply https://example.org");
+            client.editMessage(route, reply, "Updated");
+            QVERIFY(wait(client));
+            QTRY_COMPARE_WITH_TIMEOUT(findBody("Updated"), reply, 30000);
+            client.pinMessage(route, reply, true);
+            QVERIFY(wait(client));
+            QTRY_VERIFY_WITH_TIMEOUT(client.state()["pinnedIds"].toStringList().contains(reply), 30000);
+            client.jumpMessage(route, reply);
+            QVERIFY(wait(client));
+            const auto emoji = QString::fromUtf8("\xf0\x9f\x91\x8d");
+            client.react(route, reply, emoji, true);
+            QVERIFY(wait(client));
+            QTRY_COMPARE_WITH_TIMEOUT(count(name, "projected"), 1, 30000);
+            client.react(route, reply, emoji, false);
+            QVERIFY(wait(client));
+            QTRY_COMPARE_WITH_TIMEOUT(count(name, "reactions"), 0, 30000);
+            client.deleteMessage(route, reply);
+            QVERIFY(wait(client));
+            QTRY_COMPARE_WITH_TIMEOUT(count(name, "deleted"), 1, 30000);
+            QVERIFY(client.state()["pinnedIds"].toStringList().isEmpty());
+        };
+        exercise(admin, garden, "Garden");
+        if (QTest::currentTestFailed()) return;
+        owner.createChannel("Sequoia", false);
+        QVERIFY(wait(owner));
+        const auto route = owner.state()["route"].toString();
+        owner.addDevice(route, device);
+        QVERIFY(wait(owner));
+        QTRY_COMPARE_WITH_TIMEOUT(count("Sequoia", "count"), 1, 30000);
+        exercise(owner, route, "Sequoia");
+        owner.lockAccount();
+        admin.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !admin.busy(), 30000);
+    }
+
     void liveDesktopAdministration() {
         const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
         if (root.isEmpty()) QSKIP("No disposable desktop administration fixture selected");

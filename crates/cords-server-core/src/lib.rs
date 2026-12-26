@@ -140,7 +140,24 @@ impl ServerIdentity {
         join_policy: &str,
         attachments: bool,
     ) -> Result<SignedServerMetadataV1, IdentityError> {
+        self.signed_metadata_with_capabilities(server_name, join_policy, attachments, false)
+    }
+
+    /// Opt in to new inner events only after upgrading receiving clients.
+    ///
+    /// # Errors
+    /// Returns an error if deterministic encoding fails.
+    pub fn signed_metadata_with_capabilities(
+        &self,
+        server_name: &str,
+        join_policy: &str,
+        attachments: bool,
+        message_actions: bool,
+    ) -> Result<SignedServerMetadataV1, IdentityError> {
         let mut features = server_features();
+        if message_actions {
+            features.push(cords_protocol::interactions::FEATURE.into());
+        }
         if attachments {
             features.push(cords_protocol::attachments::ATTACHMENT_FEATURE.into());
         }
@@ -351,6 +368,17 @@ mod tests {
         assert_eq!(first.server_id(), second.server_id());
         let signed = second.signed_metadata("Test")?;
         signed.metadata.verify(&signed.signature)?;
+        let supports_actions = |metadata: &SignedServerMetadataV1| {
+            metadata
+                .metadata
+                .features
+                .iter()
+                .any(|f| f == cords_protocol::interactions::FEATURE)
+        };
+        assert!(!supports_actions(&signed));
+        let opted_in = second.signed_metadata_with_capabilities("Test", "public", true, true)?;
+        opted_in.metadata.verify(&opted_in.signature)?;
+        assert!(supports_actions(&opted_in));
         Ok(())
     }
 

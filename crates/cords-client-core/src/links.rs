@@ -1,0 +1,312 @@
+//! Single-use website titles. Never share the server session.
+use anyhow::{Context, Result, ensure};
+use reqwest::{Client, Url, header};
+use std::{net::Ipv4Addr, time::Duration};
+
+const LIMIT: usize = 64 * 1024;
+const DEADLINE: Duration = Duration::from_secs(8);
+
+pub fn candidate(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|s| parse(s).is_some())
+}
+
+fn parse(raw: &str) -> Option<Url> {
+    let tail = raw.strip_prefix("https://")?;
+    if raw.len() > 2048
+        || !tail
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
+    {
+        return None;
+    }
+    let host = tail.split('/').next()?;
+    if host.len() > 253
+        || !host.contains('.')
+        || host.split('.').any(|l| {
+            l.is_empty()
+                || l.len() > 63
+                || l.starts_with('-')
+                || l.ends_with('-')
+                || l.starts_with("xn--")
+                || l.contains(['_', '~'])
+        })
+    {
+        return None;
+    }
+    if [
+        "local",
+        "localhost",
+        "internal",
+        "lan",
+        "home",
+        "arpa",
+        "onion",
+        "invalid",
+        "test",
+    ]
+    .contains(&host.rsplit('.').next()?)
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    (url.domain() == Some(host) && (url.as_str() == raw || url.as_str() == format!("{raw}/")))
+        .then_some(url)
+}
+
+fn permitted(ip: Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_documentation()
+        && !matches!(
+            ip.octets(),
+            [0 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [192, 0, 0, _]
+                | [192, 88, 99, _]
+                | [198, 18 | 19, ..]
+        )
+}
+
+fn title(bytes: &[u8]) -> Result<String> {
+    ensure!(bytes.len() <= LIMIT, "Page exceeds the preview size limit");
+    let html = std::str::from_utf8(bytes).context("This page is not UTF-8")?;
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title>").context("No simple page title")? + 7;
+    let len = lower[start..]
+        .find("</title>")
+        .context("Incomplete page title")?;
+    let text = html[start..start + len].trim();
+    ensure!(
+        !text.is_empty()
+            && text.chars().count() <= 200
+            && !text.chars().any(|c| c.is_control()
+                || matches!(c,'<'|'>'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')),
+        "Unsupported page title"
+    );
+    Ok(text.to_owned())
+}
+
+pub async fn fetch(body: &str, approved: &str) -> Result<String> {
+    ensure!(candidate(body) == Some(approved), "Message link changed");
+    let url = parse(approved).context("Unsupported link")?;
+    tokio::time::timeout(DEADLINE, async {
+        let host = url.domain().context("Missing website name")?;
+        // No DNS search suffixes or fallback to unchecked answers.
+        let absolute = format!("{host}.");
+        let mut selected = None;
+        for addr in tokio::net::lookup_host((absolute.as_str(), 443))
+            .await
+            .map_err(|_| anyhow::anyhow!("Website lookup failed"))?
+        {
+            if let std::net::SocketAddr::V4(v4) = addr {
+                ensure!(permitted(*v4.ip()), "Non-public destination blocked");
+                selected.get_or_insert(addr);
+            }
+        }
+        let addr = selected.context("No public IPv4 address")?;
+        request(Client::builder(), url, addr).await
+    })
+    .await
+    .context("Website preview timed out")?
+}
+
+// Only fetch can supply a destination in production. The test supplies its own
+// local TLS root and socket to exercise response handling without public traffic.
+async fn request(
+    builder: reqwest::ClientBuilder,
+    url: Url,
+    addr: std::net::SocketAddr,
+) -> Result<String> {
+    let host = url.domain().context("Missing website name")?;
+    let client = builder
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .no_proxy()
+        .https_only(true)
+        .timeout(DEADLINE)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(host, addr)
+        .build()
+        .map_err(|_| anyhow::anyhow!("Website preview unavailable"))?;
+    let mut response = client
+        .get(url)
+        .header(header::ACCEPT, "text/html")
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("Website request failed"))?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK && response.remote_addr() == Some(addr),
+        "Only direct successful website responses are supported"
+    );
+    ensure!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/html"))
+            && !response.headers().contains_key(header::CONTENT_ENCODING),
+        "Unsupported website response type"
+    );
+    ensure!(
+        response.content_length().is_none_or(|n| n <= LIMIT as u64),
+        "Page exceeds the preview size limit"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("Website response interrupted"))?
+    {
+        ensure!(
+            chunk.len() <= LIMIT - bytes.len(),
+            "Page exceeds the preview size limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    title(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn narrow_link_policy() {
+        assert_eq!(
+            candidate("see https://example.org/path now"),
+            Some("https://example.org/path")
+        );
+        for url in [
+            "http://example.org",
+            "https://example.org?x",
+            "https://example.org/#id",
+            "https://example.org:8080",
+            "https://user@example.org",
+            "https://example.org/%00",
+            "https://127.1",
+            "https://2130706433",
+            "https://[::1]",
+            "https://example.local",
+            "https://example.org/../secret",
+            "https://example.org\\@evil.org",
+            "https://xn--invalid.org",
+        ] {
+            assert_eq!(candidate(url), None, "{url}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.168.1.1",
+            "172.20.1.2",
+            "198.18.0.1",
+            "224.1.1.1",
+            "255.255.255.255",
+        ] {
+            assert!(!permitted(ip.parse().unwrap()));
+        }
+        assert!(permitted(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+    #[test]
+    fn bounded_inert_titles_only() {
+        assert_eq!(
+            title(b"<TITLE>Title</TITLE><script>ignored()</script>").unwrap(),
+            "Title"
+        );
+        for data in [
+            b"<title><b>X</b></title>".as_slice(),
+            b"<title>X",
+            b"<title>\xff</title>",
+            &vec![0; LIMIT + 1],
+        ] {
+            assert!(title(data).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn approval_must_still_match() {
+        assert!(
+            fetch("https://example.org", "https://example.com")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_tls_responses_are_bounded_and_never_followed() -> Result<()> {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let identity = rcgen::generate_simple_self_signed(["preview.example.org".into()])?;
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![identity.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
+        )?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = socket.local_addr()?;
+        let url = Url::parse(&format!("https://preview.example.org:{}/post", addr.port()))?;
+        let root = reqwest::Certificate::from_der(identity.cert.der())?;
+        for (response, expected) in [
+            (
+                "200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<title>Local title</title><script>never()</script>",
+                "Local title",
+            ),
+            ("302 Found\r\nLocation: /another\r\n\r\n", "Only direct"),
+            (
+                "200 OK\r\nContent-Type: image/png\r\n\r\n",
+                "Unsupported website",
+            ),
+            (
+                "200 OK\r\nContent-Type: text/html\r\nContent-Length: 65537\r\n\r\n",
+                "size limit",
+            ),
+        ] {
+            let serve = async {
+                let (stream, _) = socket.accept().await?;
+                let mut stream = acceptor.accept(stream).await?;
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    ensure!(
+                        reader.read_line(&mut headers).await? > 0,
+                        "Incomplete request"
+                    );
+                }
+                assert!(headers.starts_with("GET /post HTTP/1.1"));
+                for forbidden in ["referer:", "cookie:", "authorization:"] {
+                    assert!(!headers.to_ascii_lowercase().contains(forbidden));
+                }
+                stream
+                    .write_all(format!("HTTP/1.1 {response}").as_bytes())
+                    .await?;
+                stream.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let call = request(
+                Client::builder().add_root_certificate(root.clone()),
+                url.clone(),
+                addr,
+            );
+            let (result, served) =
+                tokio::time::timeout(DEADLINE, async { tokio::join!(call, serve) }).await?;
+            served?;
+            match result {
+                Ok(title) => assert_eq!(title, expected),
+                Err(err) => assert!(err.to_string().contains(expected), "{err}"),
+            }
+        }
+        Ok(())
+    }
+}

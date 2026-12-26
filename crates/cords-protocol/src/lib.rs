@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod directory;
+pub mod interactions;
 pub mod messaging;
 pub mod profiles;
 pub mod roles;

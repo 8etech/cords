@@ -2,6 +2,7 @@
 mod attachment_transfer;
 pub use attachment_transfer::PreparedAttachmentDownload;
 mod composer_drafts;
+pub mod interactions;
 pub(crate) mod server_tls;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_crypto::{
@@ -134,6 +135,8 @@ struct Durable {
     channel_identities: BTreeMap<String, LocalChannel>,
     #[serde(default)]
     outgoing: BTreeMap<String, OutgoingState>,
+    #[serde(default)]
+    timelines: BTreeMap<String, interactions::Timeline>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -307,6 +310,7 @@ pub struct SyncResult {
 }
 #[derive(Debug)]
 pub struct HistoryWindow {
+    pub decorations: BTreeMap<String, interactions::Decorations>,
     pub messages: Vec<Message>,
     pub outgoing: BTreeMap<String, OutgoingState>,
     pub has_older: bool,
@@ -1170,6 +1174,9 @@ impl Client {
         events: &[RouteEvent],
         submitted_draft: Option<(&str, &str)>,
     ) -> Result<()> {
+        for (route, sequence, message) in messages {
+            self.project_action(route, *sequence, message).await?;
+        }
         self.durable.identity = encode(self.identity.export_secret()?.as_slice());
         self.durable.crypto = encode(self.crypto.snapshot()?.as_slice());
         if !self.durable.server_id.is_empty() {
@@ -1466,6 +1473,14 @@ impl Client {
         self.durable
             .member_profiles
             .retain(|key, _| !key.starts_with(&prefix));
+        self.durable.timelines.retain(|key, _| {
+            !key.starts_with(&prefix)
+                || self
+                    .durable
+                    .channel_identities
+                    .get(key)
+                    .is_some_and(|local| local.archived)
+        });
         self.durable.profile_refresh.remove(server_id);
         self.durable.pending_departures.remove(server_id);
         self.durable.servers.remove(server_id);
@@ -4271,12 +4286,27 @@ impl Client {
         attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
         revision: Option<&str>,
     ) -> Result<String> {
+        self.stage_application(route, body, attachments, revision, None)
+            .await
+    }
+
+    async fn stage_application(
+        &mut self,
+        route: &str,
+        body: &str,
+        attachments: Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
+        revision: Option<&str>,
+        action: Option<&interactions::Action>,
+    ) -> Result<String> {
         if !attachments.is_empty() {
             self.require_attachment_support()?;
         }
         self.ensure_session().await?;
         self.flush().await?;
         self.sync_route(route).await?;
+        if let Some(action) = action {
+            self.check_action(route, action).await?;
+        }
         let channel = self.fetch_channel(route).await?;
         ensure!(
             !channel.locally_archived,
@@ -4304,7 +4334,12 @@ impl Client {
             sender_device_id: self.identity.authorization.value.device_id.clone(),
             client_timestamp: now()?,
             attachments,
-            event_kind: "message.create".into(),
+            event_kind: if action.is_some() {
+                cords_protocol::interactions::KIND
+            } else {
+                "message.create"
+            }
+            .into(),
             body: body.into(),
         };
         let session = self
@@ -4602,8 +4637,7 @@ impl Client {
                         } => {
                             let message: Message = serde_json::from_slice(&plaintext)?;
                             ensure!(
-                                message.schema_version == 1
-                                    && message.event_kind == "message.create"
+                                message.valid_content()
                                     && uuid::Uuid::parse_str(&message.message_id).is_ok()
                                     && message.body.len() <= MAX_TEXT
                                     && message.sender_device_id == device_id
@@ -4896,32 +4930,72 @@ impl Client {
     ) -> Result<HistoryWindow> {
         ensure!((1..=300).contains(&limit), "History limit must be 1 to 300");
         let server = &self.durable.server_id;
-        let (mut rows, has_newer): (Vec<(String, i64)>, bool) = if let Some(end) = end {
-            let sequence: i64 = sqlx::query_scalar(
+        let hidden = self.hidden_actions(server, route);
+        let sequence: Option<i64> = if let Some(anchor) = end {
+            ensure!(
+                !hidden.is_some_and(|set| set.contains(anchor)),
+                "Invalid message anchor"
+            );
+            Some(sqlx::query_scalar(
                 "SELECT sequence FROM message_cache WHERE server_id=?1 AND route_id=?2 AND message_id=?3",
-            ).bind(server).bind(route).bind(end).fetch_optional(self.store.pool()).await?
-                .context("History anchor is unavailable in this conversation")?;
-            let rows = sqlx::query_as(
-                "SELECT message_id,sequence FROM message_cache WHERE server_id=?1 AND route_id=?2 AND (sequence=0,sequence,message_id)<=(?3=0,?3,?4) ORDER BY (sequence=0) DESC,sequence DESC,message_id DESC LIMIT ?5",
-            ).bind(server).bind(route).bind(sequence).bind(end).bind(limit + 1)
-                .fetch_all(self.store.pool()).await?;
-            let newer = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM message_cache WHERE server_id=?1 AND route_id=?2 AND (sequence=0,sequence,message_id)>(?3=0,?3,?4))",
-            ).bind(server).bind(route).bind(sequence).bind(end)
-                .fetch_one(self.store.pool()).await?;
-            (rows, newer)
+            ).bind(server).bind(route).bind(anchor).fetch_optional(self.store.pool()).await?
+                .context("History anchor is unavailable in this conversation")?)
         } else {
-            (sqlx::query_as(
-                "SELECT message_id,sequence FROM message_cache WHERE server_id=?1 AND route_id=?2 ORDER BY (sequence=0) DESC,sequence DESC,message_id DESC LIMIT ?3",
-            ).bind(server).bind(route).bind(limit + 1).fetch_all(self.store.pool()).await?, false)
+            None
         };
+        // Stream identifiers only, stopping after enough visible messages.
+        // No plaintext action type or target column is needed in SQLite.
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        let mut has_newer = false;
+        {
+            let mut ids = sqlx::query_as::<_, (String, i64)>(
+                "SELECT message_id,sequence FROM message_cache WHERE server_id=?1 AND route_id=?2
+                 AND (?3 IS NULL OR (sequence=0,sequence,message_id)<=(?3=0,?3,?4))
+                 ORDER BY (sequence=0) DESC,sequence DESC,message_id DESC",
+            )
+            .bind(server)
+            .bind(route)
+            .bind(sequence)
+            .bind(end)
+            .fetch(self.store.pool());
+            while let Some(row) = ids.next().await {
+                let row = row?;
+                if !hidden.is_some_and(|set| set.contains(&row.0)) {
+                    rows.push(row);
+                }
+                if rows.len() > limit as usize {
+                    break;
+                }
+            }
+        }
+        if let Some(sequence) = sequence {
+            let mut ids = sqlx::query_scalar::<_, String>(
+                "SELECT message_id FROM message_cache WHERE server_id=?1 AND route_id=?2
+                 AND (sequence=0,sequence,message_id)>(?3=0,?3,?4)",
+            )
+            .bind(server)
+            .bind(route)
+            .bind(sequence)
+            .bind(end)
+            .fetch(self.store.pool());
+            while let Some(id) = ids.next().await {
+                let id = id?;
+                if !hidden.is_some_and(|set| set.contains(&id)) {
+                    has_newer = true;
+                    break;
+                }
+            }
+        }
         let has_older = rows.len() > limit as usize;
         rows.truncate(limit as usize);
         rows.reverse();
         let mut messages = Vec::with_capacity(rows.len());
         let mut outgoing = BTreeMap::new();
+        let mut decorations = BTreeMap::new();
         for (id, sequence) in rows {
-            let message = self.cached_message_for_server(server, route, &id).await?;
+            let raw = self.cached_message_for_server(server, route, &id).await?;
+            let (message, meta) = self.present(server, route, raw).await?;
+            decorations.insert(id.clone(), meta);
             if message.sender_device_id == self.identity.authorization.value.device_id {
                 let state = if sequence > 0 {
                     OutgoingState::Accepted
@@ -4937,6 +5011,7 @@ impl Client {
             messages.push(message);
         }
         Ok(HistoryWindow {
+            decorations,
             messages,
             outgoing,
             has_older,
@@ -4952,8 +5027,13 @@ impl Client {
         .fetch_all(self.store.pool())
         .await?;
         let mut messages = Vec::new();
+        let hidden = self.hidden_actions(server, route);
         for id in ids {
-            messages.push(self.cached_message_for_server(server, route, &id).await?);
+            if hidden.is_some_and(|set| set.contains(&id)) {
+                continue;
+            }
+            let raw = self.cached_message_for_server(server, route, &id).await?;
+            messages.push(self.present(server, route, raw).await?.0);
         }
         Ok(messages)
     }

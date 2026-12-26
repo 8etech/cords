@@ -82,6 +82,12 @@ public:
     Q_INVOKABLE void acknowledgePublic(QString channel);
     Q_INVOKABLE void joinChannel(QString channel);
     Q_INVOKABLE void publishKeys();
+    Q_INVOKABLE void referenceMessage(QString channel, QString text, QString reply, QString mention);
+    Q_INVOKABLE void editMessage(QString channel, QString target, QString text);
+    Q_INVOKABLE void deleteMessage(QString channel, QString target);
+    Q_INVOKABLE void react(QString channel, QString target, QString emoji, bool active);
+    Q_INVOKABLE void pinMessage(QString channel, QString target, bool active);
+    Q_INVOKABLE void jumpMessage(QString channel, QString target);
     Q_INVOKABLE void sendMessage(QString channel, QString body);
     Q_INVOKABLE void sendWithAttachments(QString channel, QString body, QStringList objects);
     Q_INVOKABLE QString editComposerDraft(QString channel, QString body);
@@ -92,6 +98,7 @@ public:
     Q_INVOKABLE void cancelTransfer(quint32 id);
     Q_INVOKABLE bool pasteImage(QString channel);
     Q_INVOKABLE void openAttachment(QString channel, QString message, QString object);
+    Q_INVOKABLE void previewLink(QString route, QString message, QString url);
     Q_INVOKABLE void saveAttachment(QString channel, QString message, QString object, QUrl destination);
     Q_INVOKABLE void synchronize();
     Q_INVOKABLE void loadDirectory(QString after = {});
@@ -142,6 +149,7 @@ public:
 signals:
     void stateChanged();
     void busyChanged();
+    void linkReady(QString url, QString title);
     void previewReady(QString image, QString text);
     void notificationApproved(QString id, QString title, QString body);
     void notificationsRequested();

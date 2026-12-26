@@ -118,6 +118,8 @@ struct ServerSettings {
     tls: tls::Settings,
     #[serde(default)]
     join_policy: cords_server_core::messaging::JoinPolicy,
+    #[serde(default)]
+    message_actions: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -329,10 +331,11 @@ async fn main() -> Result<()> {
             }
 
             let metadata = identity
-                .signed_metadata_with_transfers(
+                .signed_metadata_with_capabilities(
                     &settings.server.name,
                     settings.server.join_policy.as_str(),
                     true,
+                    settings.server.message_actions,
                 )
                 .context("failed to sign server metadata")?;
             let now = std::time::SystemTime::now()

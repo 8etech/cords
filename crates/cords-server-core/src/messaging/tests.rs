@@ -639,10 +639,11 @@ async fn https_fixture_der_with_chunk_fault(
     let origin = format!("https://localhost:{}", listener.local_addr()?.port());
     let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
     let mut app = crate::router(
-        crate::AppState::new(service.0.identity.signed_metadata_with_transfers(
+        crate::AppState::new(service.0.identity.signed_metadata_with_capabilities(
             "TLS acceptance",
             "moderator_approval",
             service.0.attachment_blobs.is_some(),
+            true,
         )?)
         .with_identity(service.0.identity.clone())
         .with_store(service.0.store.clone()),

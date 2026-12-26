@@ -86,6 +86,7 @@ pub mod ffi {
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct MessageRow {
+        link: String,
         id: String,
         account: String,
         author: String,
@@ -93,9 +94,25 @@ pub mod ffi {
         timestamp: u64,
         transmission: String,
         attachments: Vec<AttachmentRow>,
+        edited: bool,
+        deleted: bool,
+        pinned: bool,
+        actionable: bool,
+        reply: String,
+        mention: String,
+        mention_name: String,
+        reactions: Vec<ReactionRow>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ReactionRow {
+        emoji: String,
+        count: u32,
+        mine: bool,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct AttachmentRow {
+        size: u64,
+        media: String,
         id: String,
         name: String,
     }
@@ -301,6 +318,7 @@ pub mod ffi {
     }
     #[derive(Default)]
     struct FilePreview {
+        remote_url: String,
         account: String,
         server: String,
         route: String,
@@ -313,6 +331,7 @@ pub mod ffi {
     struct Snapshot {
         completed: u64,
         recorded_submission: u64,
+        recorded_interaction: u64,
         recorded_attachment_submission: u64,
         unlocked: bool,
         legacy: bool,
@@ -365,6 +384,9 @@ pub mod ffi {
         composer_text: String,
         composer_revision: String,
         supports_attachments: bool,
+        supports_interactions: bool,
+        pinned_ids: Vec<String>,
+        history_anchor: String,
         transfer_id: u32,
         transfer_route: String,
         transfer_server: String,
@@ -492,6 +514,30 @@ pub mod ffi {
         fn acknowledge_public(self: &Desktop, channel: String) -> Result<()>;
         fn join_channel(self: &Desktop, channel: String) -> Result<()>;
         fn publish_keys(self: &Desktop) -> Result<()>;
+        fn reference_message(
+            self: &Desktop,
+            channel: String,
+            text: String,
+            reply: String,
+            mention: String,
+        ) -> Result<()>;
+        fn edit_message(
+            self: &Desktop,
+            channel: String,
+            target: String,
+            text: String,
+        ) -> Result<()>;
+        fn delete_message(self: &Desktop, channel: String, target: String) -> Result<()>;
+        fn react(
+            self: &Desktop,
+            channel: String,
+            target: String,
+            emoji: String,
+            active: bool,
+        ) -> Result<()>;
+        fn pin_message(self: &Desktop, channel: String, target: String, active: bool)
+        -> Result<()>;
+        fn jump_message(self: &Desktop, channel: String, target: String) -> Result<()>;
         fn send_message(self: &Desktop, channel: String, body: String) -> Result<()>;
         fn edit_composer_draft(
             self: &Desktop,
@@ -521,6 +567,7 @@ pub mod ffi {
         fn stage_attachments(self: &Desktop, channel: String, paths: Vec<String>) -> Result<()>;
         fn remove_attachment(self: &Desktop, channel: String, object: String) -> Result<()>;
         fn cancel_transfer(self: &Desktop, id: u32);
+        fn preview_link(self: &Desktop, route: String, message: String, url: String) -> Result<()>;
         fn save_attachment(
             self: &Desktop,
             channel: String,
@@ -1176,6 +1223,71 @@ impl Desktop {
         self.submit(Command::Publish)
     }
     /// # Errors
+    /// Rejects unavailable or stale worker submissions.
+    pub fn reference_message(
+        &self,
+        channel: String,
+        text: String,
+        reply: String,
+        mention: String,
+    ) -> Result<()> {
+        self.submit(Command::Interact(
+            channel,
+            cords_client_core::client::interactions::Action::Post {
+                text,
+                reply: (!reply.is_empty()).then_some(reply),
+                mention: (!mention.is_empty()).then_some(mention),
+            },
+        ))
+    }
+    /// # Errors
+    /// Rejects unavailable or stale worker submissions.
+    pub fn edit_message(&self, channel: String, target: String, text: String) -> Result<()> {
+        self.submit(Command::Interact(
+            channel,
+            cords_client_core::client::interactions::Action::Edit { target, text },
+        ))
+    }
+    /// # Errors
+    /// Rejects unavailable or stale worker submissions.
+    pub fn delete_message(&self, channel: String, target: String) -> Result<()> {
+        self.submit(Command::Interact(
+            channel,
+            cords_client_core::client::interactions::Action::Delete { target },
+        ))
+    }
+    /// # Errors
+    /// Rejects unavailable or stale worker submissions.
+    pub fn react(
+        &self,
+        channel: String,
+        target: String,
+        emoji: String,
+        active: bool,
+    ) -> Result<()> {
+        self.submit(Command::Interact(
+            channel,
+            cords_client_core::client::interactions::Action::Reaction {
+                target,
+                emoji,
+                active,
+            },
+        ))
+    }
+    /// # Errors
+    /// Rejects unavailable or stale worker submissions.
+    pub fn pin_message(&self, channel: String, target: String, active: bool) -> Result<()> {
+        self.submit(Command::Interact(
+            channel,
+            cords_client_core::client::interactions::Action::Pin { target, active },
+        ))
+    }
+    /// # Errors
+    /// Rejects unavailable or stale worker submissions.
+    pub fn jump_message(&self, channel: String, target: String) -> Result<()> {
+        self.submit(Command::Jump(channel, target))
+    }
+    /// # Errors
     /// Returns a worker submission or input validation error.
     pub fn send_message(&self, channel: String, body: String) -> Result<()> {
         self.send_with_attachments(channel, body, Vec::new())
@@ -1313,6 +1425,10 @@ impl Desktop {
     }
     /// # Errors
     /// Returns an error if the worker cannot accept the operation.
+    pub fn preview_link(&self, route: String, message: String, url: String) -> Result<()> {
+        self.submit(Command::PreviewLink(route, message, url))
+    }
+
     pub fn save_attachment(
         &self,
         channel: String,
