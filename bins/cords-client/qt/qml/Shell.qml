@@ -954,32 +954,32 @@ Item {
                                 objectName: "messageContextMenu"
                                 CordsMenuItem {
                                     text: "Preview link…"
-                                    visible: !!message.row.link && !!message.row.actionable
+                                    available: !!message.row.link && !!message.row.actionable
                                     onTriggered: interaction.begin("Preview link", message.row)
                                 }
                                 CordsMenuItem {
                                     text: "Reply…"
-                                    visible: message.canAct
+                                    available: message.canAct
                                     onTriggered: interaction.begin("Reply", message.row)
                                 }
                                 CordsMenuItem {
                                     text: "React…"
-                                    visible: message.canAct
+                                    available: message.canAct
                                     onTriggered: interaction.begin("React", message.row)
                                 }
                                 CordsMenuItem {
                                     text: message.row.pinned ? "Unpin" : "Pin for channel"
-                                    visible: message.canAct
+                                    available: message.canAct
                                     onTriggered: shell.desktop.pinMessage(shell.route, message.row.id, !message.row.pinned)
                                 }
                                 CordsMenuItem {
                                     text: "Edit…"
-                                    visible: message.canAct && message.ownMessage
+                                    available: message.canAct && message.ownMessage
                                     onTriggered: interaction.begin("Edit", message.row)
                                 }
                                 CordsMenuItem {
                                     text: "Delete…"
-                                    visible: message.canAct && message.ownMessage
+                                    available: message.canAct && message.ownMessage
                                     onTriggered: interaction.begin("Delete", message.row)
                                 }
                                 CordsMenuItem {

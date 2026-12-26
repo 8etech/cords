@@ -16,6 +16,7 @@ TestCase {
     Cords.CordsMenu {
         id: menu
         property int selections: 0
+        Cords.CordsMenuItem { id: unavailable; text: "Owner action"; available: false }
         Cords.CordsMenuItem { text: "Copy identity"; onTriggered: menu.selections++ }
     }
     function test_keyboard_and_disabled_action() {
@@ -62,6 +63,8 @@ TestCase {
         field.errorText = ""
     }
     function test_context_menu_keyboard_and_escape() {
+        compare(unavailable.height, 0)
+        verify(!unavailable.enabled)
         menu.popup(30, 30)
         tryCompare(menu, "opened", true)
         keyClick(Qt.Key_Down)
