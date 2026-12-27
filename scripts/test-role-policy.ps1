@@ -65,6 +65,16 @@ try {
     $env:CORDS_TEST_DATABASE_URL = 'postgres://cords:' + $fixturePassword + "@127.0.0.1:$ForwardPort/cords?sslmode=disable"
     Push-Location (Split-Path $PSScriptRoot -Parent)
     try {
+        # Keep manual desktop sessions and the recovery child out of batch runs.
+        $manualFixtures = @(
+            '--skip', 'desktop_role_acceptance_fixture',
+            '--skip', 'desktop_admission_acceptance_fixture',
+            '--skip', 'packaged_admin_fixture',
+            '--skip', 'packaged_policy_fixture',
+            '--skip', 'native_role_management_fixture',
+            '--skip', 'role_recovery_process_fixture',
+            '--skip', 'packaged_website_once'
+        )
         if ($DesktopFixtureDirectory) {
             $fixtureTest = if ($AdmissionFixture) { 'desktop_admission_acceptance_fixture' } else { 'desktop_role_acceptance_fixture' }
             $env:CORDS_ROLE_DESKTOP_SEED_AUDIT = if ($SeedAudit) { '1' } else { $null }
@@ -77,9 +87,9 @@ try {
                 cargo test --release -p cords-server-core --locked $fixtureTest -- --ignored --nocapture
             }
         } elseif ($TestFilter) {
-            cargo test --release -p cords-server-core --locked $TestFilter -- --include-ignored --skip desktop_role_acceptance_fixture --skip desktop_admission_acceptance_fixture
+            cargo test --release -p cords-server-core --locked $TestFilter -- --include-ignored @manualFixtures
         } else {
-            cargo test --release -p cords-server-core --locked -- --include-ignored --skip desktop_role_acceptance_fixture --skip desktop_admission_acceptance_fixture
+            cargo test --release -p cords-server-core --locked -- --include-ignored @manualFixtures
         }
         $fixtureExit = $LASTEXITCODE
     } finally { Pop-Location }

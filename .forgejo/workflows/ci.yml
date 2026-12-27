@@ -59,7 +59,16 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --all-features -- -D warnings
           cargo test --workspace --all-features
-          cargo test -p cords-server-core -- --ignored --test-threads=1
+          # Desktop fixtures need an operator. The recovery subprocess is
+          # invoked by its parent test. External website consent is never implicit.
+          cargo test -p cords-server-core -- --ignored --test-threads=1 \
+            --skip desktop_role_acceptance_fixture \
+            --skip desktop_admission_acceptance_fixture \
+            --skip packaged_admin_fixture \
+            --skip packaged_policy_fixture \
+            --skip native_role_management_fixture \
+            --skip role_recovery_process_fixture \
+            --skip packaged_website_once
           cargo deny check
 
   containers:

@@ -5,6 +5,9 @@ use cords_client_core::accounts::AccountRegistry;
 use cords_protocol::roles::ADMIN_ROLE;
 use std::path::PathBuf;
 
+#[path = "website.rs"]
+mod website;
+
 #[tokio::test]
 #[ignore = "manual packaged owner and administrator desktops; new private directory required"]
 async fn packaged_admin_fixture() -> Result<()> {
