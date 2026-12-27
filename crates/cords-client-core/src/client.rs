@@ -5003,23 +5003,48 @@ impl Client {
         let mut messages = Vec::with_capacity(rows.len());
         let mut outgoing = BTreeMap::new();
         let mut decorations = BTreeMap::new();
-        for (id, sequence) in rows {
-            let raw = self.cached_message_for_server(server, route, &id).await?;
-            let (message, meta) = self.present(server, route, raw).await?;
-            decorations.insert(id.clone(), meta);
-            if message.sender_device_id == self.identity.authorization.value.device_id {
-                let state = if sequence > 0 {
-                    OutgoingState::Accepted
-                } else {
-                    self.durable
-                        .outgoing
-                        .get(&self.outgoing_key(route, &id))
-                        .copied()
-                        .unwrap_or(OutgoingState::Uncertain)
-                };
-                outgoing.insert(id, state);
+        // Read only the selected identifiers, in bounded batches. The IN
+        // query does not define display order. Bind every ciphertext to its
+        // original cache context before applying edits or other decorations.
+        for batch in rows.chunks(32) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT message_id,sealed FROM message_cache WHERE server_id=",
+            );
+            query
+                .push_bind(server)
+                .push(" AND route_id=")
+                .push_bind(route)
+                .push(" AND message_id IN (");
+            let mut list = query.separated(",");
+            for (id, _) in batch {
+                list.push_bind(id);
             }
-            messages.push(message);
+            query.push(")");
+            let mut sealed: BTreeMap<String, Vec<u8>> = query
+                .build_query_as()
+                .fetch_all(self.store.pool())
+                .await?
+                .into_iter()
+                .collect();
+            for (id, sequence) in batch {
+                let ciphertext = sealed.remove(id).context("Missing cached message")?;
+                let raw = self.open_cached_message(server, route, id, &ciphertext)?;
+                let (message, meta) = self.present(server, route, raw).await?;
+                decorations.insert(id.clone(), meta);
+                if message.sender_device_id == self.identity.authorization.value.device_id {
+                    let state = if *sequence > 0 {
+                        OutgoingState::Accepted
+                    } else {
+                        self.durable
+                            .outgoing
+                            .get(&self.outgoing_key(route, id))
+                            .copied()
+                            .unwrap_or(OutgoingState::Uncertain)
+                    };
+                    outgoing.insert(id.clone(), state);
+                }
+                messages.push(message);
+            }
         }
         Ok(HistoryWindow {
             decorations,
@@ -5206,7 +5231,8 @@ mod tests {
     }
     const PASS: &[u8] = b"independent test installation passphrase";
     #[tokio::test]
-    async fn definite_roster_conflict_does_not_block_corrected_requests_after_restart() -> Result<()> {
+    async fn definite_roster_conflict_does_not_block_corrected_requests_after_restart() -> Result<()>
+    {
         use cords_protocol::messaging::Membership;
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
@@ -5301,7 +5327,8 @@ mod tests {
         );
         server.await??;
         client.shutdown().await;
-        let mut reopened = Client::open_existing(directory.path(), &migrations(), PASS, None).await?;
+        let mut reopened =
+            Client::open_existing(directory.path(), &migrations(), PASS, None).await?;
         assert!(reopened.durable.pending.is_none());
         assert!(reopened.flush().await?.is_null());
         Ok(())
@@ -5462,7 +5489,25 @@ mod tests {
             .await?;
         client.select_server("server-a").await?;
         client.shutdown().await;
+        let opened = std::time::Instant::now();
         let client = Client::open_existing(temp.path(), &migrations(), PASS, None).await?;
+        if std::env::var_os("CORDS_MEASURE_HISTORY").is_some() {
+            println!("vault reopen={:?}", opened.elapsed());
+            for size in [100, 300] {
+                let mut samples = Vec::new();
+                for _ in 0..21 {
+                    let start = std::time::Instant::now();
+                    let window = client.history_window("history", None, size).await?;
+                    samples.push(start.elapsed());
+                    assert_eq!(window.messages.len(), size as usize);
+                }
+                samples.sort_unstable();
+                println!(
+                    "history rows={size} median={:?} p95={:?}",
+                    samples[10], samples[19]
+                );
+            }
+        }
         let plan: Vec<String> = sqlx::query(
             "EXPLAIN QUERY PLAN SELECT message_id,sequence FROM message_cache
              WHERE server_id=?1 AND route_id=?2
@@ -5478,7 +5523,10 @@ mod tests {
         .iter()
         .map(|row| sqlx::Row::get(row, "detail"))
         .collect();
-        assert!(plan.iter().any(|line| line.contains("message_cache_display_order")));
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("message_cache_display_order"))
+        );
         assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")));
         let latest = client.history_window("history", None, 100).await?;
         assert_eq!(latest.messages.len(), 100);
@@ -5508,6 +5556,11 @@ mod tests {
         }
         assert!(client.history_window("history", None, 0).await.is_err());
         assert!(client.history_window("history", None, 301).await.is_err());
+        // The next batch must authenticate the selected row, even when
+        // the substituted ciphertext belongs to the same server and route.
+        sqlx::query("UPDATE message_cache SET sealed=(SELECT sealed FROM message_cache WHERE server_id='server-a' AND route_id='history' AND message_id='m0800') WHERE server_id='server-a' AND route_id='history' AND message_id='m0850'")
+            .execute(client.store.pool()).await?;
+        assert!(client.history_window("history", None, 300).await.is_err());
         sqlx::query("UPDATE message_cache SET sealed=zeroblob(64) WHERE server_id='server-a' AND route_id='history' AND message_id='m0000'")
             .execute(client.store.pool()).await?;
         assert_eq!(

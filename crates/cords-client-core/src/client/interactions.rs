@@ -273,6 +273,50 @@ impl Client {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "manual release projection scaling probe"]
+    fn projection_scaling() -> Result<()> {
+        let mut projection = Timeline::default();
+        let key = protection::random_key();
+        for i in 1_u64..=100_000 {
+            projection
+                .hidden
+                .insert(uuid::Uuid::from_u128(i.into()).to_string());
+            // Ten operations per target. Keep the latest pin and reaction.
+            let target = uuid::Uuid::from_u128(1_000_000 + u128::from((i - 1) / 10)).to_string();
+            let changes = projection.changes.entry(target).or_default();
+            changes.pin = Some((i, true));
+            changes
+                .reactions
+                .entry("ok".into())
+                .or_default()
+                .insert("synthetic actor".into(), (i, true));
+            if matches!(i, 1000 | 10_000 | 100_000) {
+                let mut times = Vec::new();
+                let mut bytes = 0;
+                for _ in 0..7 {
+                    let start = std::time::Instant::now();
+                    let sealed =
+                        protection::seal(&key, b"probe", &serde_json::to_vec(&projection)?)?;
+                    bytes = sealed.len();
+                    let saved = start.elapsed();
+                    let loaded: Timeline =
+                        serde_json::from_slice(&protection::open(&key, b"probe", &sealed)?)?;
+                    times.push((saved, start.elapsed() - saved));
+                    assert_eq!(loaded.hidden.len(), projection.hidden.len());
+                }
+                times.sort_unstable();
+                let save = times[3].0;
+                times.sort_unstable_by_key(|t| t.1);
+                println!(
+                    "actions={i} sealed={bytes} save={save:?} restore={:?}",
+                    times[3].1
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn author_and_sequence_bound_mutations() {
         let mut c = Changes::default();
         let edit = Action::Edit {
