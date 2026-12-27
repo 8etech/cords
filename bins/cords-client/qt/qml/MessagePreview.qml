@@ -22,7 +22,7 @@ Rectangle {
     property bool stopped: false
     readonly property bool wantsPreview: !stopped && (!large || requested)
     readonly property bool external: website.length > 0
-    readonly property bool permitted: inView && !!desktop.state.unlocked && route === desktop.state.route
+    readonly property bool permitted: inView && !!desktop.state.unlocked && desktop.state.previewsAllowed !== false && route === desktop.state.route
         && (!external || !!desktop.state.preferences?.linkPreviews)
     readonly property string identity: JSON.stringify([desktop.state.account, desktop.state.server, route, messageId, objectId, website, permitted])
     property bool submitted: false

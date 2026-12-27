@@ -151,11 +151,24 @@ pub(super) enum Prepared {
     Attachment(Box<PreparedAttachmentDownload>),
     Website(String),
 }
+// A displayed object must disappear on a policy update even when its
+// message body and route ID are unchanged. Legacy servers still enforce
+// retrieval on every chunk when a local permission snapshot is absent.
+pub(super) fn previews_allowed(view: &ffi::Snapshot) -> bool {
+    view.unlocked
+        && !view.burned
+        && !view.revoked
+        && view.channels.iter().any(|channel| {
+            channel.id == view.route
+                && (channel.mode == "public" || channel.joined)
+                && (!channel.permissions_known
+                    || (channel.can_view_channel && channel.can_read_messages))
+        })
+}
+
 impl Request {
     fn row<'a>(&self, view: &'a ffi::Snapshot) -> Option<&'a ffi::MessageRow> {
-        if !view.unlocked
-            || view.burned
-            || view.revoked
+        if !previews_allowed(view)
             || view.account != self.scope.account
             || view.server != self.scope.server
             || view.route != self.scope.route
@@ -228,6 +241,15 @@ mod tests {
         view.account = "owner".into();
         view.server = "fixture".into();
         view.route = "public".into();
+        view.channels.push(ffi::ChannelRow {
+            id: view.route.clone(),
+            mode: "encrypted".into(),
+            joined: true,
+            permissions_known: true,
+            can_view_channel: true,
+            can_read_messages: true,
+            ..Default::default()
+        });
         let req = Request {
             scope: Scope {
                 account: view.account.clone(),
@@ -251,6 +273,17 @@ mod tests {
         view.preferences.link_previews = true;
         assert!(req.row(&view).is_some());
         let e = Exchange::default();
+        e.slot().request = Some(req.clone());
+        view.channels[0].can_read_messages = false;
+        e.revalidate(&view);
+        assert!(!e.current(2));
+        view.channels[0].can_read_messages = true;
+        view.channels[0].joined = false;
+        assert!(req.row(&view).is_none());
+        view.channels[0].joined = true;
+        view.revoked = true;
+        assert!(req.row(&view).is_none());
+        view.revoked = false;
         e.slot().request = Some(req.clone());
         view.preferences.link_previews = false;
         e.revalidate(&view);

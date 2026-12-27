@@ -9,6 +9,7 @@ mod live;
 mod media;
 mod preview;
 mod inline;
+use inline::previews_allowed;
 mod runtime;
 mod startup;
 use anyhow::{Context as _, Result};
@@ -67,7 +68,7 @@ pub mod ffi {
         error: String,
         unread: bool,
     }
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct ChannelRow {
         id: String,
         name: String,
@@ -568,6 +569,7 @@ pub mod ffi {
         fn paste_png(self: &Desktop, channel: String, bytes: &[u8]) -> Result<()>;
         fn open_attachment(self: &Desktop, channel: String, message: String, object: String) -> Result<()>;
         fn request_inline(self: &Desktop, ticket: u64, route: String, message: String, object: String, link: String, expanded: bool) -> bool;
+        fn previews_allowed(view: &Snapshot) -> bool;
         fn inline_percent(self: &Desktop) -> u8;
         fn cancel_inline(self: &Desktop);
         fn inline_active(self: &Desktop) -> bool;

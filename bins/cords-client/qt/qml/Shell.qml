@@ -150,7 +150,7 @@ Item {
     Connections {
         target: shell.desktop
         function onPreviewReady(image, text) {
-            if (!shell.desktop.state.unlocked || !shell.route || shell.settingsOpen)
+            if (!shell.desktop.state.unlocked || shell.desktop.state.previewsAllowed === false || !shell.route || shell.settingsOpen)
                 return;
             fileViewer.contextScope = shell.draftScope;
             fileImage.source = image;
@@ -166,7 +166,7 @@ Item {
             } else if (!shell.desktop.state.historyAnchor) {
                 messages.focusedAnchor = "";
             }
-            if (fileViewer.contextScope && (!shell.desktop.state.unlocked || fileViewer.contextScope !== shell.draftScope)) {
+            if (fileViewer.contextScope && (!shell.desktop.state.unlocked || shell.desktop.state.previewsAllowed === false || fileViewer.contextScope !== shell.draftScope)) {
                 fileViewer.clearPreview();
                 fileViewer.close();
             }

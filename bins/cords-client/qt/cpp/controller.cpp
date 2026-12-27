@@ -65,8 +65,9 @@ void Controller::apply(const cords::Snapshot &s) {
     if (!s.unlocked) m_locking = false;
     const bool changed = !s.unlocked || m_state["account"].toString() != qs(s.account) ||
         m_state["server"].toString() != qs(s.server) || m_state["route"].toString() != qs(s.route);
-    if (changed || !s.preferences.link_previews) m_titles.clear();
-    if (changed || (!s.preferences.link_previews && !m_inlineUrl.isEmpty())) releaseInline(m_inlineTarget);
+    const bool previewsAllowed = cords::previews_allowed(s);
+    if (changed || !previewsAllowed || !s.preferences.link_previews) m_titles.clear();
+    if (changed || !previewsAllowed || (!s.preferences.link_previews && !m_inlineUrl.isEmpty())) releaseInline(m_inlineTarget);
     m_accounts.replace(rows(s.accounts, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"avatar", qs(r.avatar)}, {"shape", qs(r.shape)}, {"xMilli", r.x_milli}, {"yMilli", r.y_milli}, {"zoomMilli", r.zoom_milli}}; }));
     m_servers.replace(rows(s.servers, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", r.name.empty() ? qs(r.origin) : qs(r.name)}, {"origin", qs(r.origin)}, {"image", qs(r.image)}, {"shape", qs(r.shape)}, {"state", qs(r.state)}, {"selected", r.selected}, {"archived", r.archived}, {"connected", r.connected}, {"error", qs(r.error)}, {"unread", r.unread}}; }));
     m_channels.replace(rows(s.channels, [](const auto &r) -> QVariantMap {
@@ -133,7 +134,7 @@ void Controller::apply(const cords::Snapshot &s) {
                 {"certificate", qs(r.certificate)}};
         }))},
         {"canCreate", s.can_create}, {"canApprove", s.can_approve}, {"requestsLoaded", s.requests_loaded}, {"canRoles", s.can_roles}, {"canCreateRoles", s.can_create_roles}, {"canAssign", s.can_assign},
-        {"canAudit", s.can_audit}, {"revoked", s.revoked}, {"burned", s.burned}, {"revision", QVariant::fromValue(s.revision)},
+        {"previewsAllowed", previewsAllowed}, {"canAudit", s.can_audit}, {"revoked", s.revoked}, {"burned", s.burned}, {"revision", QVariant::fromValue(s.revision)},
         {"rolesActive", s.roles_active}, {"directoryAfter", qs(s.directory_after)}, {"auditAfter", QVariant::fromValue(s.audit_after)},
         {"serverIconDraft", QVariantMap{{"id", qs(s.server_icon_draft.id)}, {"image", qs(s.server_icon_draft.image)}, {"width", s.server_icon_draft.width}, {"height", s.server_icon_draft.height}}},
         {"avatarDraft", QVariantMap{{"id", qs(s.avatar_draft.id)}, {"image", qs(s.avatar_draft.image)}, {"width", s.avatar_draft.width}, {"height", s.avatar_draft.height}}},
@@ -470,7 +471,7 @@ void Controller::openAttachment(QString channel, QString message, QString object
     submit([&] { m_desktop->open_attachment(rs(channel), rs(message), rs(object)); });
 }
 bool Controller::requestInline(InlineMedia *target, QString route, QString message, QString object, QString url, bool expanded) {
-    if (!target || m_locking || !m_state["unlocked"].toBool() || !m_state["connected"].toBool() ||
+    if (!target || m_locking || !m_state.value("previewsAllowed", true).toBool() || !m_state["unlocked"].toBool() || !m_state["connected"].toBool() ||
         route != m_state["route"].toString() || m_busy || m_state["transferId"].toULongLong()) return false;
     if (!url.isEmpty()) {
         if (!m_state["preferences"].toMap()["linkPreviews"].toBool()) return false;

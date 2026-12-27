@@ -582,6 +582,12 @@ private slots:
         QVERIFY(label);
         QCOMPARE(label->property("text").toString(), controller.m_titles[url]);
         QCOMPARE(label->property("textFormat").toInt(), int(Qt::PlainText));
+        controller.m_state["previewsAllowed"] = false;
+        emit controller.stateChanged();
+        QVERIFY(!surface->loaded() && !card->property("permitted").toBool());
+        controller.m_state["previewsAllowed"] = true;
+        emit controller.stateChanged();
+        QTRY_VERIFY(surface->loaded());
         controller.m_state["preferences"] = QVariantMap{{"linkPreviews", false}};
         emit controller.stateChanged();
         QVERIFY(!surface->loaded() && surface->title().isEmpty());
