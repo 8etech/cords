@@ -20,6 +20,15 @@ bool InlineMedia::playing() const {
     return m_playback && m_playback->player.playbackState() == QMediaPlayer::PlayingState;
 }
 bool InlineMedia::muted() const { return !m_playback || m_playback->audio.isMuted(); }
+qint64 InlineMedia::position() const { return m_playback ? m_playback->player.position() : 0; }
+qint64 InlineMedia::duration() const { return m_playback ? m_playback->player.duration() : 0; }
+bool InlineMedia::seekable() const {
+    return m_playback && m_playback->player.isSeekable() && duration() > 0;
+}
+void InlineMedia::seek(qint64 milliseconds) {
+    if (isVisible() && !m_failed && seekable())
+        m_playback->player.setPosition(qBound(qint64(0), milliseconds, duration()));
+}
 void InlineMedia::paint(QPainter *painter) {
     if (m_frame.isNull()) return;
     const auto size = QSizeF(m_frame.size()).scaled(boundingRect().size(), Qt::KeepAspectRatio);
@@ -30,6 +39,7 @@ void InlineMedia::paint(QPainter *painter) {
 }
 void InlineMedia::reset() {
     m_playback.reset();
+    emit timelineChanged();
     m_frame = {};
     m_bytes.clear();
     m_title.clear();
@@ -65,6 +75,9 @@ void InlineMedia::toggle() {
         auto &player = playback->player;
         player.setVideoSink(&playback->sink);
         player.setAudioOutput(&playback->audio);
+        connect(&player, &QMediaPlayer::positionChanged, this, &InlineMedia::timelineChanged);
+        connect(&player, &QMediaPlayer::durationChanged, this, &InlineMedia::timelineChanged);
+        connect(&player, &QMediaPlayer::seekableChanged, this, &InlineMedia::timelineChanged);
         connect(&player, &QMediaPlayer::playbackStateChanged, this, &InlineMedia::changed);
         connect(&player, &QMediaPlayer::errorOccurred, this, [this] {
             m_failed = true;

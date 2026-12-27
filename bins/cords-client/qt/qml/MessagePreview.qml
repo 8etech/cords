@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import Cords
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls.Basic
 
 Rectangle {
     id: card
@@ -29,6 +30,10 @@ Rectangle {
     // Keep only the measured size when releasing offscreen media.
     property real retainedHeight: 0
     implicitHeight: !external && !media.loaded && retainedHeight > 0 ? retainedHeight : panel.implicitHeight + 16
+    function timestamp(ms) {
+        const seconds = Math.floor(Math.max(ms, 0) / 1000);
+        return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    }
     function discard() {
         if (submitted && desktop) desktop.releaseInline(media);
         if (media.loaded && !media.failed && !external) retainedHeight = height;
@@ -106,11 +111,25 @@ Rectangle {
                 enabled: media.playing
                 onClicked: media.toggleMute()
             }
-            CordsLabel {
+            Slider {
+                id: timeline
                 Layout.fillWidth: true
-                text: card.fileName
-                maximumLineCount: 1
-                elide: Text.ElideMiddle
+                Layout.minimumWidth: 0
+                enabled: media.seekable
+                from: 0
+                to: Math.max(1, media.duration)
+                value: media.position
+                live: false
+                onMoved: if (!pressed) media.seek(value)
+                onPressedChanged: if (!pressed && enabled) media.seek(position * to)
+                Accessible.name: "Video position"
+                palette.highlight: Theme.accent
+            }
+            CordsLabel {
+                visible: panel.width > 310
+                font.pixelSize: Theme.captionSize
+                color: Theme.secondary
+                text: media.duration > 0 ? card.timestamp(timeline.position * timeline.to) + " / " + card.timestamp(media.duration) : "Ready"
             }
         }
     }

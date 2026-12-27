@@ -147,6 +147,10 @@ For Qt, WinGet supplies `miurahr.aqtinstall`; the approved setup then downloads
 Qt 6.10.3 with the matching MSVC architecture and required archives into
 `$env:LOCALAPPDATA\Cords\Qt`. Subsequent builds detect that SDK automatically.
 If Qt is already installed elsewhere, use `-QtPrefix` to select it.
+Include the Qt Multimedia module (`qtmultimedia`) for inline video on all
+platforms. Older desktop SDKs may lack it. See the platform requirements
+for the matching aqt command. Check for the platform media plugin and its
+shared library dependencies when testing an installed package.
 
 Use `-NonInteractive` for automation: missing prerequisites then fail with the
 installation commands instead of prompting or installing. CI and redirected-input

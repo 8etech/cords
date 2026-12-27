@@ -14,6 +14,9 @@ class InlineMedia : public QQuickPaintedItem {
     Q_PROPERTY(bool playing READ playing NOTIFY changed)
     Q_PROPERTY(QString title READ title NOTIFY changed)
     Q_PROPERTY(bool failed READ failed NOTIFY changed)
+    Q_PROPERTY(qint64 position READ position NOTIFY timelineChanged)
+    Q_PROPERTY(qint64 duration READ duration NOTIFY timelineChanged)
+    Q_PROPERTY(bool seekable READ seekable NOTIFY timelineChanged)
     Q_PROPERTY(bool muted READ muted NOTIFY changed)
     Q_PROPERTY(qreal ratio READ ratio NOTIFY changed)
 public:
@@ -24,6 +27,10 @@ public:
     bool movie() const { return !m_bytes.isEmpty(); }
     bool playing() const;
     bool muted() const;
+    qint64 position() const;
+    qint64 duration() const;
+    bool seekable() const;
+    Q_INVOKABLE void seek(qint64 milliseconds);
     bool failed() const { return m_failed; }
     QString title() const { return m_title; }
     qreal ratio() const { return m_frame.isNull() ? 16.0 / 9 : qreal(m_frame.width()) / m_frame.height(); }
@@ -34,6 +41,7 @@ public:
     Q_INVOKABLE void reset();
 signals:
     void changed();
+    void timelineChanged();
 private:
     QImage m_frame;
     QByteArray m_bytes;

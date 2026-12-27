@@ -3,6 +3,7 @@
 #include "platformevents.h"
 #include "jxlimage.h"
 #include "inlinemedia.h"
+#include <algorithm>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QClipboard>
@@ -1091,6 +1092,30 @@ private slots:
         QVERIFY(video->muted());
         video->toggle();
         QTRY_VERIFY(!video->playing());
+        QTRY_VERIFY(video->seekable() && video->duration() >= 5000);
+        video->seek(3000);
+        QTRY_VERIFY(qAbs(video->position() - 3000) < 250);
+        QVERIFY(!video->playing() && video->muted());
+
+        // Render the actual message and link together. Simulate opt-in in
+        // presentation state only. The real vault stays opted out and the
+        // Rust worker must never contact a public site from this test.
+        owner.m_poll.stop();
+        auto preferences = owner.state()["preferences"].toMap();
+        preferences["linkPreviews"] = true;
+        owner.m_titles.insert("https://example.org", "Synthetic website title");
+        owner.m_state["preferences"] = preferences;
+        emit owner.stateChanged();
+        QTRY_COMPARE(visibleMedia(), 3);
+        QVERIFY(std::any_of(active.cbegin(), active.cend(), [](const auto &surface) {
+            return surface && surface->title() == "Synthetic website title";
+        }));
+        preferences["linkPreviews"] = false;
+        owner.m_state["preferences"] = preferences;
+        emit owner.stateChanged();
+        QTRY_COMPARE(visibleMedia(), 2);
+        QVERIFY(video && image && image->hasFrame() && video->movie());
+        owner.m_poll.start();
         owner.lockAccount();
         QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool(), 10000);
         QTRY_VERIFY(!video || !video->loaded());
