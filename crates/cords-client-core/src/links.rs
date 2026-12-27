@@ -87,28 +87,34 @@ fn title(bytes: &[u8]) -> Result<String> {
     Ok(text.to_owned())
 }
 
-pub async fn fetch(body: &str, approved: &str) -> Result<String> {
-    ensure!(candidate(body) == Some(approved), "Message link changed");
-    let url = parse(approved).context("Unsupported link")?;
+/// Only static explanations may cross the UI boundary. A network error
+/// can include the full URL or server-controlled text.
+pub async fn fetch(body: &str, approved: &str) -> Result<String, &'static str> {
+    if candidate(body) != Some(approved) {
+        return Err("Message link changed");
+    }
+    let url = parse(approved).ok_or("Unsupported link")?;
     tokio::time::timeout(DEADLINE, async {
-        let host = url.domain().context("Missing website name")?;
+        let host = url.domain().ok_or("Missing website name")?;
         // No DNS search suffixes or fallback to unchecked answers.
         let absolute = format!("{host}.");
         let mut selected = None;
         for addr in tokio::net::lookup_host((absolute.as_str(), 443))
             .await
-            .map_err(|_| anyhow::anyhow!("Website lookup failed"))?
+            .map_err(|_| "Website lookup failed")?
         {
             if let std::net::SocketAddr::V4(v4) = addr {
-                ensure!(permitted(*v4.ip()), "Non-public destination blocked");
+                if !permitted(*v4.ip()) {
+                    return Err("Non-public destination blocked");
+                }
                 selected.get_or_insert(addr);
             }
         }
-        let addr = selected.context("No public IPv4 address")?;
+        let addr = selected.ok_or("No public IPv4 address")?;
         request(Client::builder(), url, addr).await
     })
     .await
-    .context("Website preview timed out")?
+    .map_err(|_| "Website preview timed out")?
 }
 
 // Only fetch can supply a destination in production. The test supplies its own
@@ -117,8 +123,8 @@ async fn request(
     builder: reqwest::ClientBuilder,
     url: Url,
     addr: std::net::SocketAddr,
-) -> Result<String> {
-    let host = url.domain().context("Missing website name")?;
+) -> Result<String, &'static str> {
+    let host = url.domain().ok_or("Missing website name")?;
     let client = builder
         .no_gzip()
         .no_brotli()
@@ -130,44 +136,56 @@ async fn request(
         .redirect(reqwest::redirect::Policy::none())
         .resolve(host, addr)
         .build()
-        .map_err(|_| anyhow::anyhow!("Website preview unavailable"))?;
+        .map_err(|_| "Website preview unavailable")?;
     let mut response = client
         .get(url)
         .header(header::ACCEPT, "text/html")
+        .header(header::ACCEPT_ENCODING, "identity")
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("Website request failed"))?;
-    ensure!(
-        response.status() == reqwest::StatusCode::OK && response.remote_addr() == Some(addr),
-        "Only direct successful website responses are supported"
-    );
-    ensure!(
-        response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/html"))
-            && !response.headers().contains_key(header::CONTENT_ENCODING),
-        "Unsupported website response type"
-    );
-    ensure!(
-        response.content_length().is_none_or(|n| n <= LIMIT as u64),
-        "Page exceeds the preview size limit"
-    );
+        .map_err(|e| {
+            if e.is_timeout() {
+                "Website preview timed out"
+            } else if e.is_connect() {
+                "Secure connection failed"
+            } else {
+                "Website request failed"
+            }
+        })?;
+    if response.remote_addr() != Some(addr) {
+        return Err("Unexpected website address");
+    }
+    if response.status().is_redirection() {
+        return Err("Website redirects are blocked");
+    }
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("Website did not return a page");
+    }
+    if !response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/html"))
+        || response.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return Err("Unsupported website response type");
+    }
+    if response.content_length().is_some_and(|n| n > LIMIT as u64) {
+        return Err("Page exceeds the preview size limit");
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| anyhow::anyhow!("Website response interrupted"))?
+        .map_err(|_| "Website response interrupted")?
     {
-        ensure!(
-            chunk.len() <= LIMIT - bytes.len(),
-            "Page exceeds the preview size limit"
-        );
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err("Page exceeds the preview size limit");
+        }
         bytes.extend_from_slice(&chunk);
     }
-    title(&bytes)
+    title(&bytes).map_err(|_| "No supported title on this page")
 }
 
 #[cfg(test)]
@@ -233,7 +251,6 @@ mod tests {
             fetch("https://example.org", "https://example.com")
                 .await
                 .unwrap_err()
-                .to_string()
                 .contains("changed")
         );
     }
@@ -263,7 +280,15 @@ mod tests {
                 "200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<title>Local title</title><script>never()</script>",
                 "Local title",
             ),
-            ("302 Found\r\nLocation: /another\r\n\r\n", "Only direct"),
+            ("403 Forbidden\r\n\r\n", "did not return a page"),
+            (
+                "200 OK\r\nContent-Type: text/html\r\n\r\nnot a title",
+                "No supported title",
+            ),
+            (
+                "302 Found\r\nLocation: /another\r\n\r\n",
+                "redirects are blocked",
+            ),
             (
                 "200 OK\r\nContent-Type: image/png\r\n\r\n",
                 "Unsupported website",
@@ -285,6 +310,11 @@ mod tests {
                     );
                 }
                 assert!(headers.starts_with("GET /post HTTP/1.1"));
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains("accept-encoding: identity")
+                );
                 for forbidden in ["referer:", "cookie:", "authorization:"] {
                     assert!(!headers.to_ascii_lowercase().contains(forbidden));
                 }
@@ -304,7 +334,7 @@ mod tests {
             served?;
             match result {
                 Ok(title) => assert_eq!(title, expected),
-                Err(err) => assert!(err.to_string().contains(expected), "{err}"),
+                Err(err) => assert!(err.contains(expected), "{err}"),
             }
         }
         Ok(())

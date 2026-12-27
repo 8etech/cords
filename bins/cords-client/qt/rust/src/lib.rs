@@ -321,6 +321,7 @@ pub mod ffi {
     }
     #[derive(Default)]
     struct FilePreview {
+        website_failure: String,
         ticket: u64,
         video: Vec<u8>,
         audio_only: bool,

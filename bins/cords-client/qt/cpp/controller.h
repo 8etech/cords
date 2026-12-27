@@ -173,7 +173,8 @@ private:
     QPointer<InlineMedia> m_inlineTarget;
     quint64 m_inlineTicket = 0;
     QString m_inlineUrl;
-    QHash<QString, QString> m_titles;
+    struct WebsiteResult { QString title, failure; };
+    QHash<QString, WebsiteResult> m_titles;
     void pollInline();
     quint64 m_completed = 0;
 };

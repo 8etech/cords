@@ -476,7 +476,8 @@ bool Controller::requestInline(InlineMedia *target, QString route, QString messa
     if (!url.isEmpty()) {
         if (!m_state["preferences"].toMap()["linkPreviews"].toBool()) return false;
         if (m_titles.contains(url) || m_titles.size() >= 32) {
-            target->present({}, {}, m_titles.value(url));
+            const auto cached = m_titles.value(url, WebsiteResult{{}, QStringLiteral("Website preview limit reached")});
+            target->present({}, {}, cached.title, false, cached.failure);
             return true;
         }
     }
@@ -505,7 +506,7 @@ void Controller::pollInline() {
         QString title;
         if (!m_inlineUrl.isEmpty()) {
             title = qs(item.text);
-            m_titles.insert(m_inlineUrl, title);
+            m_titles.insert(m_inlineUrl, WebsiteResult{title, qs(item.website_failure)});
         } else if (!item.video.empty() && item.video.size() <= 100 * 1024 * 1024) {
             movie = std::move(item.video);
         } else if (item.width && item.height && item.width <= 1024 && item.height <= 1024 &&
@@ -515,7 +516,7 @@ void Controller::pollInline() {
         auto target = m_inlineTarget;
         m_inlineTarget.clear();
         m_inlineUrl.clear();
-        if (target) target->present(std::move(image), std::move(movie), std::move(title), item.audio_only);
+        if (target) target->present(std::move(image), std::move(movie), std::move(title), item.audio_only, qs(item.website_failure));
     }
     if (m_inlineTarget && !m_desktop->inline_active()) {
         auto target = m_inlineTarget;

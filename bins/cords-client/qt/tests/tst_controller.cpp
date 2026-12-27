@@ -564,7 +564,7 @@ private slots:
                               {"route", "channel"}, {"connected", true}};
         const QString url = "https://example.org";
         // A cache hit exercises the real rendering path without contacting a website.
-        controller.m_titles.insert(url, "<b>Unverified title</b>");
+        controller.m_titles.insert(url, Controller::WebsiteResult{"<b>Unverified title</b>", {}});
         QQmlEngine engine;
         QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/MessagePreview.qml"));
         QScopedPointer<QObject> card(component.createWithInitialProperties({
@@ -577,20 +577,23 @@ private slots:
         QVERIFY(!controller.requestInline(surface, "channel", "ref", {}, url, false));
         controller.m_state["preferences"] = QVariantMap{{"linkPreviews", true}};
         emit controller.stateChanged();
-        QTRY_COMPARE(surface->title(), controller.m_titles[url]);
+        QTRY_COMPARE(surface->title(), controller.m_titles[url].title);
         auto *label = card->findChild<QObject *>("previewCaption");
         QVERIFY(label);
-        QCOMPARE(label->property("text").toString(), controller.m_titles[url]);
+        QCOMPARE(label->property("text").toString(), controller.m_titles[url].title);
         QCOMPARE(label->property("textFormat").toInt(), int(Qt::PlainText));
         controller.m_state["previewsAllowed"] = false;
         emit controller.stateChanged();
         QVERIFY(!surface->loaded() && !card->property("permitted").toBool());
+        controller.m_titles[url] = {{}, "Website redirects are blocked"};
         controller.m_state["previewsAllowed"] = true;
         emit controller.stateChanged();
         QTRY_VERIFY(surface->loaded());
+        QVERIFY(surface->failed());
+        QCOMPARE(label->property("text").toString(), QStringLiteral("Website redirects are blocked"));
         controller.m_state["preferences"] = QVariantMap{{"linkPreviews", false}};
         emit controller.stateChanged();
-        QVERIFY(!surface->loaded() && surface->title().isEmpty());
+        QVERIFY(!surface->loaded() && surface->title().isEmpty() && surface->failureReason().isEmpty());
         QVERIFY(!card->property("permitted").toBool());
     }
 
@@ -1127,7 +1130,7 @@ private slots:
         owner.m_poll.stop();
         auto preferences = owner.state()["preferences"].toMap();
         preferences["linkPreviews"] = true;
-        owner.m_titles.insert("https://example.org", "Synthetic website title");
+        owner.m_titles.insert("https://example.org", Controller::WebsiteResult{"Synthetic website title", {}});
         owner.m_state["preferences"] = preferences;
         emit owner.stateChanged();
         QTRY_COMPARE(visibleMedia(), 3);

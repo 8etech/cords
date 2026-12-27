@@ -211,13 +211,18 @@ impl Request {
     }
     pub(super) async fn complete(self, prepared: Option<Prepared>) -> (Self, ffi::FilePreview) {
         let result = match prepared {
-            Some(Prepared::Website(body)) => cords_client_core::links::fetch(&body, &self.link)
-                .await
-                .ok()
-                .map(|text| ffi::FilePreview {
-                    text,
-                    ..Default::default()
-                }),
+            Some(Prepared::Website(body)) => Some(
+                match cords_client_core::links::fetch(&body, &self.link).await {
+                    Ok(text) => ffi::FilePreview {
+                        text,
+                        ..Default::default()
+                    },
+                    Err(reason) => ffi::FilePreview {
+                        website_failure: reason.into(),
+                        ..Default::default()
+                    },
+                },
+            ),
             Some(Prepared::Attachment(download)) => tokio::time::timeout(
                 std::time::Duration::from_secs(if self.expanded { 300 } else { 30 }),
                 preview::inline(*download, self.expanded, &self.percent),

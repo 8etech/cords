@@ -15,6 +15,7 @@ class InlineMedia : public QQuickPaintedItem {
     Q_PROPERTY(bool audioOnly READ audioOnly NOTIFY changed)
     Q_PROPERTY(int progress READ progress NOTIFY progressChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY changed)
+    Q_PROPERTY(QString failureReason READ failureReason NOTIFY changed)
     Q_PROPERTY(QString title READ title NOTIFY changed)
     Q_PROPERTY(bool failed READ failed NOTIFY changed)
     Q_PROPERTY(qint64 position READ position NOTIFY timelineChanged)
@@ -38,9 +39,10 @@ public:
     bool seekable() const;
     Q_INVOKABLE void seek(qint64 milliseconds);
     bool failed() const { return m_failed; }
+    QString failureReason() const { return m_failureReason; }
     QString title() const { return m_title; }
     qreal ratio() const { return m_frame.isNull() ? 16.0 / 9 : qreal(m_frame.width()) / m_frame.height(); }
-    void present(QImage image, rust::Vec<uint8_t> bytes, QString title, bool audio = false);
+    void present(QImage image, rust::Vec<uint8_t> bytes, QString title, bool audio = false, QString failureReason = {});
     void paint(QPainter *painter) override;
     Q_INVOKABLE void toggle();
     Q_INVOKABLE void toggleMute();
@@ -57,7 +59,7 @@ private:
     int m_progress = 0;
     bool m_audio = false;
     void dropPlayback();
-    QString m_title;
+    QString m_title, m_failureReason;
     bool m_loaded = false;
     bool m_failed = false;
     std::unique_ptr<MoviePlayback> m_playback;

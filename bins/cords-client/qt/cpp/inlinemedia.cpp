@@ -68,11 +68,12 @@ void InlineMedia::reset() {
     m_audio = false;
     setProgress(0);
     m_title.clear();
+    m_failureReason.clear();
     m_loaded = m_failed = false;
     update();
     emit changed();
 }
-void InlineMedia::present(QImage image, rust::Vec<uint8_t> bytes, QString title, bool audio) {
+void InlineMedia::present(QImage image, rust::Vec<uint8_t> bytes, QString title, bool audio, QString failureReason) {
     if (m_loaded) reset();
     const auto size = image.sizeInBytes() + qsizetype(bytes.size());
     if (size <= budget - retained) {
@@ -83,6 +84,7 @@ void InlineMedia::present(QImage image, rust::Vec<uint8_t> bytes, QString title,
         m_audio = audio;
     }
     m_title = std::move(title);
+    m_failureReason = std::move(failureReason);
     m_loaded = true;
     m_failed = m_title.isEmpty() && m_frame.isNull() && !movie();
     update();

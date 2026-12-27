@@ -33,6 +33,10 @@ bool PlatformEvents::nativeEventFilter(const QByteArray &eventType, void *messag
 #ifdef Q_OS_WIN
     const auto *event = static_cast<const MSG *>(message);
     if (event->hwnd != reinterpret_cast<HWND>(m_handle)) return false;
+    // A native close can destroy the HWND before the application event loop exits.
+    if (event->message == WM_DESTROY && m_registered) {
+        if (WTSUnRegisterSessionNotification(event->hwnd)) m_registered = false;
+    }
     if (event->message == WM_WTSSESSION_CHANGE && event->wParam == WTS_SESSION_LOCK)
         m_controller.platformLock(false);
     else if (event->message == WM_POWERBROADCAST && event->wParam == PBT_APMSUSPEND)

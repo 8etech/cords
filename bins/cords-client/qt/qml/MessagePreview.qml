@@ -88,7 +88,7 @@ Rectangle {
             font.bold: card.external && !!media.title
             maximumLineCount: 3
             elide: Text.ElideRight
-            text: media.failed ? (card.external ? "Website title unavailable" : "Preview unavailable · use Save")
+            text: media.failed ? (card.external ? (media.failureReason || "Website title unavailable") : "Preview unavailable · use Save")
                 : media.title || (!card.desktop.state.connected ? "Offline" : card.external ? "Fetching title…"
                     : !card.wantsPreview ? (card.stopped ? "Preview stopped" : "Load and verify before playing")
                     : !card.submitted ? "Waiting to load " + card.kind
