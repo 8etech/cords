@@ -330,12 +330,17 @@ async fn main() -> Result<()> {
                 warn!(claim_code = %code.as_str(), "Cords ownership bootstrap code; store it securely because it will not be shown again");
             }
 
+            let retained_actions = store
+                .require_action_readers(settings.server.message_actions)
+                .await
+                .context("history reader policy unavailable, check PostgreSQL migrations")?;
             let metadata = identity
-                .signed_metadata_with_capabilities(
+                .signed_metadata_with_reader_policy(
                     &settings.server.name,
                     settings.server.join_policy.as_str(),
                     true,
                     settings.server.message_actions,
+                    retained_actions,
                 )
                 .context("failed to sign server metadata")?;
             let now = std::time::SystemTime::now()

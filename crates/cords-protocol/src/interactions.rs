@@ -2,6 +2,10 @@
 use crate::messaging::{MAX_TEXT, Message, decode, encode};
 use serde::{Deserialize, Serialize};
 
+/// Sent on all history page requests, independent of the message contents.
+pub const READER_HEADER: &str = "x-cords-history-reader";
+/// Signed discovery marker retained even when new writes are disabled.
+pub const REQUIRED_READER: &str = "requires-message-actions-v1";
 pub const FEATURE: &str = "message-actions-v1";
 pub const KIND: &str = "message.action.v1";
 pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "👀", "✅"];

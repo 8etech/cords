@@ -100,7 +100,7 @@ public:
     Q_INVOKABLE void cancelTransfer(quint32 id);
     Q_INVOKABLE bool pasteImage(QString channel);
     Q_INVOKABLE void openAttachment(QString channel, QString message, QString object);
-    Q_INVOKABLE bool requestInline(InlineMedia *target, QString route, QString message, QString object, QString url);
+    Q_INVOKABLE bool requestInline(InlineMedia *target, QString route, QString message, QString object, QString url, bool expanded);
     Q_INVOKABLE void releaseInline(InlineMedia *target);
     Q_INVOKABLE void saveAttachment(QString channel, QString message, QString object, QUrl destination);
     Q_INVOKABLE void synchronize();

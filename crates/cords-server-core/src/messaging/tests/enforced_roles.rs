@@ -1294,6 +1294,36 @@ async fn application_and_history_reauthorize_current_channel_policy_and_exclusio
     .await?
     .0;
     assert_eq!(history.len(), 1);
+    // A mixed-version deployment can serve ordinary history until the
+    // first explicit activation. Existing tokens do not bypass the floor.
+    assert!(!service.0.store.require_action_readers(false).await?);
+    assert!(service.0.store.require_action_readers(true).await?);
+    let reopened = cords_storage::PostgresStore::from_pool(service.0.store.pool().clone());
+    reopened.require_current().await?;
+    assert!(reopened.require_action_readers(false).await?);
+    let discovery = service.0.identity.signed_metadata_with_reader_policy(
+        "Retained", "public", true, false, true,
+    )?;
+    discovery.metadata.verify(&discovery.signature)?;
+    let features = &discovery.metadata.features;
+    assert!(features.iter().any(|f| f == cords_protocol::interactions::REQUIRED_READER));
+    assert!(!features.iter().any(|f| f == cords_protocol::interactions::FEATURE));
+    let read_page = |request| super::history(
+        State(service.clone()), request, Path(route.clone()), Query(HistoryQuery { after: 0 }),
+    );
+    for declaration in [None, Some("message-actions-v0")] {
+        let mut legacy = headers(&member)?;
+        if let Some(value) = declaration {
+            legacy.insert(cords_protocol::interactions::READER_HEADER, value.parse()?);
+        }
+        let error = read_page(legacy).await.err().context("legacy history escaped")?;
+        assert_eq!(error.1, "CORDS_HISTORY_READER_UPGRADE_REQUIRED");
+    }
+    let mut current = headers(&member)?;
+    current.insert(cords_protocol::interactions::READER_HEADER, cords_protocol::interactions::FEATURE.parse()?);
+    assert_eq!(read_page(current.clone()).await?.0.len(), 1);
+    current.append(cords_protocol::interactions::READER_HEADER, "bogus".parse()?);
+    assert!(read_page(current).await.is_err());
     deny_channel(&service, &route, Permission::ReadMessages).await?;
     let denied = super::history(
         State(service.clone()),

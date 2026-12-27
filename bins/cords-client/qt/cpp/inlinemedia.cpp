@@ -3,8 +3,17 @@
 #include <QBuffer>
 #include <QMediaPlayer>
 #include <QPainter>
+#include <QPointer>
 #include <QVideoFrame>
 #include <QVideoSink>
+
+namespace {
+// Mutated only on the Qt GUI thread. A single decoder bounds decoded
+// video frames, independently of the payload budget across visible rows.
+QPointer<InlineMedia> activePlayer;
+qsizetype retained = 0;
+constexpr qsizetype budget = 128 * 1024 * 1024;
+}
 
 class MoviePlayback {
 public:
@@ -15,7 +24,21 @@ public:
 };
 
 InlineMedia::InlineMedia(QQuickItem *parent) : QQuickPaintedItem(parent) {}
-InlineMedia::~InlineMedia() = default;
+InlineMedia::~InlineMedia() {
+    retained -= m_retained;
+}
+void InlineMedia::setProgress(int value) {
+    if (m_progress == value) return;
+    m_progress = value;
+    emit progressChanged();
+}
+void InlineMedia::dropPlayback() {
+    if (activePlayer == this) activePlayer.clear();
+    m_playback.reset();
+    m_frame = {};
+    emit timelineChanged();
+    update();
+}
 bool InlineMedia::playing() const {
     return m_playback && m_playback->player.playbackState() == QMediaPlayer::PlayingState;
 }
@@ -26,7 +49,7 @@ bool InlineMedia::seekable() const {
     return m_playback && m_playback->player.isSeekable() && duration() > 0;
 }
 void InlineMedia::seek(qint64 milliseconds) {
-    if (isVisible() && !m_failed && seekable())
+    if ((isVisible() || audioOnly()) && !m_failed && seekable())
         m_playback->player.setPosition(qBound(qint64(0), milliseconds, duration()));
 }
 void InlineMedia::paint(QPainter *painter) {
@@ -38,18 +61,27 @@ void InlineMedia::paint(QPainter *painter) {
     painter->drawImage(target, m_frame);
 }
 void InlineMedia::reset() {
-    m_playback.reset();
-    emit timelineChanged();
-    m_frame = {};
-    m_bytes.clear();
+    dropPlayback();
+    retained -= m_retained;
+    m_retained = 0;
+    m_bytes = rust::Vec<uint8_t>();
+    m_audio = false;
+    setProgress(0);
     m_title.clear();
     m_loaded = m_failed = false;
     update();
     emit changed();
 }
-void InlineMedia::present(QImage image, QByteArray bytes, QString title) {
-    m_frame = std::move(image);
-    m_bytes = std::move(bytes);
+void InlineMedia::present(QImage image, rust::Vec<uint8_t> bytes, QString title, bool audio) {
+    if (m_loaded) reset();
+    const auto size = image.sizeInBytes() + qsizetype(bytes.size());
+    if (size <= budget - retained) {
+        retained += size;
+        m_retained = size;
+        m_frame = std::move(image);
+        m_bytes = std::move(bytes);
+        m_audio = audio;
+    }
     m_title = std::move(title);
     m_loaded = true;
     m_failed = m_title.isEmpty() && m_frame.isNull() && !movie();
@@ -61,19 +93,25 @@ void InlineMedia::toggleMute() {
     emit changed();
 }
 void InlineMedia::toggle() {
-    if (!movie() || m_failed || !isVisible()) return;
+    if (!movie() || m_failed || (!isVisible() && !audioOnly())) return;
     if (playing()) {
         m_playback->player.pause();
         return;
     }
     if (!m_playback) {
+        if (auto *previous = activePlayer.data(); previous && previous != this) {
+            previous->dropPlayback();
+            emit previous->changed();
+        }
+        activePlayer = this;
         m_playback = std::make_unique<MoviePlayback>();
         auto *playback = m_playback.get();
-        playback->buffer.setData(m_bytes);
+        playback->buffer.setData(QByteArray::fromRawData(
+            reinterpret_cast<const char *>(m_bytes.data()), qsizetype(m_bytes.size())));
         playback->buffer.open(QIODevice::ReadOnly);
         playback->audio.setMuted(true);
         auto &player = playback->player;
-        player.setVideoSink(&playback->sink);
+        if (!m_audio) player.setVideoSink(&playback->sink);
         player.setAudioOutput(&playback->audio);
         connect(&player, &QMediaPlayer::positionChanged, this, &InlineMedia::timelineChanged);
         connect(&player, &QMediaPlayer::durationChanged, this, &InlineMedia::timelineChanged);

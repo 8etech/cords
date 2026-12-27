@@ -4575,9 +4575,20 @@ impl Client {
                 .cursors
                 .get(route)
                 .context("channel history initialization is unavailable")?;
-            let events: Vec<RouteEvent> = self
-                .get(&format!("/api/v1/routes/{route}/events?after={after}"))
-                .await?;
+            let path = format!("/api/v1/routes/{route}/events?after={after}");
+            let session = self.durable.session.as_ref().context("not authenticated")?;
+            let events: Vec<RouteEvent> = Self::response(
+                self.active_http()
+                    .get(format!("{}{path}", self.durable.origin))
+                    .header(
+                        cords_protocol::interactions::READER_HEADER,
+                        cords_protocol::interactions::FEATURE,
+                    )
+                    .bearer_auth(&session.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
             if events.is_empty() {
                 break;
             }
@@ -5452,6 +5463,23 @@ mod tests {
         client.select_server("server-a").await?;
         client.shutdown().await;
         let client = Client::open_existing(temp.path(), &migrations(), PASS, None).await?;
+        let plan: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT message_id,sequence FROM message_cache
+             WHERE server_id=?1 AND route_id=?2
+             AND (?3 IS NULL OR (sequence=0,sequence,message_id)<=(?3=0,?3,?4))
+             ORDER BY (sequence=0) DESC,sequence DESC,message_id DESC",
+        )
+        .bind("server-a")
+        .bind("history")
+        .bind(Option::<i64>::None)
+        .bind(Option::<String>::None)
+        .fetch_all(client.store.pool())
+        .await?
+        .iter()
+        .map(|row| sqlx::Row::get(row, "detail"))
+        .collect();
+        assert!(plan.iter().any(|line| line.contains("message_cache_display_order")));
+        assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")));
         let latest = client.history_window("history", None, 100).await?;
         assert_eq!(latest.messages.len(), 100);
         assert_eq!(latest.messages[0].message_id, "m0901");

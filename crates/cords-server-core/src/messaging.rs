@@ -2647,6 +2647,19 @@ async fn history(
         Some(&route),
     )
     .await?;
+    // Check after authorization and before reading any event. A declaration
+    // cannot grant access. Old clients are checked even with pre-upgrade tokens.
+    let mut readers = headers.get_all(cords_protocol::interactions::READER_HEADER).iter();
+    let compatible = readers.next().is_some_and(|value| value == cords_protocol::interactions::FEATURE)
+        && readers.next().is_none();
+    if !compatible && sqlx::query_scalar::<_, bool>(
+        "SELECT action_readers_required OR version=23 FROM cords_schema_metadata WHERE singleton",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "CORDS_HISTORY_READER_UPGRADE_REQUIRED"));
+    }
     let rows=sqlx::query("SELECT e.sequence,e.envelope,e.received_at FROM route_events e JOIN channels c ON c.id=e.route_id WHERE e.route_id=$1 AND e.sequence>$3 AND (c.confidentiality_mode='public' OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id=c.id AND m.device_id=$2 AND m.active AND m.delivery_active AND e.sequence>m.joined_sequence)) ORDER BY e.sequence LIMIT 8")
         .bind(route).bind(&member.value.device_id).bind(int(query.after)?).fetch_all(&mut *tx).await?;
     let mut events: Vec<RouteEvent> = rows

@@ -1,7 +1,10 @@
 //! One outstanding visible preview. No UI command completion, outbox change or URL supplied as media.
 use crate::{Desktop, ffi, preview, runtime::Scope};
 use cords_client_core::client::{Client, PreparedAttachmentDownload};
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+};
 use tokio::sync::Notify;
 
 #[derive(Clone)]
@@ -11,6 +14,8 @@ pub(super) struct Request {
     message: String,
     object: String,
     link: String,
+    expanded: bool,
+    percent: Arc<AtomicU8>,
 }
 #[derive(Default)]
 struct Slot {
@@ -48,7 +53,12 @@ impl Exchange {
             self.changed.notify_one();
         }
     }
-    pub(super) fn finish(&self, view: &ffi::Snapshot, request: &Request, mut item: ffi::FilePreview) {
+    pub(super) fn finish(
+        &self,
+        view: &ffi::Snapshot,
+        request: &Request,
+        mut item: ffi::FilePreview,
+    ) {
         let mut slot = self.slot();
         if slot
             .request
@@ -73,6 +83,7 @@ impl Desktop {
         message: String,
         object: String,
         link: String,
+        expanded: bool,
     ) -> bool {
         if ticket == 0 || self.lock.pending() || object.is_empty() == link.is_empty() {
             return false;
@@ -94,12 +105,22 @@ impl Desktop {
             message,
             object,
             link,
+            expanded,
+            percent: Arc::default(),
         });
         inline.changed.notify_one();
         true
     }
     pub fn cancel_inline(&self) {
         self.transfers.inline.clear();
+    }
+    pub fn inline_percent(&self) -> u8 {
+        self.transfers
+            .inline
+            .slot()
+            .request
+            .as_ref()
+            .map_or(0, |req| req.percent.load(Ordering::Relaxed))
     }
     pub fn inline_active(&self) -> bool {
         self.transfers.inline.slot().request.is_some()
@@ -148,9 +169,9 @@ impl Request {
                 && if self.object.is_empty() {
                     view.preferences.link_previews && !self.link.is_empty() && self.link == m.link
                 } else {
-                    m.attachments
-                        .iter()
-                        .any(|f| f.id == self.object && f.size <= preview::MAX_BYTES as u64)
+                    m.attachments.iter().any(|f| {
+                        f.id == self.object && f.size <= preview::limit(self.expanded) as u64
+                    })
                 }
         })
     }
@@ -185,8 +206,8 @@ impl Request {
                     ..Default::default()
                 }),
             Some(Prepared::Attachment(download)) => tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                preview::inline(*download),
+                std::time::Duration::from_secs(if self.expanded { 300 } else { 30 }),
+                preview::inline(*download, self.expanded, &self.percent),
             )
             .await
             .ok()
@@ -215,6 +236,8 @@ mod tests {
             },
             message: "id".into(),
             ticket: 2,
+            expanded: false,
+            percent: Arc::default(),
             link: "https://example.org".into(),
             object: String::new(),
         };

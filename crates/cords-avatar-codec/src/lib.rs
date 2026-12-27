@@ -49,8 +49,20 @@ fn compiled() -> Result<&'static (Engine, Module)> {
                     .consume_fuel(true)
                     .epoch_interruption(true)
                     .max_wasm_stack(512 * 1024);
+                // Parallelize only compilation of the pinned module. Never
+                // share a decoder store or borrow the global Rayon pool.
+                let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+                let pool = (workers > 1).then(|| rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .thread_name(|n| format!("avatar-compile-{n}"))
+                    .build().ok()).flatten();
+                config.parallel_compilation(pool.is_some());
                 let engine = Engine::new(&config)?;
-                let module = Module::new(&engine, WASM)?;
+                let compile = || Module::new(&engine, WASM);
+                let module = match pool {
+                    Some(pool) => pool.install(compile)?,
+                    None => compile()?,
+                };
                 let timer_engine = engine.clone();
                 std::thread::Builder::new()
                     .name("avatar-codec-clock".into())

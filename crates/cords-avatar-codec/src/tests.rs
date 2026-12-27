@@ -62,3 +62,27 @@ fn native_incremental_frames_preserve_metadata_precision_and_pixels() -> Result<
     assert!(playback::Decoder::new(b"malformed").is_err());
     Ok(())
 }
+
+/// Run alone in a fresh release test process to measure first-use costs.
+#[test]
+#[ignore = "release timing probe, run alone"]
+fn release_first_frame_cost() -> Result<()> {
+    let bytes = include_bytes!("../tests/fixtures/animated.png.jxl");
+    let start = Instant::now();
+    let _ = compiled()?;
+    let compilation = start.elapsed();
+    let mut samples = Vec::new();
+    for _ in 0..21 {
+        let start = Instant::now();
+        let mut decoder = playback::Decoder::new(bytes)?;
+        assert!(decoder.next_frame()?.is_some());
+        samples.push(start.elapsed());
+    }
+    let cold = samples.remove(0);
+    samples.sort_unstable();
+    println!(
+        "compile={compilation:?} first_frame={cold:?} warm_median={:?} warm_p95={:?}",
+        samples[10], samples[18]
+    );
+    Ok(())
+}

@@ -16,6 +16,7 @@ async fn packaged_admin_fixture() -> Result<()> {
     std::fs::create_dir(&root)?;
     let (service, _directory, code) = fixture_with_state(false).await?;
     activate_candidate(&service).await?;
+    assert!(service.0.store.require_action_readers(true).await?);
     let service = service.with_attachment_blobs(
         crate::attachment_blobs::LocalAttachmentBlobs::new(root.join("blobs"))?,
     );
@@ -95,6 +96,33 @@ async fn packaged_admin_fixture() -> Result<()> {
         peer.stage_send_with_attachments(&lobby, "Video fixture https://example.org", vec![file])
             .await?;
         peer.flush().await?;
+        if let Some(audio) = std::env::var_os("CORDS_TEST_INLINE_WAV") {
+            let encrypted = owner.create_channel("Media lab").await?;
+            peer.publish_key_package().await?;
+            owner.add_member(&encrypted, &peer.status().device_id).await?;
+            peer.join_channel(&encrypted).await?;
+            let wave = std::fs::read(audio)?;
+            anyhow::ensure!(wave.starts_with(b"RIFF") && wave.len() <= 1024 * 1024);
+            // A well-formed top-level free box expands the real video
+            // beyond the automatic threshold without a codec dependency.
+            let mut large = bytes;
+            let padding = 9 * 1024 * 1024_u32;
+            large.extend_from_slice(&padding.to_be_bytes());
+            large.extend_from_slice(b"free");
+            large.resize(large.len() + padding as usize - 8, 0);
+            let mut uploads = Vec::new();
+            for (name, mime, blob) in [
+                ("photo.png", "image/png", &png[..]),
+                ("silence.wav", "audio/wav", &wave[..]),
+                ("large.mp4", "video/mp4", &large[..]),
+            ] {
+                uploads.push(peer.upload_attachment(
+                    encrypted.parse()?, u64::try_from(blob.len())?, name.into(), mime.into(), blob,
+                ).await?);
+            }
+            peer.stage_send_with_attachments(&encrypted, "Encrypted media lab", uploads).await?;
+            peer.flush().await?;
+        }
     }
     peer.publish_key_package().await?;
     admin.publish_key_package().await?;
@@ -218,6 +246,12 @@ async fn packaged_admin_fixture() -> Result<()> {
     let purpose = std::fs::read_to_string(root.join("stop"))?;
     if purpose.trim() == "inline" {
         anyhow::ensure!(movie.is_some());
+        if std::env::var_os("CORDS_TEST_INLINE_WAV").is_some() {
+            let encrypted: String = sqlx::query_scalar("SELECT id FROM channels WHERE name='Media lab' AND confidentiality_mode='encrypted'")
+                .fetch_one(pool).await?;
+            let messages = peer.history(&encrypted).await?;
+            anyhow::ensure!(messages.iter().any(|m| m.attachments.len() == 3));
+        }
         let history = peer.history(&lobby).await?;
         anyhow::ensure!(history.iter().any(|m| {
             m.attachments
@@ -265,6 +299,7 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
     use cords_protocol::interactions::Action;
     let (service, directory, code) = fixture_with_state(false).await?;
     activate_candidate(&service).await?;
+    assert!(service.0.store.require_action_readers(true).await?);
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let tls = https_fixture(&service, &certificate).await?;
     let ca = directory.path().join("ca.pem");

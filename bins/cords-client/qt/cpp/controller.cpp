@@ -469,7 +469,7 @@ void Controller::jumpMessage(QString route, QString target) {
 void Controller::openAttachment(QString channel, QString message, QString object) {
     submit([&] { m_desktop->open_attachment(rs(channel), rs(message), rs(object)); });
 }
-bool Controller::requestInline(InlineMedia *target, QString route, QString message, QString object, QString url) {
+bool Controller::requestInline(InlineMedia *target, QString route, QString message, QString object, QString url, bool expanded) {
     if (!target || m_locking || !m_state["unlocked"].toBool() || !m_state["connected"].toBool() ||
         route != m_state["route"].toString() || m_busy || m_state["transferId"].toULongLong()) return false;
     if (!url.isEmpty()) {
@@ -480,7 +480,7 @@ bool Controller::requestInline(InlineMedia *target, QString route, QString messa
         }
     }
     if (m_inlineTarget || m_desktop->inline_active()) return false;
-    if (!m_desktop->request_inline(++m_inlineTicket, rs(route), rs(message), rs(object), rs(url))) return false;
+    if (!m_desktop->request_inline(++m_inlineTicket, rs(route), rs(message), rs(object), rs(url), expanded)) return false;
     m_inlineTarget = target;
     m_inlineUrl = url;
     return true;
@@ -496,16 +496,17 @@ void Controller::pollInline() {
         if (m_desktop->inline_active()) releaseInline(nullptr);
         return;
     }
-    for (const auto &item : m_desktop->take_inline()) {
+    m_inlineTarget->setProgress(m_desktop->inline_percent());
+    for (auto &item : m_desktop->take_inline()) {
         if (m_locking || item.ticket != m_inlineTicket) continue;
         QImage image;
-        QByteArray movie;
+        rust::Vec<uint8_t> movie;
         QString title;
         if (!m_inlineUrl.isEmpty()) {
             title = qs(item.text);
             m_titles.insert(m_inlineUrl, title);
-        } else if (!item.video.empty() && item.video.size() <= 8 * 1024 * 1024) {
-            movie = QByteArray(reinterpret_cast<const char *>(item.video.data()), qsizetype(item.video.size()));
+        } else if (!item.video.empty() && item.video.size() <= 100 * 1024 * 1024) {
+            movie = std::move(item.video);
         } else if (item.width && item.height && item.width <= 1024 && item.height <= 1024 &&
                    item.rgba.size() == item.width * item.height * 4) {
             image = QImage(item.rgba.data(), int(item.width), int(item.height), QImage::Format_RGBA8888).copy();
@@ -513,7 +514,7 @@ void Controller::pollInline() {
         auto target = m_inlineTarget;
         m_inlineTarget.clear();
         m_inlineUrl.clear();
-        if (target) target->present(std::move(image), std::move(movie), std::move(title));
+        if (target) target->present(std::move(image), std::move(movie), std::move(title), item.audio_only);
     }
     if (m_inlineTarget && !m_desktop->inline_active()) {
         auto target = m_inlineTarget;

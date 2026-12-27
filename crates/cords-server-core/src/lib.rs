@@ -154,7 +154,28 @@ impl ServerIdentity {
         attachments: bool,
         message_actions: bool,
     ) -> Result<SignedServerMetadataV1, IdentityError> {
+        self.signed_metadata_with_reader_policy(
+            server_name, join_policy, attachments, message_actions, message_actions,
+        )
+    }
+
+    /// Sign write availability and the independent retained-history requirement.
+    ///
+    /// # Errors
+    /// Returns an error if deterministic encoding fails.
+    #[allow(clippy::fn_params_excessive_bools)]
+    pub fn signed_metadata_with_reader_policy(
+        &self,
+        server_name: &str,
+        join_policy: &str,
+        attachments: bool,
+        message_actions: bool,
+        retained_actions: bool,
+    ) -> Result<SignedServerMetadataV1, IdentityError> {
         let mut features = server_features();
+        if retained_actions || message_actions {
+            features.push(cords_protocol::interactions::REQUIRED_READER.into());
+        }
         if message_actions {
             features.push(cords_protocol::interactions::FEATURE.into());
         }

@@ -570,19 +570,30 @@ claim. A burned root cannot be reused for recovery. Existing server data is reta
 
 ## Enable message interactions
 
-Upgrade **all readers first**, including devices that may be offline.
-Older clients can stop synchronizing at the first unfamiliar inner event.
-If you cannot coordinate the upgrade, leave the option off. It defaults
-to disabled for existing installations.
-
-For an upgraded community, add `message_actions = true` inside the existing
-`[server]` section of the active TOML file. In a container, the corresponding
-server environment variable is `CORDS_SERVER__MESSAGE_ACTIONS=true`.
-Apply the configuration at your next planned server restart. Confirm
-`message-actions-v1` appears in signed discovery at
-`/.well-known/cords/server`. Clients cache capabilities. Refresh signed
-discovery against the same trusted server if the new actions do not appear.
-Keep the existing pins and local history.
+1. Leave `message_actions` off in a mixed deployment. Update the clients
+   first, including secondary devices. Use a build that sends the
+   `x-cords-history-reader: message-actions-v1` request header. Early
+   development readers without this declaration also need upgrading.
+   Users who are offline must upgrade before reconnecting after activation.
+2. Back up the installation and drain pending sends. Apply the current
+   PostgreSQL migrations during planned maintenance. If actions were
+   previously enabled on an experimental server, enable them at the first
+   upgraded startup even if you plan to disable new writes afterwards.
+   The server cannot infer that requirement from encrypted history.
+3. Set `message_actions = true` in the active TOML `[server]` section or
+   use `CORDS_SERVER__MESSAGE_ACTIONS=true` in the container. Restart.
+   This permanently advances the database to version 23. Do not roll
+   back to a server that lacks the reader check. Forward the request
+   header through reverse proxies unchanged.
+4. Verify both `message-actions-v1` and `requires-message-actions-v1`
+   in signed discovery. Reauthenticate with existing pins and vaults.
+   Check a public and an encrypted route. An old client receives
+   `CORDS_HISTORY_READER_UPGRADE_REQUIRED` (HTTP 409) on history fetch.
+   Upgrade it in place and retry. Never delete local MLS state.
+5. To stop advertising new interactions, drain pending writes, turn
+   the flag off and restart. Reauthenticate clients. The required reader
+   marker and the ability to read existing events remain. This setting
+   does not recall pending sends or enforce what an MLS writer encrypts.
 
 Try a reply in a test channel. Right-click a message or focus it and press
 Shift+F10. A writer can reply, mention a directory member, react or pin.
@@ -593,8 +604,11 @@ erase copies, event history or downloaded files. Turning off advertisement
 later cannot remove earlier actions or make them readable on old clients.
 
 The receiving client displays supported Cords image attachments and embeds
-a muted video player in chat after verification. Select Play to start video.
-The inline limit is 8 MiB. Use Save for larger files and unsupported formats.
+a muted player in chat after verification. Small previews load automatically.
+For supported video or PCM WAV above 8 MiB, select Load to verify up to
+100 MiB before playback. Cancel releases the request. Unload frees a
+large preview. Seek within the verified copy. Use Save for unsupported
+formats. Only one media decoder plays at a time.
 
 Website previews are independent of both attachments and the server switch.
 In Settings → Privacy, “Show website previews in chat” is off by default

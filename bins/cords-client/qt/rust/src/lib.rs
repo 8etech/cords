@@ -322,6 +322,7 @@ pub mod ffi {
     struct FilePreview {
         ticket: u64,
         video: Vec<u8>,
+        audio_only: bool,
         account: String,
         server: String,
         route: String,
@@ -566,7 +567,8 @@ pub mod ffi {
         ) -> Result<()>;
         fn paste_png(self: &Desktop, channel: String, bytes: &[u8]) -> Result<()>;
         fn open_attachment(self: &Desktop, channel: String, message: String, object: String) -> Result<()>;
-        fn request_inline(self: &Desktop, ticket: u64, route: String, message: String, object: String, link: String) -> bool;
+        fn request_inline(self: &Desktop, ticket: u64, route: String, message: String, object: String, link: String, expanded: bool) -> bool;
+        fn inline_percent(self: &Desktop) -> u8;
         fn cancel_inline(self: &Desktop);
         fn inline_active(self: &Desktop) -> bool;
         fn take_inline(self: &Desktop) -> Vec<FilePreview>;

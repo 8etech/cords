@@ -57,10 +57,32 @@ impl PostgresStore {
             sqlx::query_scalar("SELECT version FROM cords_schema_metadata WHERE singleton = TRUE")
                 .fetch_optional(&self.pool)
                 .await?;
-        if version != Some(22) {
+        if !matches!(version, Some(22 | 23)) {
             return Err(StorageError::SchemaVersion);
         }
         Ok(())
+    }
+
+    /// Record a one-way upgrade before advertising new encrypted event kinds.
+    /// A server that can only read schema 22 must not reopen activated history.
+    ///
+    /// # Errors
+    /// Returns an error for missing migrations or inconsistent version state.
+    pub async fn require_action_readers(&self, enable: bool) -> Result<bool, StorageError> {
+        if enable {
+            sqlx::query("UPDATE cords_schema_metadata SET action_readers_required=TRUE, version=23 WHERE singleton AND version=22 AND NOT action_readers_required")
+                .execute(&self.pool).await?;
+        }
+        match sqlx::query_as::<_, (i64, bool)>(
+            "SELECT version, action_readers_required FROM cords_schema_metadata WHERE singleton",
+        )
+        .fetch_one(&self.pool)
+        .await?
+        {
+            (22, false) if !enable => Ok(false),
+            (23, true) => Ok(true),
+            _ => Err(StorageError::SchemaVersion),
+        }
     }
 
     /// Read the identity already bound to this database.

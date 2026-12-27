@@ -14,6 +14,13 @@ Rectangle {
     property string website: ""
     property string fileName: ""
     property bool videoHint: false
+    property bool audioHint: false
+    property int byteCount: 0
+    readonly property bool large: byteCount > 8388608
+    readonly property string kind: audioHint ? "audio" : videoHint ? "video" : "image"
+    property bool requested: false
+    property bool stopped: false
+    readonly property bool wantsPreview: !stopped && (!large || requested)
     readonly property bool external: website.length > 0
     readonly property bool permitted: inView && !!desktop.state.unlocked && route === desktop.state.route
         && (!external || !!desktop.state.preferences?.linkPreviews)
@@ -40,14 +47,17 @@ Rectangle {
         submitted = false;
         media.reset();
     }
-    onIdentityChanged: if (media && (submitted || media.loaded)) discard()
+    onIdentityChanged: {
+        requested = false;
+        if (media && (submitted || media.loaded)) discard();
+    }
     Timer {
         interval: 275
-        running: card.permitted && !card.submitted && !media.loaded && !!card.desktop.state.connected
+        running: card.permitted && card.wantsPreview && !card.submitted && !media.loaded && !!card.desktop.state.connected
         repeat: true
         onTriggered: {
-            if (card.permitted && !media.loaded)
-                card.submitted = card.desktop.requestInline(media, card.route, card.messageId, card.objectId, card.website);
+            if (card.permitted && card.wantsPreview && !media.loaded)
+                card.submitted = card.desktop.requestInline(media, card.route, card.messageId, card.objectId, card.website, card.large && card.requested);
         }
     }
     Rectangle {
@@ -80,14 +90,32 @@ Rectangle {
             elide: Text.ElideRight
             text: media.failed ? (card.external ? "Website title unavailable" : "Preview unavailable · use Save")
                 : media.title || (!card.desktop.state.connected ? "Offline" : card.external ? "Fetching title…"
-                    : card.videoHint ? "Verifying video…" : "Verifying image…")
+                    : !card.wantsPreview ? (card.stopped ? "Preview stopped" : "Load and verify before playing")
+                    : !card.submitted ? "Waiting to load " + card.kind
+                    : "Verifying " + card.kind + " · " + media.progress + "%")
+        }
+        CordsButton {
+            objectName: "inlineLoad"
+            visible: !card.external && (!media.loaded || media.failed || card.large)
+            readonly property bool stop: card.wantsPreview && !media.failed
+            text: stop ? (media.loaded ? "Unload" : "Cancel preview")
+                : media.failed ? "Retry preview" : "Load " + card.kind + (card.large ? " · " + (card.byteCount / 1048576).toFixed(1) + " MiB" : "")
+            Accessible.name: text + " " + card.fileName
+            enabled: stop || (card.permitted && !!card.desktop.state.connected)
+            onClicked: {
+                const stopping = stop;
+                card.discard();
+                card.retainedHeight = 0;
+                card.stopped = stopping;
+                card.requested = !stopping;
+            }
         }
         InlineMedia {
             id: media
             objectName: "inlineSurface"
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(300, Math.max(72, panel.width / ratio))
-            visible: !card.external && loaded && !failed
+            visible: !card.external && loaded && !failed && !audioOnly
             Accessible.role: Accessible.Graphic
             Accessible.name: (movie ? "Verified video " : "Verified image ") + card.fileName
             TapHandler {
@@ -105,12 +133,14 @@ Rectangle {
             visible: !card.external && media.movie && !media.failed
             CordsButton {
                 objectName: "inlinePlayback"
-                text: media.playing ? "Pause" : "Play"
+                text: media.playing ? "Pause" : media.audioOnly ? "Play audio" : "Play"
+                Accessible.name: text + " " + card.fileName
                 onClicked: media.toggle()
             }
             CordsButton {
                 text: media.muted ? "Unmute" : "Mute"
-                enabled: media.playing
+                enabled: media.playing || media.duration > 0
+                Accessible.name: text + " " + card.fileName
                 onClicked: media.toggleMute()
             }
             Slider {

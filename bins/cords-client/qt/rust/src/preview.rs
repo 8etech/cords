@@ -1,8 +1,17 @@
-//! Explicit, memory-only attachment viewing. Never interpret a filename or URL.
+//! Verified, memory-only attachment viewing. Never interpret a filename or URL.
 use crate::ffi;
 use anyhow::{Result, ensure};
 use cords_client_core::client::PreparedAttachmentDownload;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+pub(super) const fn limit(expanded: bool) -> usize {
+    if expanded {
+        cords_protocol::attachments::MAX_PLAINTEXT_BYTES as usize
+    } else {
+        MAX_BYTES
+    }
+}
 
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXT: usize = 64 * 1024;
@@ -15,12 +24,16 @@ impl std::fmt::Debug for ffi::FilePreview {
     }
 }
 
-#[derive(Default)]
-struct Buffer(Vec<u8>);
+struct Buffer(Vec<u8>, usize);
+impl Default for Buffer {
+    fn default() -> Self {
+        Self(Vec::new(), MAX_BYTES)
+    }
+}
 impl Write for Buffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_BYTES.saturating_sub(self.0.len()) {
-            return Err(io::Error::other("Preview exceeds 8 MiB"));
+        if bytes.len() > self.1.saturating_sub(self.0.len()) {
+            return Err(io::Error::other("Preview exceeds the reserved length"));
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -44,17 +57,40 @@ pub(super) async fn verified(
     tokio::task::spawn_blocking(move || decode(bytes.0)).await?
 }
 
-pub(super) async fn inline(download: PreparedAttachmentDownload) -> Result<ffi::FilePreview> {
+pub(super) async fn inline(
+    download: PreparedAttachmentDownload,
+    expanded: bool,
+    percent: &AtomicU8,
+) -> Result<ffi::FilePreview> {
+    // Cancellation can detach spawn_blocking. Keep its permit until the
+    // allocation has really been released or handed to the single-result slot.
+    static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = DECODE.acquire().await?;
+    let length = usize::try_from(download.plaintext_len())?;
     ensure!(
-        download.plaintext_len() <= MAX_BYTES as u64,
+        length > 0 && length <= limit(expanded),
         "Oversized inline media"
     );
-    let mut bytes = Buffer::default();
-    download.verify(&mut bytes, |_, _| {}).await?;
+    let mut bytes = Buffer(Vec::new(), length);
+    bytes.0.try_reserve_exact(length)?;
+    download
+        .verify(&mut bytes, |done, total| {
+            if total > 0 {
+                percent.store(
+                    u8::try_from((100 * done / total).min(99)).unwrap_or(99),
+                    Ordering::Relaxed,
+                );
+            }
+        })
+        .await?;
+    ensure!(bytes.0.len() == length, "Incomplete media");
     tokio::task::spawn_blocking(move || {
-        if prepare_movie(&mut bytes.0) {
+        let _permit = permit;
+        let audio_only = pcm_wave(&bytes.0);
+        if audio_only || prepare_movie(&mut bytes.0) {
             return Ok(ffi::FilePreview {
                 video: bytes.0,
+                audio_only,
                 ..Default::default()
             });
         }
@@ -63,6 +99,32 @@ pub(super) async fn inline(download: PreparedAttachmentDownload) -> Result<ffi::
         Ok(image)
     })
     .await?
+}
+
+// Accept the canonical PCM WAVE layout only. No playlists, optional
+// metadata, codec lookup by extension, URLs or external data references.
+fn pcm_wave(b: &[u8]) -> bool {
+    let Some(header) = b.get(..44) else {
+        return false;
+    };
+    let word = |i| u32::from_le_bytes(header[i..i + 4].try_into().unwrap_or_default());
+    let short = |i| u16::from_le_bytes(header[i..i + 2].try_into().unwrap_or_default());
+    let stride = u32::from(short(32));
+    let rate = word(24);
+    &header[..4] == b"RIFF"
+        && word(4) as usize == b.len() - 8
+        && &header[8..16] == b"WAVEfmt "
+        && word(16) == 16
+        && short(20) == 1
+        && matches!(short(22), 1 | 2)
+        && matches!(short(34), 8 | 16 | 24 | 32)
+        && (8000..=192000).contains(&rate)
+        && stride == u32::from(short(22)) * u32::from(short(34)) / 8
+        && word(28) == stride * rate
+        && &header[36..40] == b"data"
+        && word(40) > 0
+        && word(40).is_multiple_of(stride)
+        && word(40) as usize == b.len() - 44
 }
 
 // Only non-fragmented ISO media with local, self-contained track references.
@@ -122,7 +184,7 @@ fn prepare_movie(bytes: &mut [u8]) -> bool {
         }
         Some(found && (!matches!(stage, 0 | 2) || data))
     }
-    bytes.len() <= MAX_BYTES && bytes.get(4..8) == Some(b"ftyp") && boxes(bytes, 0) == Some(true)
+    bytes.len() <= limit(true) && bytes.get(4..8) == Some(b"ftyp") && boxes(bytes, 0) == Some(true)
 }
 
 fn decode(bytes: Vec<u8>) -> Result<ffi::FilePreview> {
@@ -182,6 +244,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_requires_exact_pcm_and_matching_length() {
+        let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0".to_vec();
+        assert!(pcm_wave(&wav));
+        for end in 0..wav.len() {
+            assert!(!pcm_wave(&wav[..end]));
+        }
+        wav[32] = 0;
+        assert!(!pcm_wave(&wav));
+        assert!(limit(true) > limit(false));
+    }
+
+    #[test]
     fn movie_requires_internal_references_and_bounded_dimensions() {
         fn atom(name: &[u8; 4], payload: &[u8]) -> Vec<u8> {
             let len = u32::try_from(payload.len() + 8).unwrap().to_be_bytes();
@@ -226,7 +300,7 @@ mod tests {
         let file = decode(text.as_bytes().to_vec())?;
         assert_eq!(file.text, text);
         assert!(file.rgba.is_empty());
-        let mut sink = Buffer(vec![0; MAX_BYTES]);
+        let mut sink = Buffer(vec![0; MAX_BYTES], MAX_BYTES);
         assert!(sink.write_all(&[1]).is_err());
         Ok(())
     }

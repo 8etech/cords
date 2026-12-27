@@ -574,7 +574,7 @@ private slots:
         auto *surface = card->findChild<InlineMedia *>("inlineSurface");
         QVERIFY(surface);
         QVERIFY(!card->property("permitted").toBool());
-        QVERIFY(!controller.requestInline(surface, "channel", "ref", {}, url));
+        QVERIFY(!controller.requestInline(surface, "channel", "ref", {}, url, false));
         controller.m_state["preferences"] = QVariantMap{{"linkPreviews", true}};
         emit controller.stateChanged();
         QTRY_COMPARE(surface->title(), controller.m_titles[url]);
@@ -608,6 +608,21 @@ private slots:
         auto *dialog = shell->findChild<QObject *>("messageInteraction");
         QVERIFY(dialog);
         const QVariant row = QVariantMap{{"id", "reference"}, {"link", "https://example.org"}};
+        controller.members()->replace({{{"id", "account-a"}, {"name", "Alex"}},
+                                       {{"id", "account-b"}, {"name", "Alex"}}});
+        QVERIFY(QMetaObject::invokeMethod(dialog, "begin", Q_ARG(QVariant, QString("Mention")), Q_ARG(QVariant, row)));
+        auto *search = shell->findChild<QObject *>("mentionSearch");
+        auto *choice = shell->findChild<QObject *>("mentionChoice");
+        QVERIFY(search && choice);
+        search->setProperty("text", "@alex");
+        QTRY_COMPARE(choice->property("count").toInt(), 3);
+        search->setProperty("text", "ACCOUNT-B");
+        QTRY_COMPARE(choice->property("count").toInt(), 2);
+        QVERIFY(QMetaObject::invokeMethod(search, "accepted"));
+        QCOMPARE(choice->property("currentValue").toString(), QStringLiteral("account-b"));
+        search->setProperty("text", "no match");
+        QTRY_COMPARE(choice->property("count").toInt(), 1);
+        QVERIFY(choice->property("currentValue").toString().isEmpty());
         QVERIFY(QMetaObject::invokeMethod(dialog, "begin", Q_ARG(QVariant, QString("Reply")), Q_ARG(QVariant, row)));
         QTRY_VERIFY(dialog->property("visible").toBool());
         controller.m_state["route"] = "channel-b";
@@ -1119,6 +1134,53 @@ private slots:
         QTRY_COMPARE(visibleMedia(), 2);
         QVERIFY(video && image && image->hasFrame() && video->movie());
         owner.m_poll.start();
+        if (qEnvironmentVariableIsSet("CORDS_TEST_INLINE_WAV")) {
+            QString encrypted;
+            for (int i = 0; i < owner.channels()->rowCount(); ++i) {
+                const auto row = owner.channels()->get(i);
+                if (row["name"] == "Media lab") encrypted = row["id"].toString();
+            }
+            QVERIFY(!encrypted.isEmpty());
+            owner.selectChannel(encrypted);
+            QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["route"] == encrypted, 30000);
+            QTRY_VERIFY(!video || !video->loaded());
+            QTRY_VERIFY(!image || !image->loaded());
+            QTRY_COMPARE_WITH_TIMEOUT(visibleMedia(), 2, 30000);
+            QPointer<InlineMedia> wave = active[0]->audioOnly() ? active[0] : active[1];
+            image = active[0]->audioOnly() ? active[1] : active[0];
+            QVERIFY(wave && wave->audioOnly() && wave->muted() && !wave->playing());
+            QVERIFY(image && image->hasFrame());
+            auto *audioButton = wave->parentItem()->findChild<QObject *>("inlinePlayback");
+            QVERIFY(audioButton && QMetaObject::invokeMethod(audioButton, "click"));
+            QTRY_VERIFY_WITH_TIMEOUT(wave && wave->playing() && wave->duration() > 0, 10000);
+            QVERIFY(QMetaObject::invokeMethod(audioButton, "click"));
+            QTRY_VERIFY(!wave->playing());
+            QPointer<QQuickItem> large;
+            const std::function<void(QQuickItem *)> findLarge = [&](QQuickItem *parent) {
+                if (parent->objectName() == "inlineAttachment" && parent->property("large").toBool())
+                    large = parent;
+                for (auto *child : parent->childItems()) findLarge(child);
+            };
+            findLarge(item);
+            QVERIFY(large && !large->property("submitted").toBool());
+            auto *load = large->findChild<QObject *>("inlineLoad");
+            QVERIFY(load && QMetaObject::invokeMethod(load, "click"));
+            QTRY_VERIFY(large && large->property("submitted").toBool());
+            QVERIFY(QMetaObject::invokeMethod(load, "click"));
+            QVERIFY(large->property("stopped").toBool());
+            QTRY_VERIFY(!owner.m_desktop->inline_active());
+            QCOMPARE(visibleMedia(), 2);
+            QVERIFY(QMetaObject::invokeMethod(load, "click"));
+            QTRY_COMPARE_WITH_TIMEOUT(visibleMedia(), 3, 60000);
+            video = large->findChild<InlineMedia *>("inlineSurface");
+            QVERIFY(video && video->movie() && !video->playing() && !video->audioOnly());
+            auto *start = video->findChild<QObject *>("inlinePlay");
+            QVERIFY(start && QMetaObject::invokeMethod(start, "click"));
+            QTRY_VERIFY_WITH_TIMEOUT(video && video->playing() && video->hasFrame(), 10000);
+            QVERIFY(video->muted() && !wave->playing() && wave->duration() == 0);
+            video->seek(3500);
+            QTRY_VERIFY(video->position() >= 3450);
+        }
         owner.lockAccount();
         QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool(), 10000);
         QTRY_VERIFY(!video || !video->loaded());

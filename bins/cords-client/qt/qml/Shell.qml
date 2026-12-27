@@ -124,9 +124,11 @@ Item {
     function previewTitle(id) {
         const index = desktop.messages.indexOf(id);
         if (index < 0)
-            return "Message " + id;
+            return "Jump to earlier message · " + id.slice(-10);
         const row = desktop.messages.get(index);
-        return row.author + " · " + row.body.slice(0, 100);
+        const summary = row.deleted ? "Deleted message" : (row.body || "").replace(/\s+/g, " ").trim()
+            || (row.attachments?.length ? "Attachment" : "Message");
+        return row.author + " · " + summary.slice(0, 100);
     }
     function confirm(title, explanation, action) {
         confirmation.title = title;
@@ -918,14 +920,17 @@ Item {
                                                 required property var modelData
                                                 Layout.fillWidth: true
                                                 readonly property bool videoHint: /\.(mp4|m4v|mov)$/i.test(modelData.name) || modelData.media === "video/mp4"
+                                                readonly property bool audioHint: /\.wav$/i.test(modelData.name) || modelData.media === "audio/wav"
+                                                readonly property bool playable: videoHint || audioHint
                                                 readonly property bool imageHint: /\.(png|jpg|jpeg|gif|webp|jxl|avif|bmp)$/i.test(modelData.name)
                                                     || String(modelData.media || "").startsWith("image/")
                                                 Loader {
                                                     Layout.fillWidth: true
                                                     Layout.maximumWidth: 480
                                                     visible: active
-                                                    active: !!message.row.actionable && (fileActions.imageHint || fileActions.videoHint)
-                                                        && fileActions.modelData.size > 0 && fileActions.modelData.size <= 8388608
+                                                    active: !!message.row.actionable && (fileActions.imageHint || fileActions.playable)
+                                                        && fileActions.modelData.size > 0
+                                                        && fileActions.modelData.size <= (fileActions.playable ? 104857600 : 8388608)
                                                     sourceComponent: MessagePreview {
                                                         desktop: shell.desktop
                                                         route: shell.route
@@ -933,6 +938,8 @@ Item {
                                                         objectId: fileActions.modelData.id
                                                         fileName: fileActions.modelData.name
                                                         videoHint: fileActions.videoHint
+                                                        audioHint: fileActions.audioHint
+                                                        byteCount: Number(fileActions.modelData.size)
                                                         inView: message.inView
                                                         onExpand: if (!shell.desktop.busy) shell.desktop.openAttachment(route, messageId, objectId)
                                                     }
@@ -940,7 +947,7 @@ Item {
                                                 RowLayout {
                                                     Layout.fillWidth: true
                                                     CordsLabel {
-                                                        visible: fileActions.videoHint
+                                                        visible: fileActions.playable
                                                         Layout.fillWidth: true
                                                         text: fileActions.modelData.name + " · " + Number(fileActions.modelData.size).toLocaleString(Qt.locale(), "f", 0) + " bytes"
                                                         elide: Text.ElideMiddle
@@ -950,7 +957,7 @@ Item {
                                                         && !shell.desktop.state.transferId
                                                     CordsButton {
                                                         Layout.fillWidth: true
-                                                        visible: !fileActions.videoHint
+                                                        visible: !fileActions.playable
                                                         text: "Open " + fileActions.modelData.name
                                                         help: (fileActions.modelData.media || "File") + " · " + Number(fileActions.modelData.size || 0).toLocaleString(Qt.locale(), "f", 0) + " bytes · Verified image or plain-text preview up to 8 MiB"
                                                         onClicked: shell.desktop.openAttachment(shell.route, message.row.id, fileActions.modelData.id)
@@ -2241,6 +2248,7 @@ Item {
                     items.push({id: member.id, label: "@" + label});
                 }
             }
+            memberSearch.clear();
             choices = items;
             mentionChoice.currentIndex = 0;
             open();
@@ -2250,6 +2258,7 @@ Item {
             ownReactions = [];
             targetId = "";
             choices = [];
+            memberSearch.clear();
             actionText.text = "";
             submitting = false;
             if (visible) close();
@@ -2267,7 +2276,7 @@ Item {
         }
         onClosed: clearContext()
         onOpened: {
-            if (mode === "Mention") mentionChoice.forceActiveFocus();
+            if (mode === "Mention") memberSearch.forceActiveFocus();
             else if (writing) actionText.forceActiveFocus();
         }
         Connections {
@@ -2332,12 +2341,40 @@ Item {
                     }
                 }
             }
+            CordsField {
+                id: memberSearch
+                objectName: "mentionSearch"
+                Layout.fillWidth: true
+                visible: mentionChoice.visible && (interaction.mode === "Mention" || interaction.choices.length > 6)
+                placeholderText: "Find a member by name or account ID"
+                readOnly: interaction.submitting
+                onTextChanged: mentionChoice.currentIndex = 0
+                onAccepted: {
+                    if (mentionChoice.count === 2) {
+                        mentionChoice.currentIndex = 1;
+                        actionText.forceActiveFocus();
+                    } else if (mentionChoice.count > 1) {
+                        mentionChoice.forceActiveFocus();
+                        mentionChoice.popup.open();
+                    }
+                }
+            }
+            CordsLabel {
+                visible: memberSearch.visible && !!memberSearch.text && mentionChoice.count === 1
+                text: "No matching member"
+                color: Theme.secondary
+            }
             CordsComboBox {
                 id: mentionChoice
                 objectName: "mentionChoice"
                 Layout.fillWidth: true
                 visible: interaction.mode === "Mention" || interaction.mode === "Reply"
-                model: interaction.choices
+                model: {
+                    const term = memberSearch.text.trim().replace(/^@/, "").toLowerCase();
+                    return term ? interaction.choices.filter(item => !item.id ||
+                        item.label.toLowerCase().includes(term) || item.id.toLowerCase().includes(term)) : interaction.choices;
+                }
+                enabled: !interaction.submitting && count > 1
                 textRole: "label"
                 valueRole: "id"
                 Accessible.name: "Mention an account"
