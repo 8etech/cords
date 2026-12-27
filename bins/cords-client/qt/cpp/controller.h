@@ -1,5 +1,7 @@
 #pragma once
 #include <QUrl>
+#include <QPointer>
+#include "inlinemedia.h"
 #include "rows.h"
 #include "cords-qt-bridge/src/lib.rs.h"
 #include <QTimer>
@@ -98,7 +100,8 @@ public:
     Q_INVOKABLE void cancelTransfer(quint32 id);
     Q_INVOKABLE bool pasteImage(QString channel);
     Q_INVOKABLE void openAttachment(QString channel, QString message, QString object);
-    Q_INVOKABLE void previewLink(QString route, QString message, QString url);
+    Q_INVOKABLE bool requestInline(InlineMedia *target, QString route, QString message, QString object, QString url);
+    Q_INVOKABLE void releaseInline(InlineMedia *target);
     Q_INVOKABLE void saveAttachment(QString channel, QString message, QString object, QUrl destination);
     Q_INVOKABLE void synchronize();
     Q_INVOKABLE void loadDirectory(QString after = {});
@@ -149,7 +152,6 @@ public:
 signals:
     void stateChanged();
     void busyChanged();
-    void linkReady(QString url, QString title);
     void previewReady(QString image, QString text);
     void notificationApproved(QString id, QString title, QString body);
     void notificationsRequested();
@@ -168,5 +170,10 @@ private:
     Rows m_accounts, m_servers, m_channels, m_messages, m_members, m_devices, m_requests, m_recoveries, m_roles, m_audit, m_notifications;
     bool m_busy = false;
     bool m_locking = false;
+    QPointer<InlineMedia> m_inlineTarget;
+    quint64 m_inlineTicket = 0;
+    QString m_inlineUrl;
+    QHash<QString, QString> m_titles;
+    void pollInline();
     quint64 m_completed = 0;
 };

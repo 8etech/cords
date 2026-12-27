@@ -592,12 +592,17 @@ deletion. Deletion hides content in participating clients. It does not
 erase copies, event history or downloaded files. Turning off advertisement
 later cannot remove earlier actions or make them readable on old clients.
 
-Website previews are independent of this switch. The receiving client
-asks before contacting a website, including in an encrypted channel.
-Approving one request reveals the network address and path to the site.
-The displayed website title is unverified and does not become part of
-the sender's message. See [ADR 0016](adr/0016-message-interactions.md)
-for the trust boundaries and retrieval limits.
+The receiving client displays supported Cords image attachments and embeds
+a muted video player in chat after verification. Select Play to start video.
+The inline limit is 8 MiB. Use Save for larger files and unsupported formats.
+
+Website previews are independent of both attachments and the server switch.
+In Settings → Privacy, “Show website previews in chat” is off by default
+for each account. Enabling it requests the first eligible HTTPS title in
+visible messages directly from the website. That exposes your IP address
+and the requested path, even in an encrypted channel. Turn it off and
+save to clear previews and prevent further requests. The unverified title
+is never added to the signed message. See [ADR 0017](adr/0017-inline-media.md).
 
 ## Routine operation
 

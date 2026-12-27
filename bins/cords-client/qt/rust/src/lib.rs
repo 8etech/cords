@@ -8,6 +8,7 @@ mod download_publication;
 mod live;
 mod media;
 mod preview;
+mod inline;
 mod runtime;
 mod startup;
 use anyhow::{Context as _, Result};
@@ -84,7 +85,7 @@ pub mod ffi {
         can_read_messages: bool,
         can_send_messages: bool,
     }
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct MessageRow {
         link: String,
         id: String,
@@ -252,6 +253,7 @@ pub mod ffi {
         lock_on_os_lock: bool,
         notifications: bool,
         notification_previews: bool,
+        link_previews: bool,
         do_not_disturb: bool,
     }
     #[derive(Clone, Debug)]
@@ -318,7 +320,8 @@ pub mod ffi {
     }
     #[derive(Default)]
     struct FilePreview {
-        remote_url: String,
+        ticket: u64,
+        video: Vec<u8>,
         account: String,
         server: String,
         route: String,
@@ -563,11 +566,15 @@ pub mod ffi {
         ) -> Result<()>;
         fn paste_png(self: &Desktop, channel: String, bytes: &[u8]) -> Result<()>;
         fn open_attachment(self: &Desktop, channel: String, message: String, object: String) -> Result<()>;
+        fn request_inline(self: &Desktop, ticket: u64, route: String, message: String, object: String, link: String) -> bool;
+        fn cancel_inline(self: &Desktop);
+        fn inline_active(self: &Desktop) -> bool;
+        fn take_inline(self: &Desktop) -> Vec<FilePreview>;
         fn take_previews(self: &Desktop) -> Result<Vec<FilePreview>>;
         fn stage_attachments(self: &Desktop, channel: String, paths: Vec<String>) -> Result<()>;
         fn remove_attachment(self: &Desktop, channel: String, object: String) -> Result<()>;
         fn cancel_transfer(self: &Desktop, id: u32);
-        fn preview_link(self: &Desktop, route: String, message: String, url: String) -> Result<()>;
+
         fn save_attachment(
             self: &Desktop,
             channel: String,
@@ -702,6 +709,7 @@ fn report_worker_failure(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
+    transfers.inline.clear();
     // A panic can race the UI poll after a verified preview was published.
     // Clear it even if publishing poisoned the exchange itself.
     transfers.preview.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -1425,10 +1433,6 @@ impl Desktop {
     }
     /// # Errors
     /// Returns an error if the worker cannot accept the operation.
-    pub fn preview_link(&self, route: String, message: String, url: String) -> Result<()> {
-        self.submit(Command::PreviewLink(route, message, url))
-    }
-
     pub fn save_attachment(
         &self,
         channel: String,

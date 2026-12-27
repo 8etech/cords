@@ -22,7 +22,7 @@ template<class RowsType, class Convert> QList<QVariantMap> rows(const RowsType &
     for (const auto &value : values) result.push_back(convert(value)); return result;
 }
 QVariantMap profile(const cords::Profile &p) { return {{"account", qs(p.account)}, {"name", qs(p.name)}, {"image", qs(p.image)}, {"shape", qs(p.shape)}, {"heads", strings(p.heads)}, {"conflicts", strings(p.conflicts)}, {"pending", qs(p.pending)}}; }
-QVariantMap preferences(const cords::Preferences &p) { return {{"name", qs(p.name)}, {"theme", qs(p.theme)}, {"compact", p.compact}, {"textScalePercent", p.text_scale_percent}, {"serverIconSize", p.server_icon_size}, {"reducedMotion", p.reduced_motion}, {"disableAnimations", p.disable_animations}, {"showMembers", p.show_members}, {"autoLockMinutes", p.auto_lock_minutes}, {"genericize", p.genericize}, {"hideName", p.hide_name}, {"lockOnSuspend", p.lock_on_suspend}, {"lockOnOsLock", p.lock_on_os_lock}, {"notifications", p.notifications}, {"notificationPreviews", p.notification_previews}, {"doNotDisturb", p.do_not_disturb}}; }
+QVariantMap preferences(const cords::Preferences &p) { return {{"name", qs(p.name)}, {"theme", qs(p.theme)}, {"compact", p.compact}, {"textScalePercent", p.text_scale_percent}, {"serverIconSize", p.server_icon_size}, {"reducedMotion", p.reduced_motion}, {"disableAnimations", p.disable_animations}, {"showMembers", p.show_members}, {"autoLockMinutes", p.auto_lock_minutes}, {"genericize", p.genericize}, {"hideName", p.hide_name}, {"lockOnSuspend", p.lock_on_suspend}, {"lockOnOsLock", p.lock_on_os_lock}, {"notifications", p.notifications}, {"notificationPreviews", p.notification_previews}, {"linkPreviews", p.link_previews}, {"doNotDisturb", p.do_not_disturb}}; }
 }
 
 Controller::Controller(QString statePath, QString migrations, QString ca, QObject *parent)
@@ -32,15 +32,12 @@ Controller::Controller(QString statePath, QString migrations, QString ca, QObjec
 void Controller::poll() {
     try {
         for (const auto &snapshot : m_desktop->take_updates()) apply(snapshot);
+        pollInline();
         for (const auto &preview : m_desktop->take_previews()) {
             if (m_locking || !m_state.value("unlocked").toBool() ||
                 m_state.value("account").toString() != qs(preview.account) ||
                 m_state.value("server").toString() != qs(preview.server) ||
                 m_state.value("route").toString() != qs(preview.route)) continue;
-            if (!preview.remote_url.empty()) {
-                emit linkReady(qs(preview.remote_url), qs(preview.text));
-                continue;
-            }
             if (!preview.text.empty()) {
                 emit previewReady({}, qs(preview.text));
                 continue;
@@ -66,6 +63,10 @@ void Controller::submit(const std::function<void()> &operation) {
 void Controller::apply(const cords::Snapshot &s) {
     if (m_locking && s.unlocked) return;
     if (!s.unlocked) m_locking = false;
+    const bool changed = !s.unlocked || m_state["account"].toString() != qs(s.account) ||
+        m_state["server"].toString() != qs(s.server) || m_state["route"].toString() != qs(s.route);
+    if (changed || !s.preferences.link_previews) m_titles.clear();
+    if (changed || (!s.preferences.link_previews && !m_inlineUrl.isEmpty())) releaseInline(m_inlineTarget);
     m_accounts.replace(rows(s.accounts, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"avatar", qs(r.avatar)}, {"shape", qs(r.shape)}, {"xMilli", r.x_milli}, {"yMilli", r.y_milli}, {"zoomMilli", r.zoom_milli}}; }));
     m_servers.replace(rows(s.servers, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", r.name.empty() ? qs(r.origin) : qs(r.name)}, {"origin", qs(r.origin)}, {"image", qs(r.image)}, {"shape", qs(r.shape)}, {"state", qs(r.state)}, {"selected", r.selected}, {"archived", r.archived}, {"connected", r.connected}, {"error", qs(r.error)}, {"unread", r.unread}}; }));
     m_channels.replace(rows(s.channels, [](const auto &r) -> QVariantMap {
@@ -206,6 +207,8 @@ void Controller::createAccount(QString name, QString password, bool weak) { subm
 void Controller::migrateAccount(QString name, QString old, QString password, bool weak) { submit([&] { m_desktop->migrate_account(rs(name), rs(old), rs(password), weak); }); }
 void Controller::hideWhileLocking() {
     m_locking = true;
+    releaseInline(m_inlineTarget);
+    m_titles.clear();
     m_busy = true;
     m_servers.replace({}); m_channels.replace({}); m_messages.replace({});
     m_members.replace({}); m_devices.replace({}); m_requests.replace({});
@@ -276,7 +279,7 @@ void Controller::loadRoleMembers(QString role, bool assigned, QString after) { s
 void Controller::saveProfileName(QString name, QStringList heads) { submit([&] { m_desktop->save_profile_name(rs(name), rustStrings(heads)); }); }
 void Controller::savePreferences(QVariantMap p) {
     submit([&] { m_desktop->save_preferences(cords::Preferences{rs(p["name"].toString()), rs(p["theme"].toString()), p["compact"].toBool(), p.value("textScalePercent", 100).toUInt(), p.value("serverIconSize", 48).toUInt(), p["reducedMotion"].toBool(),
-        p["disableAnimations"].toBool(), p["showMembers"].toBool(), p["autoLockMinutes"].toUInt(), p["genericize"].toBool(), p["hideName"].toBool(), p["lockOnSuspend"].toBool(), p["lockOnOsLock"].toBool(), p["notifications"].toBool(), p["notificationPreviews"].toBool(), p["doNotDisturb"].toBool()}); });
+        p["disableAnimations"].toBool(), p["showMembers"].toBool(), p["autoLockMinutes"].toUInt(), p["genericize"].toBool(), p["hideName"].toBool(), p["lockOnSuspend"].toBool(), p["lockOnOsLock"].toBool(), p["notifications"].toBool(), p["notificationPreviews"].toBool(), p["linkPreviews"].toBool(), p["doNotDisturb"].toBool()}); });
 }
 void Controller::copy(QString text) { QGuiApplication::clipboard()->setText(text); }
 
@@ -466,8 +469,58 @@ void Controller::jumpMessage(QString route, QString target) {
 void Controller::openAttachment(QString channel, QString message, QString object) {
     submit([&] { m_desktop->open_attachment(rs(channel), rs(message), rs(object)); });
 }
-void Controller::previewLink(QString route, QString message, QString url) {
-    submit([&] { m_desktop->preview_link(rs(route), rs(message), rs(url)); });
+bool Controller::requestInline(InlineMedia *target, QString route, QString message, QString object, QString url) {
+    if (!target || m_locking || !m_state["unlocked"].toBool() || !m_state["connected"].toBool() ||
+        route != m_state["route"].toString() || m_busy || m_state["transferId"].toULongLong()) return false;
+    if (!url.isEmpty()) {
+        if (!m_state["preferences"].toMap()["linkPreviews"].toBool()) return false;
+        if (m_titles.contains(url) || m_titles.size() >= 32) {
+            target->present({}, {}, m_titles.value(url));
+            return true;
+        }
+    }
+    if (m_inlineTarget || m_desktop->inline_active()) return false;
+    if (!m_desktop->request_inline(++m_inlineTicket, rs(route), rs(message), rs(object), rs(url))) return false;
+    m_inlineTarget = target;
+    m_inlineUrl = url;
+    return true;
+}
+void Controller::releaseInline(InlineMedia *target) {
+    if (target != m_inlineTarget) return;
+    m_desktop->cancel_inline();
+    m_inlineTarget.clear();
+    m_inlineUrl.clear();
+}
+void Controller::pollInline() {
+    if (!m_inlineTarget) {
+        if (m_desktop->inline_active()) releaseInline(nullptr);
+        return;
+    }
+    for (const auto &item : m_desktop->take_inline()) {
+        if (m_locking || item.ticket != m_inlineTicket) continue;
+        QImage image;
+        QByteArray movie;
+        QString title;
+        if (!m_inlineUrl.isEmpty()) {
+            title = qs(item.text);
+            m_titles.insert(m_inlineUrl, title);
+        } else if (!item.video.empty() && item.video.size() <= 8 * 1024 * 1024) {
+            movie = QByteArray(reinterpret_cast<const char *>(item.video.data()), qsizetype(item.video.size()));
+        } else if (item.width && item.height && item.width <= 1024 && item.height <= 1024 &&
+                   item.rgba.size() == item.width * item.height * 4) {
+            image = QImage(item.rgba.data(), int(item.width), int(item.height), QImage::Format_RGBA8888).copy();
+        }
+        auto target = m_inlineTarget;
+        m_inlineTarget.clear();
+        m_inlineUrl.clear();
+        if (target) target->present(std::move(image), std::move(movie), std::move(title));
+    }
+    if (m_inlineTarget && !m_desktop->inline_active()) {
+        auto target = m_inlineTarget;
+        m_inlineTarget.clear();
+        m_inlineUrl.clear();
+        target->present({}, {}, {});
+    }
 }
 void Controller::saveAttachment(QString channel, QString message, QString object, QUrl destination) {
     submit([&] {

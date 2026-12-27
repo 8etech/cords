@@ -130,7 +130,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Python environment creation failed' }
           & ./.qt-tools/Scripts/python.exe -m pip install aqtinstall==3.3.0 cmake==3.31.6
           if ($LASTEXITCODE -ne 0) { throw 'Qt build tool installation failed' }
-          & ./.qt-tools/Scripts/python.exe -m aqt install-qt windows desktop 6.10.3 win64_msvc2022_64 -O "$PWD/.qt-sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
+          & ./.qt-tools/Scripts/python.exe -m aqt install-qt windows desktop 6.10.3 win64_msvc2022_64 -O "$PWD/.qt-sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations qtmultimedia -m qtmultimedia
           if ($LASTEXITCODE -ne 0) { throw 'Qt SDK installation failed' }
       - name: Build, test and package Qt desktop
         shell: pwsh
@@ -152,7 +152,7 @@ jobs:
           rustup toolchain install 1.97.1 --profile minimal
           python3 -m venv .qt-tools
           .qt-tools/bin/python -m pip install aqtinstall==3.3.0 cmake==3.31.6
-          .qt-tools/bin/python -m aqt install-qt mac desktop 6.10.3 clang_64 -O "$PWD/.qt-sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
+          .qt-tools/bin/python -m aqt install-qt mac desktop 6.10.3 clang_64 -O "$PWD/.qt-sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations qtmultimedia -m qtmultimedia
       - name: Build, test and package Qt desktop
         shell: bash
         run: |

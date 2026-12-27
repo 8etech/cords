@@ -1,4 +1,4 @@
-//! Single-use website titles. Never share the server session.
+//! Bounded website titles for opted-in clients. Never share the server session.
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url, header};
 use std::{net::Ipv4Addr, time::Duration};

@@ -147,20 +147,10 @@ Item {
     }
     Connections {
         target: shell.desktop
-        function onLinkReady(url, title) {
-            if (!shell.desktop.state.unlocked || !shell.route || shell.settingsOpen)
-                return;
-            fileViewer.clearPreview();
-            fileViewer.contextScope = shell.draftScope;
-            fileViewer.website = url;
-            fileText.text = title;
-            fileViewer.open();
-        }
         function onPreviewReady(image, text) {
             if (!shell.desktop.state.unlocked || !shell.route || shell.settingsOpen)
                 return;
             fileViewer.contextScope = shell.draftScope;
-            fileViewer.website = "";
             fileImage.source = image;
             fileText.text = text;
             fileViewer.open();
@@ -768,6 +758,8 @@ Item {
                                 }
                             }
                             readonly property bool canAct: shell.actionsAllowed && !!row.actionable
+                            readonly property bool inView: visible && !shell.showAdmin && !shell.showSettings
+                                && y + height >= messages.contentY && y < messages.contentY + messages.height
                             readonly property bool ownMessage: row.account === shell.desktop.state.account
                             HoverHandler {
                                 id: messageHover
@@ -906,28 +898,72 @@ Item {
                                                 }
                                             }
                                         }
+                                        Loader {
+                                            Layout.fillWidth: true
+                                            Layout.maximumWidth: 480
+                                            active: !!message.row.link && !!message.row.actionable && !!shell.desktop.state.preferences?.linkPreviews
+                                            visible: active
+                                            sourceComponent: MessagePreview {
+                                                desktop: shell.desktop
+                                                route: shell.route
+                                                messageId: message.row.id
+                                                website: message.row.link || ""
+                                                inView: message.inView
+                                            }
+                                        }
                                         Repeater {
                                             model: message.row.attachments || []
-                                            delegate: RowLayout {
+                                            delegate: ColumnLayout {
                                                 id: fileActions
                                                 required property var modelData
                                                 Layout.fillWidth: true
-                                                enabled: !shell.desktop.busy && !!shell.desktop.state.connected
-                                                    && !shell.desktop.state.transferId
-                                                CordsButton {
+                                                readonly property bool videoHint: /\.(mp4|m4v|mov)$/i.test(modelData.name) || modelData.media === "video/mp4"
+                                                readonly property bool imageHint: /\.(png|jpg|jpeg|gif|webp|jxl|avif|bmp)$/i.test(modelData.name)
+                                                    || String(modelData.media || "").startsWith("image/")
+                                                Loader {
                                                     Layout.fillWidth: true
-                                                    text: "Open " + fileActions.modelData.name
-                                                    help: (fileActions.modelData.media || "File") + " · " + Number(fileActions.modelData.size || 0).toLocaleString(Qt.locale(), "f", 0) + " bytes · Verified image or plain-text preview up to 8 MiB"
-                                                    onClicked: shell.desktop.openAttachment(shell.route, message.row.id, fileActions.modelData.id)
+                                                    Layout.maximumWidth: 480
+                                                    visible: active
+                                                    active: !!message.row.actionable && (fileActions.imageHint || fileActions.videoHint)
+                                                        && fileActions.modelData.size > 0 && fileActions.modelData.size <= 8388608
+                                                    sourceComponent: MessagePreview {
+                                                        desktop: shell.desktop
+                                                        route: shell.route
+                                                        messageId: message.row.id
+                                                        objectId: fileActions.modelData.id
+                                                        fileName: fileActions.modelData.name
+                                                        videoHint: fileActions.videoHint
+                                                        inView: message.inView
+                                                        onExpand: if (!shell.desktop.busy) shell.desktop.openAttachment(route, messageId, objectId)
+                                                    }
                                                 }
-                                                CordsButton {
-                                                    text: "Save"
-                                                    Accessible.name: "Save " + fileActions.modelData.name
-                                                    onClicked: {
-                                                        saveAttachmentFile.contextScope = shell.draftScope;
-                                                        saveAttachmentFile.messageId = message.row.id;
-                                                        saveAttachmentFile.attachmentId = fileActions.modelData.id;
-                                                        saveAttachmentFile.open();
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    CordsLabel {
+                                                        visible: fileActions.videoHint
+                                                        Layout.fillWidth: true
+                                                        text: fileActions.modelData.name + " · " + Number(fileActions.modelData.size).toLocaleString(Qt.locale(), "f", 0) + " bytes"
+                                                        elide: Text.ElideMiddle
+                                                        maximumLineCount: 1
+                                                    }
+                                                    enabled: !shell.desktop.busy && !!shell.desktop.state.connected
+                                                        && !shell.desktop.state.transferId
+                                                    CordsButton {
+                                                        Layout.fillWidth: true
+                                                        visible: !fileActions.videoHint
+                                                        text: "Open " + fileActions.modelData.name
+                                                        help: (fileActions.modelData.media || "File") + " · " + Number(fileActions.modelData.size || 0).toLocaleString(Qt.locale(), "f", 0) + " bytes · Verified image or plain-text preview up to 8 MiB"
+                                                        onClicked: shell.desktop.openAttachment(shell.route, message.row.id, fileActions.modelData.id)
+                                                    }
+                                                    CordsButton {
+                                                        text: "Save"
+                                                        Accessible.name: "Save " + fileActions.modelData.name
+                                                        onClicked: {
+                                                            saveAttachmentFile.contextScope = shell.draftScope;
+                                                            saveAttachmentFile.messageId = message.row.id;
+                                                            saveAttachmentFile.attachmentId = fileActions.modelData.id;
+                                                            saveAttachmentFile.open();
+                                                        }
                                                     }
                                                 }
                                             }
@@ -960,11 +996,6 @@ Item {
                             CordsMenu {
                                 id: messageMenu
                                 objectName: "messageContextMenu"
-                                CordsMenuItem {
-                                    text: "Preview link…"
-                                    available: !!message.row.link && !!message.row.actionable
-                                    onTriggered: interaction.begin("Preview link", message.row)
-                                }
                                 CordsMenuItem {
                                     text: "Reply…"
                                     available: message.canAct
@@ -1258,13 +1289,11 @@ Item {
         id: fileViewer
         objectName: "attachmentViewer"
         property string contextScope: ""
-        property string website: ""
         property bool actualSize: false
-        title: website ? "Website title · unverified" : "Verified attachment"
+        title: "Verified attachment"
         width: Math.min(760, shell.width - 32)
         function clearPreview() {
             contextScope = "";
-            website = "";
             actualSize = false;
             fileImage.source = "";
             fileText.text = "";
@@ -1273,15 +1302,6 @@ Item {
         ColumnLayout {
             width: parent.width
             spacing: 12
-            CordsLabel {
-                Layout.fillWidth: true
-                visible: !!fileViewer.website
-                text: fileViewer.website
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
-                maximumLineCount: 3
-                elide: Text.ElideMiddle
-            }
             RowLayout {
                 visible: imageViewport.visible
                 CordsLabel {
@@ -2200,7 +2220,6 @@ Item {
         property var ownReactions: []
         property string scope: ""
         property string mode: ""
-        property string url: ""
         property string targetId: ""
         property bool submitting: false
         property var choices: []
@@ -2209,7 +2228,6 @@ Item {
         function begin(kind, row) {
             mode = kind;
             scope = shell.draftScope;
-            url = kind === "Preview link" ? row.link : "";
             ownReactions = (row.reactions || []).filter(r => r.mine).map(r => r.emoji);
             targetId = row.id || "";
             actionText.text = kind === "Edit" ? row.body : "";
@@ -2229,7 +2247,6 @@ Item {
         }
         function clearContext() {
             scope = "";
-            url = "";
             ownReactions = [];
             targetId = "";
             choices = [];
@@ -2269,27 +2286,7 @@ Item {
             spacing: 10
             CordsLabel {
                 Layout.fillWidth: true
-                visible: !!interaction.url
-                text: "Fetching the title reveals your network address and the requested path to the website, even in encrypted channels. Only the title will be displayed."
-                wrapMode: Text.WordWrap
-            }
-            ScrollView {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 90
-                visible: !!interaction.url
-                clip: true
-                TextArea {
-                    text: interaction.url
-                    readOnly: true
-                    textFormat: TextEdit.PlainText
-                    wrapMode: TextEdit.WrapAnywhere
-                    color: Theme.text
-                    background: null
-                }
-            }
-            CordsLabel {
-                Layout.fillWidth: true
-                visible: !!interaction.targetId && !interaction.url
+                visible: !!interaction.targetId
                 text: interaction.targetId ? shell.previewTitle(interaction.targetId) : ""
                 color: Theme.secondary
                 wrapMode: Text.WrapAnywhere
@@ -2380,15 +2377,6 @@ Item {
                 color: Theme.danger
             }
             RowLayout {
-                CordsButton {
-                    text: "Fetch once"
-                    visible: !!interaction.url
-                    enabled: !shell.desktop.busy && interaction.scope === shell.draftScope && !shell.desktop.state.transferId
-                    onClicked: {
-                        shell.desktop.previewLink(shell.route, interaction.targetId, interaction.url);
-                        interaction.close();
-                    }
-                }
                 CordsButton {
                     id: submitAction
                     objectName: "submitInteraction"

@@ -148,17 +148,20 @@ if (-not $QtPrefix -and (Test-Path -LiteralPath (Join-Path $defaultQtPrefix 'bin
 if (-not $QtPrefix -or -not (Test-Path -LiteralPath (Join-Path $QtPrefix 'bin\qmake.exe') -PathType Leaf)) {
     Install-MissingPrerequisite 'Qt 6.10.3 MSVC SDK is required. WinGet supplies aqt; aqt then downloads the pinned Qt SDK.' 'miurahr.aqtinstall' @(
         'winget install --exact --id miurahr.aqtinstall --source winget --version 3.3.0'
-        ('aqt install-qt windows desktop 6.10.3 ' + $qtArchitecture + ' --outputdir "$env:LOCALAPPDATA\Cords\Qt" --archives qtbase qtdeclarative qtsvg qttools qttranslations')
+        ('aqt install-qt windows desktop 6.10.3 ' + $qtArchitecture + ' --outputdir "$env:LOCALAPPDATA\Cords\Qt" --archives qtbase qtdeclarative qtsvg qttools qttranslations qtmultimedia -m qtmultimedia')
     ) @('--version', '3.3.0') 'aqt'
     $aqt = Get-Command aqt -ErrorAction SilentlyContinue
     if (-not $aqt) { throw 'aqt installation completed but aqt is unavailable. Reopen PowerShell and retry.' }
     Write-Host "==> Installing Qt 6.10.3 ($qtArchitecture) into $qtInstallRoot"
     Invoke-Native $aqt.Source @('install-qt', 'windows', 'desktop', '6.10.3', $qtArchitecture,
-        '--outputdir', $qtInstallRoot, '--archives', 'qtbase', 'qtdeclarative', 'qtsvg', 'qttools', 'qttranslations')
+        '--outputdir', $qtInstallRoot, '--archives', 'qtbase', 'qtdeclarative', 'qtsvg', 'qttools', 'qttranslations', 'qtmultimedia', '-m', 'qtmultimedia')
     $QtPrefix = $defaultQtPrefix
     if (-not (Test-Path -LiteralPath (Join-Path $QtPrefix 'bin\qmake.exe') -PathType Leaf)) { throw "Qt installation did not produce $QtPrefix\bin\qmake.exe; inspect the installer output." }
     $env:CORDS_QT_PREFIX = $QtPrefix
     Write-Host "==> Using Qt SDK: $QtPrefix (automatically detected on subsequent runs)"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $QtPrefix 'lib\cmake\Qt6Multimedia\Qt6MultimediaConfig.cmake') -PathType Leaf)) {
+    throw "This Qt SDK lacks Qt Multimedia. Add qtmultimedia to the matching Qt 6.10.3 SDK or pass -QtPrefix with a complete SDK. See build-scripts/requirements/windows-client.ps1.txt."
 }
 if (-not $PSBoundParameters.ContainsKey('Profile') -and $env:CORDS_QT_PROFILE) { $Profile = $env:CORDS_QT_PROFILE }
 if ($Profile -notin @('release', 'dev')) { throw 'CORDS_QT_PROFILE must be release or dev' }

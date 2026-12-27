@@ -14,7 +14,7 @@ Setup (run explicitly; this script does not install packages):
   python3 -m venv "$HOME/.local/share/cords-build-tools"
   "$HOME/.local/share/cords-build-tools/bin/python" -m pip install cmake aqtinstall==3.3.0
   export PATH="$HOME/.local/share/cords-build-tools/bin:$PATH"
-  aqt install-qt mac desktop 6.10.3 clang_64 --outputdir "$HOME/Qt" --archives qtbase qtdeclarative qtsvg qttools qttranslations
+  aqt install-qt mac desktop 6.10.3 clang_64 --outputdir "$HOME/Qt" --archives qtbase qtdeclarative qtsvg qttools qttranslations qtmultimedia -m qtmultimedia
   export CORDS_QT_PREFIX="$HOME/Qt/6.10.3/macos"
 QT_ROOT_DIR is also accepted. Use xcodebuild -license to review an outstanding
 Xcode license; accept it yourself with the permissions required by your Mac.

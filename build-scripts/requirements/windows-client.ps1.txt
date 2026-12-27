@@ -15,7 +15,7 @@ Setup commands (review before running):
 For ARM64, also add Microsoft.VisualStudio.Component.VC.Tools.ARM64 to that workload.
   winget install --exact --id miurahr.aqtinstall --source winget --version 3.3.0
 For x64 Qt:
-  aqt install-qt windows desktop 6.10.3 win64_msvc2022_64 --outputdir "$env:LOCALAPPDATA\Cords\Qt" --archives qtbase qtdeclarative qtsvg qttools qttranslations
+  aqt install-qt windows desktop 6.10.3 win64_msvc2022_64 --outputdir "$env:LOCALAPPDATA\Cords\Qt" --archives qtbase qtdeclarative qtsvg qttools qttranslations qtmultimedia -m qtmultimedia
 For ARM64 use win64_msvc2022_arm64_cross_compiled instead.
 Set CORDS_QT_PREFIX (or -QtPrefix / QT_ROOT_DIR) to the SDK containing bin\qmake.exe;
 the default user-local Cords\Qt installation is detected automatically.

@@ -79,6 +79,23 @@ async fn packaged_admin_fixture() -> Result<()> {
     peer.stage_send_with_attachments(&lobby, "Three verified files", files)
         .await?;
     peer.flush().await?;
+    let movie = std::env::var_os("CORDS_TEST_INLINE_MP4");
+    if let Some(path) = &movie {
+        let bytes = std::fs::read(path)?;
+        anyhow::ensure!(bytes.len() <= 1024 * 1024 && bytes.get(4..8) == Some(b"ftyp"));
+        let file = peer
+            .upload_attachment(
+                lobby.parse()?,
+                u64::try_from(bytes.len())?,
+                "sample.mp4".into(),
+                "video/mp4".into(),
+                &bytes[..],
+            )
+            .await?;
+        peer.stage_send_with_attachments(&lobby, "Video fixture https://example.org", vec![file])
+            .await?;
+        peer.flush().await?;
+    }
     peer.publish_key_package().await?;
     admin.publish_key_package().await?;
     owner.synchronize().await?;
@@ -198,7 +215,21 @@ async fn packaged_admin_fixture() -> Result<()> {
     }
 
     socket.abort();
-    if std::fs::read_to_string(root.join("stop"))?.trim() == "clipboard" {
+    let purpose = std::fs::read_to_string(root.join("stop"))?;
+    if purpose.trim() == "inline" {
+        anyhow::ensure!(movie.is_some());
+        let history = peer.history(&lobby).await?;
+        anyhow::ensure!(history.iter().any(|m| {
+            m.attachments
+                .iter()
+                .any(|file| file.filename == "sample.mp4")
+        }));
+        anyhow::ensure!(history.iter().any(|m| {
+            m.attachments
+                .iter()
+                .any(|file| file.filename == "badge.png")
+        }));
+    } else if purpose.trim() == "clipboard" {
         let delivered = peer.history(&lobby).await?;
         let mut from_owner = delivered
             .iter()

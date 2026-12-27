@@ -78,7 +78,6 @@ pub(super) enum Command {
     StageAttachments(String, Vec<String>),
     PastePng(String, Zeroizing<Vec<u8>>),
     RemoveAttachment(String, String),
-    PreviewLink(String, String, String),
     SaveAttachment(String, String, String, Option<String>),
     Sync,
     Directory(String),
@@ -174,6 +173,7 @@ impl LockSignal {
 
 #[derive(Default)]
 pub(super) struct TransferSignal {
+    pub(super) inline: crate::inline::Exchange,
     pub(super) preview: Mutex<Option<ffi::FilePreview>>,
     // Store the active ID and its cancellation bit in one atomic so a
     // delayed click cannot cancel a new transfer or erase its cancellation.
@@ -251,6 +251,7 @@ pub(super) fn default_preferences() -> ffi::Preferences {
         lock_on_os_lock: true,
         notifications: true,
         notification_previews: false,
+        link_previews: false,
         do_not_disturb: false,
     }
 }
@@ -514,6 +515,8 @@ impl Worker {
         let mut draft_tick = tokio::time::interval(Duration::from_millis(350));
         draft_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut previous = Instant::now();
+        let signal = worker.transfers.clone();
+        let mut inline_job = tokio::task::JoinSet::new();
         loop {
             phase.set("live subscription maintenance");
             if stopping.load(Ordering::Acquire) {
@@ -562,7 +565,6 @@ impl Worker {
                         Command::Interact(..) => "message interaction",
                         Command::Send(..) => "outgoing submission",
                         Command::StageAttachments(..) | Command::PastePng(..) => "attachment staging",
-                        Command::PreviewLink(..) => "website preview",
                         Command::SaveAttachment(..) => "attachment retrieval",
                         Command::SaveChannelOverride(..) => "channel permissions",
                         Command::Sync => "manual synchronization",
@@ -584,6 +586,30 @@ impl Worker {
                     for _ in 0..127 {
                         let Ok(event) = events.try_recv() else { break };
                         worker.live_pending.extend(worker.live.receive(event));
+                    }
+                }
+                () = signal.inline.changed.notified() => {
+                    inline_job.abort_all();
+                    if let Some(request) = signal.inline.pending() {
+                        phase.set("inline preview");
+                        let prepared = tokio::select! {
+                            biased;
+                            () = lock.wait() => {
+                                worker.priority_close(&lock, &mut input).await;
+                                continue;
+                            }
+                            item = request.prepare(&worker.view, worker.client.as_mut()) => item,
+                        };
+                        if signal.inline.current(request.ticket) {
+                            inline_job.spawn(async move { request.complete(prepared).await });
+                        }
+                    }
+                }
+                Some(result) = inline_job.join_next(), if !inline_job.is_empty() => {
+                    match result {
+                        Ok((request, item)) => signal.inline.finish(&worker.view, &request, item),
+                        Err(error) if error.is_panic() => signal.inline.clear(),
+                        Err(_) => {}
                     }
                 }
                 _ = tick.tick() => {
@@ -736,15 +762,6 @@ impl Worker {
                                 .is_some()),
                         "Conversation changed before opening the attachment"
                     );
-                    ensure!(
-                        item.remote_url.is_empty()
-                            || self
-                                .view
-                                .messages
-                                .iter()
-                                .any(|m| m.actionable && m.link == item.remote_url),
-                        "Website link changed"
-                    );
                     *self
                         .transfers
                         .preview
@@ -830,6 +847,7 @@ impl Worker {
     }
 
     fn publish(&self) {
+        self.transfers.inline.revalidate(&self.view);
         let policy = self.policy.as_ref().map_or(3, |policy| {
             u8::from(policy.lock_on_os_lock) | (u8::from(policy.lock_on_suspend) << 1)
         });
@@ -1209,6 +1227,7 @@ impl Worker {
     async fn close(&mut self, sign_out: bool) {
         self.live.clear();
         self.live_pending.clear();
+        self.transfers.inline.clear();
         self.transfer_jobs.shutdown().await;
         if let Ok(mut preview) = self.transfers.preview.lock() {
             *preview = None;
@@ -1968,50 +1987,6 @@ impl Worker {
                     .await?;
                 self.view.notice = "Accepted by server".into();
             }
-            Command::PreviewLink(route, message, url) => {
-                ensure!(self.transfer_jobs.is_empty(), "Another transfer is active");
-                ensure!(
-                    route == self.view.route && !url.is_empty(),
-                    "Conversation changed"
-                );
-                let body = self
-                    .view
-                    .messages
-                    .iter()
-                    .find(|m| m.id == message && m.link == url && m.actionable)
-                    .context("Message link changed")?
-                    .body
-                    .clone();
-                self.transfer_serial = self.transfer_serial.wrapping_add(1).max(1);
-                let id = self.transfer_serial;
-                self.transfers.activate(id);
-                let account = self.view.account.clone();
-                let server = self.view.server.clone();
-                self.view.transfer_id = id;
-                self.view.transfer_kind = "Fetching website title".into();
-                self.view.transfer_route.clone_from(&route);
-                self.view.transfer_server.clone_from(&server);
-                self.view.transfer_file = 1;
-                self.view.transfer_files = 1;
-                self.view.transfer_done = 0;
-                self.view.transfer_total = 0;
-                let cancel = self.transfers.clone();
-                self.transfer_jobs.spawn(async move {
-                    let text = tokio::select! {
-                        biased;
-                        () = cancel.wait(id) => anyhow::bail!("Website preview cancelled"),
-                        result = cords_client_core::links::fetch(&body,&url) => result?,
-                    };
-                    Ok(AttachmentCompletion::Preview(ffi::FilePreview {
-                        account,
-                        server,
-                        route,
-                        remote_url: url,
-                        text,
-                        ..Default::default()
-                    }))
-                });
-            }
             Command::SaveAttachment(route, message, object, destination) => {
                 ensure!(
                     self.transfer_jobs.is_empty(),
@@ -2495,6 +2470,7 @@ impl Worker {
                 ] {
                     value[key] = field;
                 }
+                value["linkPreviews"] = serde_json::json!(preferences.link_previews);
                 let notifications = value
                     .as_object_mut()
                     .context("Invalid preference document")?
@@ -3577,6 +3553,7 @@ fn preferences(value: &serde_json::Value) -> ffi::Preferences {
         .pointer("/notifications/enabled")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
+    result.link_previews = value["linkPreviews"].as_bool().unwrap_or(false);
     result.notification_previews = value
         .pointer("/notifications/previews")
         .and_then(serde_json::Value::as_bool)
@@ -3670,6 +3647,8 @@ mod navigation_tests {
         let mut first = registry.create("First", first_password, false).await?;
         let first_id = first.status().account_id;
         let mut value = first.ui_preferences();
+        assert!(!super::preferences(&value).link_previews);
+        value["linkPreviews"] = serde_json::json!(true);
         value["qtNavigation"] = serde_json::json!({"serverOrder": ["private-navigation-marker-a", "shared"], "channels": {"shared": "first-channel"}});
         first.save_ui_preferences(value.clone()).await?;
         first.shutdown().await;
@@ -3685,12 +3664,14 @@ mod navigation_tests {
         assert!(registry.unlock(&first_id, second_password).await.is_err());
         let first = registry.unlock(&first_id, first_password).await?;
         assert_eq!(first.ui_preferences(), value);
+        assert!(super::preferences(&first.ui_preferences()).link_previews);
         // Presentation IDs do not create server memberships or credentials.
         assert!(first.servers().is_empty());
         assert!(first.identity_view()["membership"].is_null());
         first.shutdown().await;
         let second = registry.unlock(&second_id, second_password).await?;
         assert_eq!(second.ui_preferences(), second_value);
+        assert!(!super::preferences(&second.ui_preferences()).link_previews);
         assert!(second.servers().is_empty());
         second.shutdown().await;
         Ok(())

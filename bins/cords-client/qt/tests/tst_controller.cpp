@@ -2,6 +2,7 @@
 #include "rowfilter.h"
 #include "platformevents.h"
 #include "jxlimage.h"
+#include "inlinemedia.h"
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QClipboard>
@@ -34,6 +35,7 @@ private slots:
         qmlRegisterUncreatableType<Controller>("Cords", 1, 0, "Controller", "Test owned");
         qmlRegisterUncreatableType<Rows>("Cords", 1, 0, "Rows", "Test owned");
         qmlRegisterType<RowFilter>("Cords", 1, 0, "RowFilter");
+        qmlRegisterType<InlineMedia>("Cords", 1, 0, "InlineMedia");
         qmlRegisterType<JxlImage>("Cords", 1, 0, "JxlImage");
         const auto qmlPath = QStringLiteral(CORDS_QML_DIR);
         qmlRegisterSingletonType(QUrl::fromLocalFile(qmlPath + "/Theme.qml"), "Cords", 1, 0, "Theme");
@@ -552,6 +554,39 @@ private slots:
         item->setParentItem(nullptr);
         QThreadPool::globalInstance()->waitForDone();
     }
+    void websiteCardRequiresConsentAndClearsOnOptOut() {
+        QTemporaryDir state;
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.state().isEmpty(), 5000);
+        controller.m_poll.stop();
+        controller.m_state = {{"unlocked", true}, {"account", "a"}, {"server", "s"},
+                              {"route", "channel"}, {"connected", true}};
+        const QString url = "https://example.org";
+        // A cache hit exercises the real rendering path without contacting a website.
+        controller.m_titles.insert(url, "<b>Unverified title</b>");
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/MessagePreview.qml"));
+        QScopedPointer<QObject> card(component.createWithInitialProperties({
+            {"desktop", QVariant::fromValue(&controller)}, {"messageId", "ref"},
+            {"route", "channel"}, {"inView", true}, {"website", url}}));
+        QVERIFY2(card, qPrintable(component.errorString()));
+        auto *surface = card->findChild<InlineMedia *>("inlineSurface");
+        QVERIFY(surface);
+        QVERIFY(!card->property("permitted").toBool());
+        QVERIFY(!controller.requestInline(surface, "channel", "ref", {}, url));
+        controller.m_state["preferences"] = QVariantMap{{"linkPreviews", true}};
+        emit controller.stateChanged();
+        QTRY_COMPARE(surface->title(), controller.m_titles[url]);
+        auto *label = card->findChild<QObject *>("previewCaption");
+        QVERIFY(label);
+        QCOMPARE(label->property("text").toString(), controller.m_titles[url]);
+        QCOMPARE(label->property("textFormat").toInt(), int(Qt::PlainText));
+        controller.m_state["preferences"] = QVariantMap{{"linkPreviews", false}};
+        emit controller.stateChanged();
+        QVERIFY(!surface->loaded() && surface->title().isEmpty());
+        QVERIFY(!card->property("permitted").toBool());
+    }
+
     void interactionDialogsClearOnNavigation() {
         QTemporaryDir state;
         Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
@@ -572,13 +607,11 @@ private slots:
         auto *dialog = shell->findChild<QObject *>("messageInteraction");
         QVERIFY(dialog);
         const QVariant row = QVariantMap{{"id", "reference"}, {"link", "https://example.org"}};
-        QVERIFY(QMetaObject::invokeMethod(dialog, "begin", Q_ARG(QVariant, QString("Preview link")), Q_ARG(QVariant, row)));
+        QVERIFY(QMetaObject::invokeMethod(dialog, "begin", Q_ARG(QVariant, QString("Reply")), Q_ARG(QVariant, row)));
         QTRY_VERIFY(dialog->property("visible").toBool());
-        QCOMPARE(dialog->property("url").toString(), QString("https://example.org"));
         controller.m_state["route"] = "channel-b";
         emit controller.stateChanged();
         QTRY_VERIFY(!dialog->property("visible").toBool());
-        QVERIFY(dialog->property("url").toString().isEmpty());
         QVERIFY(dialog->property("targetId").toString().isEmpty());
         QVERIFY(QMetaObject::invokeMethod(dialog, "begin", Q_ARG(QVariant, QString("Reply")), Q_ARG(QVariant, row)));
         QTRY_VERIFY(dialog->property("visible").toBool());
@@ -593,7 +626,7 @@ private slots:
         emit controller.stateChanged();
         QTRY_VERIFY(!dialog->property("visible").toBool());
         controller.m_state["error"] = "";
-        emit controller.linkReady("https://example.org", "<b>untrusted</b>");
+        emit controller.previewReady({}, "<b>untrusted</b>");
         auto *viewer = shell->findChild<QObject *>("attachmentViewer");
         auto *text = shell->findChild<QObject *>("attachmentPlainText");
         QVERIFY(viewer && text);
@@ -998,6 +1031,70 @@ private slots:
         owner.lockAccount();
         admin.lockAccount();
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !admin.busy(), 30000);
+    }
+
+    void liveInlineMedia() {
+        const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
+        if (!qEnvironmentVariableIsSet("CORDS_TEST_INLINE_MP4") || root.isEmpty() || QGuiApplication::platformName() != "offscreen")
+            QSKIP("Requires disposable inline media fixture");
+        QFile file(root + "/ready.json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto ready = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(ready["fixture"].toString(), QString("desktop-admin-v1"));
+        Controller owner(root + "/owner", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state().isEmpty(), 10000);
+        owner.unlockAccount(ready["owner"].toString(), "Local admin desktop fixture 84136!");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["unlocked"].toBool(), 30000);
+        // Vault opening restores cached history before the network is ready.
+        QTRY_VERIFY_WITH_TIMEOUT(owner.state()["connected"].toBool()
+            && owner.state()["supportsAttachments"].toBool(), 30000);
+        QString lobby;
+        for (int i = 0; i < owner.channels()->rowCount(); ++i) {
+            const auto row = owner.channels()->get(i);
+            if (row["name"] == "Lobby") lobby = row["id"].toString();
+        }
+        QVERIFY(!lobby.isEmpty());
+        owner.selectChannel(lobby);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["route"] == lobby, 30000);
+        QVERIFY(!owner.state()["preferences"].toMap()["linkPreviews"].toBool());
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));
+        QQuickWindow window;
+        QScopedPointer<QObject> shell(component.createWithInitialProperties({{"desktop", QVariant::fromValue(&owner)}}));
+        QVERIFY2(shell, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(shell.data());
+        QVERIFY(item);
+        window.resize(1320, 1450);
+        item->setParentItem(window.contentItem());
+        item->setSize(window.size());
+        window.show();
+        emit owner.stateChanged();
+        QList<QPointer<InlineMedia>> active;
+        const std::function<void(QQuickItem *)> collect = [&](QQuickItem *parent) {
+            if (auto *surface = qobject_cast<InlineMedia *>(parent); surface && surface->loaded())
+                active.push_back(surface);
+            for (auto *child : parent->childItems()) collect(child);
+        };
+        const auto visibleMedia = [&] {
+            active.clear();
+            collect(item);
+            return active.size();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(visibleMedia(), 2, 30000);
+        auto image = active[0]->movie() ? active[1] : active[0];
+        auto video = active[0]->movie() ? active[0] : active[1];
+        QVERIFY(image && image->hasFrame() && !image->failed() && !image->movie());
+        QVERIFY(video && video->movie() && !video->playing() && video->muted());
+        QVERIFY(owner.m_titles.isEmpty());
+        video->toggle();
+        QTRY_VERIFY_WITH_TIMEOUT(video && video->hasFrame() && video->playing(), 15000);
+        QVERIFY(video->muted());
+        video->toggle();
+        QTRY_VERIFY(!video->playing());
+        owner.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool(), 10000);
+        QTRY_VERIFY(!video || !video->loaded());
+        QTRY_VERIFY(!image || !image->loaded());
     }
 
     void liveClipboardAndFileDelivery() {

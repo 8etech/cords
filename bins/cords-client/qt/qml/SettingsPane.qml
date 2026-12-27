@@ -280,6 +280,33 @@ Item {
                         CordsCheck {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
+                            id: linkPreviews
+                            objectName: "linkPreviewSetting"
+                            text: "Show website previews in chat"
+                            checked: !!page.draft.linkPreviews
+                            onToggled: page.change("linkPreviews", checked)
+                            Accessible.description: linkPrivacy.text
+                            ToolTip {
+                                objectName: "linkPreviewPrivacyTip"
+                                visible: linkPreviews.hovered || linkPreviews.visualFocus
+                                delay: 400
+                                x: 0
+                                y: linkPreviews.height + 4
+                                width: Math.min(380, linkPreviews.width)
+                                text: "Turn off website previews to keep your IP address private from external websites. Cords attachments still appear."
+                                palette.toolTipBase: Theme.elevated
+                                palette.toolTipText: Theme.text
+                            }
+                        }
+                        CordsLabel {
+                            id: linkPrivacy
+                            Layout.fillWidth: true
+                            color: Theme.secondary
+                            text: "Previews share your IP address and the requested path with websites outside your Cords server, even in encrypted channels. Turning previews off keeps Cords images and videos in chat."
+                        }
+                        CordsCheck {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             text: "Genericize locked account image"
                             checked: !!page.draft.genericize
                             onToggled: page.change("genericize", checked)

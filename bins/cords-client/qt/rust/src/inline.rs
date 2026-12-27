@@ -1,0 +1,246 @@
+//! One outstanding visible preview. No UI command completion, outbox change or URL supplied as media.
+use crate::{Desktop, ffi, preview, runtime::Scope};
+use cords_client_core::client::{Client, PreparedAttachmentDownload};
+use std::sync::Mutex;
+use tokio::sync::Notify;
+
+#[derive(Clone)]
+pub(super) struct Request {
+    pub(super) ticket: u64,
+    scope: Scope,
+    message: String,
+    object: String,
+    link: String,
+}
+#[derive(Default)]
+struct Slot {
+    request: Option<Request>,
+    result: Option<ffi::FilePreview>,
+}
+#[derive(Default)]
+pub(super) struct Exchange {
+    slot: Mutex<Slot>,
+    pub(super) changed: Notify,
+}
+impl Exchange {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(super) fn pending(&self) -> Option<Request> {
+        self.slot().request.clone()
+    }
+    pub(super) fn current(&self, ticket: u64) -> bool {
+        self.slot()
+            .request
+            .as_ref()
+            .is_some_and(|r| r.ticket == ticket)
+    }
+    pub(super) fn clear(&self) {
+        *self.slot() = Slot::default();
+        self.changed.notify_one();
+    }
+    pub(super) fn revalidate(&self, view: &ffi::Snapshot) {
+        let mut slot = self.slot();
+        if slot.request.as_ref().is_some_and(|r| r.row(view).is_none()) {
+            *slot = Slot::default();
+            self.changed.notify_one();
+        }
+    }
+    pub(super) fn finish(&self, view: &ffi::Snapshot, request: &Request, mut item: ffi::FilePreview) {
+        let mut slot = self.slot();
+        if slot
+            .request
+            .as_ref()
+            .is_some_and(|r| r.ticket == request.ticket)
+        {
+            if request.row(view).is_none() {
+                *slot = Slot::default();
+                return;
+            }
+            item.ticket = request.ticket;
+            slot.result = Some(item);
+        }
+    }
+}
+
+impl Desktop {
+    pub fn request_inline(
+        &self,
+        ticket: u64,
+        route: String,
+        message: String,
+        object: String,
+        link: String,
+    ) -> bool {
+        if ticket == 0 || self.lock.pending() || object.is_empty() == link.is_empty() {
+            return false;
+        }
+        let Ok(scope) = self.scope.lock() else {
+            return false;
+        };
+        if scope.account.is_empty() || scope.route != route {
+            return false;
+        }
+        let inline = &self.transfers.inline;
+        let mut slot = inline.slot();
+        if slot.request.is_some() {
+            return false;
+        }
+        slot.request = Some(Request {
+            ticket,
+            scope: scope.clone(),
+            message,
+            object,
+            link,
+        });
+        inline.changed.notify_one();
+        true
+    }
+    pub fn cancel_inline(&self) {
+        self.transfers.inline.clear();
+    }
+    pub fn inline_active(&self) -> bool {
+        self.transfers.inline.slot().request.is_some()
+    }
+    pub fn take_inline(&self) -> Vec<ffi::FilePreview> {
+        let Ok(scope) = self.scope.lock() else {
+            return Vec::new();
+        };
+        let mut slot = self.transfers.inline.slot();
+        let Some(result) = slot.result.take() else {
+            return Vec::new();
+        };
+        let Some(req) = slot.request.take() else {
+            return Vec::new();
+        };
+        if self.lock.pending()
+            || scope.account != req.scope.account
+            || scope.server != req.scope.server
+            || scope.route != req.scope.route
+        {
+            return Vec::new();
+        }
+        vec![result]
+    }
+}
+
+pub(super) enum Prepared {
+    Attachment(Box<PreparedAttachmentDownload>),
+    Website(String),
+}
+impl Request {
+    fn row<'a>(&self, view: &'a ffi::Snapshot) -> Option<&'a ffi::MessageRow> {
+        if !view.unlocked
+            || view.burned
+            || view.revoked
+            || view.account != self.scope.account
+            || view.server != self.scope.server
+            || view.route != self.scope.route
+        {
+            return None;
+        }
+        view.messages.iter().find(|m| {
+            m.actionable
+                && !m.deleted
+                && m.id == self.message
+                && if self.object.is_empty() {
+                    view.preferences.link_previews && !self.link.is_empty() && self.link == m.link
+                } else {
+                    m.attachments
+                        .iter()
+                        .any(|f| f.id == self.object && f.size <= preview::MAX_BYTES as u64)
+                }
+        })
+    }
+    pub(super) async fn prepare(
+        &self,
+        view: &ffi::Snapshot,
+        client: Option<&mut Client>,
+    ) -> Option<Prepared> {
+        let m = self.row(view)?;
+        let client = client?;
+        client.cached_channel_name(&self.scope.server, &self.scope.route)?;
+        if self.object.is_empty() {
+            return Some(Prepared::Website(m.body.clone()));
+        }
+        client
+            .prepare_attachment_download(
+                &self.scope.route,
+                &self.message,
+                self.object.parse().ok()?,
+            )
+            .await
+            .ok()
+            .map(|d| Prepared::Attachment(Box::new(d)))
+    }
+    pub(super) async fn complete(self, prepared: Option<Prepared>) -> (Self, ffi::FilePreview) {
+        let result = match prepared {
+            Some(Prepared::Website(body)) => cords_client_core::links::fetch(&body, &self.link)
+                .await
+                .ok()
+                .map(|text| ffi::FilePreview {
+                    text,
+                    ..Default::default()
+                }),
+            Some(Prepared::Attachment(download)) => tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                preview::inline(*download),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok),
+            None => None,
+        };
+        (self, result.unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn external_preview_is_opt_in_and_rechecked_at_publication() {
+        let mut view = crate::runtime::empty_snapshot();
+        view.unlocked = true;
+        view.account = "owner".into();
+        view.server = "fixture".into();
+        view.route = "public".into();
+        let req = Request {
+            scope: Scope {
+                account: view.account.clone(),
+                server: view.server.clone(),
+                route: view.route.clone(),
+            },
+            message: "id".into(),
+            ticket: 2,
+            link: "https://example.org".into(),
+            object: String::new(),
+        };
+        view.messages.push(ffi::MessageRow {
+            id: req.message.clone(),
+            link: req.link.clone(),
+            actionable: true,
+            ..Default::default()
+        });
+        assert!(req.row(&view).is_none());
+        view.preferences.link_previews = true;
+        assert!(req.row(&view).is_some());
+        let e = Exchange::default();
+        e.slot().request = Some(req.clone());
+        view.preferences.link_previews = false;
+        e.revalidate(&view);
+        e.finish(&view, &req, ffi::FilePreview::default());
+        assert!(!e.current(2) && e.slot().result.is_none());
+        view.preferences.link_previews = true;
+        view.messages[0].deleted = true;
+        assert!(req.row(&view).is_none());
+        view.messages[0].deleted = false;
+        view.account = "other".into();
+        assert!(req.row(&view).is_none());
+        view.account = "owner".into();
+        view.unlocked = false;
+        assert!(req.row(&view).is_none());
+    }
+}
