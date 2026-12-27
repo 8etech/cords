@@ -1087,10 +1087,13 @@ private slots:
         QVERIFY(image && image->hasFrame() && !image->failed() && !image->movie());
         QVERIFY(video && video->movie() && !video->playing() && video->muted());
         QVERIFY(owner.m_titles.isEmpty());
-        video->toggle();
+        auto *play = video->findChild<QObject *>("inlinePlay");
+        auto *pause = video->parentItem()->findChild<QObject *>("inlinePlayback");
+        QVERIFY(play && pause);
+        QVERIFY(QMetaObject::invokeMethod(play, "click"));
         QTRY_VERIFY_WITH_TIMEOUT(video && video->hasFrame() && video->playing(), 15000);
         QVERIFY(video->muted());
-        video->toggle();
+        QVERIFY(QMetaObject::invokeMethod(pause, "click"));
         QTRY_VERIFY(!video->playing());
         QTRY_VERIFY(video->seekable() && video->duration() >= 5000);
         video->seek(3000);

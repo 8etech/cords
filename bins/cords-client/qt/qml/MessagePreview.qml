@@ -96,6 +96,7 @@ Rectangle {
             CordsButton {
                 anchors.centerIn: parent
                 visible: media.movie && !media.playing
+                objectName: "inlinePlay"
                 text: "Play video"
                 onClicked: media.toggle()
             }
@@ -103,6 +104,7 @@ Rectangle {
         RowLayout {
             visible: !card.external && media.movie && !media.failed
             CordsButton {
+                objectName: "inlinePlayback"
                 text: media.playing ? "Pause" : "Play"
                 onClicked: media.toggle()
             }
@@ -124,6 +126,8 @@ Rectangle {
                 onPressedChanged: if (!pressed && enabled) media.seek(position * to)
                 Accessible.name: "Video position"
                 palette.highlight: Theme.accent
+                palette.button: Theme.secondary
+                palette.mid: Theme.controlBorder
             }
             CordsLabel {
                 visible: panel.width > 310

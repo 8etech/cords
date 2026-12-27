@@ -94,6 +94,12 @@ foreach(source IN LISTS QML_SOURCES)
     set_source_files_properties("${source}" PROPERTIES QT_RESOURCE_ALIAS "${name}")
 endforeach()
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+# Qt 6.10.3/MSVC can generate the Play handler before regenerating
+# Cords.qmltypes during an incremental build. Stale method indices fault
+# on click. Resolve this component's methods at runtime as in Qt tests.
+if(MSVC)
+    set_source_files_properties(qml/MessagePreview.qml PROPERTIES QT_QML_SKIP_CACHEGEN TRUE)
+endif()
 qt_add_qml_module(Cords URI Cords VERSION 1.0 QML_FILES ${QML_SOURCES})
 qt_add_resources(Cords "cords-icon" PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets"
     FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/128x128.png")
