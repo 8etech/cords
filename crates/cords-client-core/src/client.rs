@@ -4903,6 +4903,33 @@ impl Client {
         self.open_cached_message(server, route, message, &sealed)
     }
 
+    async fn cached_batch(
+        &self,
+        server: &str,
+        route: &str,
+        batch: &[(String, i64)],
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT message_id,sealed FROM message_cache WHERE server_id=",
+        );
+        query
+            .push_bind(server)
+            .push(" AND route_id=")
+            .push_bind(route)
+            .push(" AND message_id IN (");
+        let mut list = query.separated(",");
+        for (id, _) in batch {
+            list.push_bind(id);
+        }
+        query.push(")");
+        Ok(query
+            .build_query_as()
+            .fetch_all(self.store.pool())
+            .await?
+            .into_iter()
+            .collect())
+    }
+
     fn open_cached_message(
         &self,
         server: &str,
@@ -5007,25 +5034,7 @@ impl Client {
         // query does not define display order. Bind every ciphertext to its
         // original cache context before applying edits or other decorations.
         for batch in rows.chunks(32) {
-            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT message_id,sealed FROM message_cache WHERE server_id=",
-            );
-            query
-                .push_bind(server)
-                .push(" AND route_id=")
-                .push_bind(route)
-                .push(" AND message_id IN (");
-            let mut list = query.separated(",");
-            for (id, _) in batch {
-                list.push_bind(id);
-            }
-            query.push(")");
-            let mut sealed: BTreeMap<String, Vec<u8>> = query
-                .build_query_as()
-                .fetch_all(self.store.pool())
-                .await?
-                .into_iter()
-                .collect();
+            let mut sealed = self.cached_batch(server, route, batch).await?;
             for (id, sequence) in batch {
                 let ciphertext = sealed.remove(id).context("Missing cached message")?;
                 let raw = self.open_cached_message(server, route, id, &ciphertext)?;

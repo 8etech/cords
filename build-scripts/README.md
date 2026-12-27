@@ -182,6 +182,31 @@ run `Cords.exe` on a Windows x64 machine with the Microsoft Visual C++
 cross build compiles Windows test executables and uses Linux Qt tools for QML
 lint; it does not require Wine or PowerShell. Run those tests on Windows.
 
+### Verifying desktop runtime dependencies
+
+Test from a fresh extraction with Qt SDK paths removed from the process
+environment. On Windows, verify the matching Microsoft Visual C++ runtime
+is installed or supplied by the deployment. During playback, check that
+Qt6Multimedia, the FFmpeg plugin, avcodec, avformat, avutil and swresample
+load from the package. Include the complete plugins directory.
+
+On Linux, inspect `ldd` on the trusted package's `bin/Cords`,
+`plugins/multimedia/libffmpegmediaplugin.so` and the selected platform
+plugin. Resolve missing system dependencies for the actual desktop. An
+offscreen launch alone misses these. For example, Ubuntu 26.04 on WSLg
+needed the following additional system packages for X11 in the test
+environment. Other desktops may already supply them.
+
+```text
+libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-util1 libxcb-image0
+libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xkb1
+```
+
+Wayland and X11 are separate launch checks. Verify real playback and sound
+on the intended desktop, including its audio service and graphics driver.
+Keep the matching FFmpeg libraries with the application. Do not point the
+launcher at the build machine's SDK.
+
 ## macOS packages
 
 ```sh

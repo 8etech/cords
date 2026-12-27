@@ -299,9 +299,10 @@ mod tests {
                         protection::seal(&key, b"probe", &serde_json::to_vec(&projection)?)?;
                     bytes = sealed.len();
                     let saved = start.elapsed();
+                    let restore = std::time::Instant::now();
                     let loaded: Timeline =
                         serde_json::from_slice(&protection::open(&key, b"probe", &sealed)?)?;
-                    times.push((saved, start.elapsed() - saved));
+                    times.push((saved, restore.elapsed()));
                     assert_eq!(loaded.hidden.len(), projection.hidden.len());
                 }
                 times.sort_unstable();

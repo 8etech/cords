@@ -6,6 +6,7 @@ use std::{net::Ipv4Addr, time::Duration};
 const LIMIT: usize = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(8);
 
+#[must_use]
 pub fn candidate(text: &str) -> Option<&str> {
     text.split_whitespace().find(|s| parse(s).is_some())
 }
@@ -89,6 +90,10 @@ fn title(bytes: &[u8]) -> Result<String> {
 
 /// Only static explanations may cross the UI boundary. A network error
 /// can include the full URL or server-controlled text.
+///
+/// # Errors
+/// Rejects changed consent targets, non-public destinations, unsuccessful
+/// HTTPS connections and responses outside the preview policy.
 pub async fn fetch(body: &str, approved: &str) -> Result<String, &'static str> {
     if candidate(body) != Some(approved) {
         return Err("Message link changed");
@@ -117,6 +122,34 @@ pub async fn fetch(body: &str, approved: &str) -> Result<String, &'static str> {
     .map_err(|_| "Website preview timed out")?
 }
 
+fn request_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return "Website preview timed out";
+    }
+    if !error.is_connect() {
+        return "Website request failed";
+    }
+    // Classify only concrete causes. Never expose a raw transport error,
+    // certificate subject, address, or URL in a title card.
+    let mut cause = std::error::Error::source(error);
+    while let Some(e) = cause {
+        if let Some(rustls::Error::InvalidCertificate(_)) = e.downcast_ref::<rustls::Error>() {
+            return "Website certificate rejected";
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::ConnectionRefused {
+                return "Website connection refused";
+            }
+            if let Some(inner) = io.get_ref() {
+                cause = Some(inner);
+                continue;
+            }
+        }
+        cause = e.source();
+    }
+    "Secure connection failed"
+}
+
 // Only fetch can supply a destination in production. The test supplies its own
 // local TLS root and socket to exercise response handling without public traffic.
 async fn request(
@@ -143,15 +176,7 @@ async fn request(
         .header(header::ACCEPT_ENCODING, "identity")
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "Website preview timed out"
-            } else if e.is_connect() {
-                "Secure connection failed"
-            } else {
-                "Website request failed"
-            }
-        })?;
+        .map_err(|e| request_failure(&e))?;
     if response.remote_addr() != Some(addr) {
         return Err("Unexpected website address");
     }
@@ -192,7 +217,7 @@ async fn request(
 mod tests {
     use super::*;
     #[test]
-    fn narrow_link_policy() {
+    fn narrow_link_policy() -> Result<()> {
         assert_eq!(
             candidate("see https://example.org/path now"),
             Some("https://example.org/path")
@@ -226,14 +251,15 @@ mod tests {
             "224.1.1.1",
             "255.255.255.255",
         ] {
-            assert!(!permitted(ip.parse().unwrap()));
+            assert!(!permitted(ip.parse()?));
         }
         assert!(permitted(Ipv4Addr::new(1, 1, 1, 1)));
+        Ok(())
     }
     #[test]
-    fn bounded_inert_titles_only() {
+    fn bounded_inert_titles_only() -> Result<()> {
         assert_eq!(
-            title(b"<TITLE>Title</TITLE><script>ignored()</script>").unwrap(),
+            title(b"<TITLE>Title</TITLE><script>ignored()</script>")?,
             "Title"
         );
         for data in [
@@ -244,14 +270,13 @@ mod tests {
         ] {
             assert!(title(data).is_err());
         }
+        Ok(())
     }
     #[tokio::test]
     async fn approval_must_still_match() {
-        assert!(
-            fetch("https://example.org", "https://example.com")
-                .await
-                .unwrap_err()
-                .contains("changed")
+        assert_eq!(
+            fetch("https://example.org", "https://example.com").await,
+            Err("Message link changed")
         );
     }
 
@@ -274,6 +299,21 @@ mod tests {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = socket.local_addr()?;
         let url = Url::parse(&format!("https://preview.example.org:{}/post", addr.port()))?;
+        // This private TLS identity is not trusted by the website client.
+        // Exercise the actual stack without issuing any public request.
+        let serve = async {
+            let (stream, _) = socket.accept().await?;
+            ensure!(
+                acceptor.accept(stream).await.is_err(),
+                "unexpected TLS trust"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let call = request(Client::builder(), url.clone(), addr);
+        let (result, served) =
+            tokio::time::timeout(DEADLINE, async { tokio::join!(call, serve) }).await?;
+        served?;
+        assert_eq!(result.as_deref(), Err(&"Website certificate rejected"));
         let root = reqwest::Certificate::from_der(identity.cert.der())?;
         for (response, expected) in [
             (
