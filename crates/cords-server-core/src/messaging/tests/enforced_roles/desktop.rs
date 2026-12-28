@@ -735,6 +735,42 @@ async fn display_order_and_private_activity() -> Result<()> {
             .contains(&author)
     );
     assert!(right.view(&peer_id, &sid, &public).typing.is_empty());
+    // Revoke send authority while a real peer is typing. Wait for
+    // invalidation of both live sessions, not just the typing timeout.
+    right.input(&public, true);
+    eventually!(left.view(&author, &sid, &public).typing.contains(&peer_id));
+    owner
+        .change_role_policy(&request(
+            1,
+            RoleChange::SetChannelOverride {
+                channel_id: public.clone(),
+                role_id: cords_protocol::roles::DEFAULT_ROLE.into(),
+                rule: cords_protocol::roles::Override {
+                    allow: [].into(),
+                    deny: [Permission::SendMessages].into(),
+                },
+            },
+        ))
+        .await?;
+    eventually!(
+        !left.view(&author, &sid, &public).ready
+            && !right.view(&peer_id, &sid, &public).ready
+    );
+    assert!(left.view(&author, &sid, &public).typing.is_empty());
+    peer.synchronize().await?;
+    assert!(!peer.typing_allowed(&public));
+    assert!(!peer.shares_typing(&public));
+    assert!(peer.shares_availability());
+    left.clear();
+    right.clear();
+    peer.maintain_activity(&mut right, &public);
+    owner.maintain_activity(&mut left, &public);
+    eventually!(right.view(&peer_id, &sid, &public).available.contains(&author));
+    right.input(&public, true);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(left.view(&author, &sid, &public).ready);
+    assert!(left.view(&author, &sid, &public).typing.is_empty());
+
     owner.share_activity(None, false).await?;
     owner.share_activity(Some(&public), false).await?;
     owner.maintain_activity(&mut left, &public);
