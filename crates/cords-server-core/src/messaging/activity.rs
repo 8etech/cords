@@ -28,6 +28,45 @@ struct Lease {
     typing: Option<(String, Instant)>,
     last: Option<Instant>,
 }
+// Keep exact, authorized deadlines for this reader only. Changes to the
+// service-wide revision must never become a wire-visible change flag.
+#[derive(Default, PartialEq, Eq)]
+struct Visible {
+    online: BTreeMap<String, Instant>,
+    typing: BTreeMap<(String, String), Instant>,
+}
+impl Visible {
+    fn expire(&mut self, now: Instant) {
+        self.online.retain(|_, end| remaining(Some(*end), now) > 0);
+        self.typing.retain(|_, end| remaining(Some(*end), now) > 0);
+    }
+    fn rows(&self, now: Instant) -> Vec<Entry> {
+        let mut online = self.online.clone();
+        let mut rows = Vec::new();
+        for ((account, route), end) in &self.typing {
+            rows.push(Entry {
+                account: account.clone(),
+                online_ms: remaining(online.remove(account), now),
+                route: route.clone(),
+                typing_ms: remaining(Some(*end), now),
+            });
+        }
+        for (account, end) in online {
+            rows.push(Entry {
+                account,
+                online_ms: remaining(Some(end), now),
+                ..Entry::default()
+            });
+        }
+        rows
+    }
+}
+struct Reader {
+    revision: Option<u64>,
+    auth_due: Instant,
+    visible: Visible,
+}
+
 struct Connection {
     service: Service,
     key: String,
@@ -107,9 +146,12 @@ fn remaining(end: Option<Instant>, now: Instant) -> u32 {
 impl Connection {
     async fn run(self, mut socket: WebSocket, me: Lease) {
         let mut serial = 0;
-        let mut known = None;
+        let mut reader = Reader {
+            revision: None,
+            auth_due: Instant::now(),
+            visible: Visible::default(),
+        };
         let mut last = None;
-        let mut auth_due = Instant::now();
         let mut notices = self.service.0.notifications.subscribe();
         let mut sent = Instant::now();
         loop {
@@ -138,13 +180,13 @@ impl Connection {
             last = Some(now);
             let Ok(Ok(next)) = tokio::time::timeout(
                 Duration::from_secs(2),
-                self.exchange(&mut socket, &me, p, known, &mut auth_due, sent),
+                self.exchange(&mut socket, &me, p, &mut reader, sent),
             )
             .await
             else {
                 return;
             };
-            known = Some(next);
+            reader.revision = Some(next);
             sent = now;
         }
     }
@@ -181,8 +223,7 @@ impl Connection {
         socket: &mut WebSocket,
         me: &Lease,
         p: Pulse,
-        known: Option<u64>,
-        auth_due: &mut Instant,
+        reader: &mut Reader,
         sent: Instant,
     ) -> Result<u64> {
         let now = Instant::now();
@@ -194,11 +235,11 @@ impl Connection {
                 p.available && remaining(e.online, now) <= 30000,
                 (!p.available && e.online.is_some())
                     || e.typing.as_ref().is_some_and(|(id, _)| id != &p.route),
-                known != Some(hub.revision),
+                reader.revision != Some(hub.revision),
             )
         };
         let start = p.remaining_ms > 0;
-        if !renew && !stop && !start && !changed && now < *auth_due {
+        if !renew && !stop && !start && !changed && now < reader.auth_due {
             send(
                 socket,
                 Reply {
@@ -207,7 +248,7 @@ impl Connection {
                 },
             )
             .await?;
-            return known.ok_or_else(bad);
+            return reader.revision.ok_or_else(bad);
         }
         let mut tx = s.0.store.pool().begin().await?;
         self.authorize(
@@ -217,7 +258,7 @@ impl Connection {
             Permission::SendMessages,
         )
         .await?;
-        *auth_due = now + Duration::from_secs(15);
+        reader.auth_due = now + Duration::from_secs(15);
         let (revision, entries) = {
             let mut hub = s.0.activity.state.lock().map_err(|_| denied())?;
             let limited = hub.entries.values().any(|e| {
@@ -254,7 +295,7 @@ impl Connection {
                     .collect::<Vec<_>>(),
             )
         };
-        let mut by_account = BTreeMap::<String, (u32, BTreeMap<String, u32>)>::new();
+        let mut visible = Visible::default();
         for entry in entries {
             let online = remaining(entry.online, now);
             let typing = remaining(entry.typing.as_ref().map(|t| t.1), now);
@@ -269,12 +310,14 @@ impl Connection {
                 Err(e) => return Err(e),
                 Ok(()) => (),
             }
-            let mut row = Entry {
-                account: entry.member.value.account_id.clone(),
-                online_ms: online,
-                ..Entry::default()
-            };
-            if let Some((route, _)) = &entry.typing
+            let account = &entry.member.value.account_id;
+            if let Some(end) = entry.online
+                && online > 0
+            {
+                let deadline = visible.online.entry(account.clone()).or_insert(end);
+                *deadline = (*deadline).max(end);
+            }
+            if let Some((route, end)) = &entry.typing
                 && typing > 0
             {
                 let access = async {
@@ -286,49 +329,30 @@ impl Connection {
                 .await;
                 match access {
                     Ok(()) => {
-                        row.route = route.clone();
-                        row.typing_ms = typing;
+                        let deadline = visible
+                            .typing
+                            .entry((account.clone(), route.clone()))
+                            .or_insert(*end);
+                        *deadline = (*deadline).max(*end);
                     }
                     Err(e) if e.0 == StatusCode::FORBIDDEN => (),
                     Err(e) => return Err(e),
                 }
             }
-            let (online, routes) = by_account.entry(row.account).or_default();
-            *online = (*online).max(row.online_ms);
-            if row.typing_ms > 0 {
-                let ttl = routes.entry(row.route).or_default();
-                *ttl = (*ttl).max(row.typing_ms);
-            }
         }
-        // A second session must not create an extra online identity or
-        // disclose the number of devices behind one availability lease.
-        let mut rows = Vec::new();
-        for (account, (mut online_ms, routes)) in by_account {
-            for (route, typing_ms) in routes {
-                rows.push(Entry {
-                    account: account.clone(),
-                    online_ms,
-                    route,
-                    typing_ms,
-                });
-                online_ms = 0;
-            }
-            if online_ms > 0 {
-                rows.push(Entry {
-                    account,
-                    online_ms,
-                    ..Entry::default()
-                });
-            }
-        }
+        let now = Instant::now();
+        visible.expire(now);
+        reader.visible.expire(now);
+        let changed = reader.revision.is_none() || reader.visible != visible;
         send(
             socket,
             Reply {
                 serial: p.serial,
-                entries: Some(rows),
+                entries: changed.then(|| visible.rows(now)),
             },
         )
         .await?;
+        reader.visible = visible;
         tx.commit().await?;
         Ok(revision)
     }

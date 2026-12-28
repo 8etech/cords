@@ -4697,5 +4697,17 @@ async fn activity_sibling_sessions_and_channel_denials() -> Result<()> {
         .context("no member snapshot")?;
     assert!(rows.iter().any(|e| e.online_ms > 0));
     assert!(rows.iter().all(|e| e.route.is_empty()));
+    // Stopping a restricted typing signal must look like an idle reply
+    // to the denied reader, even while availability remains visible.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert!(exchange(&mut holder, 2, "").await?.is_some());
+    let pulse = Pulse { serial: 2, available: true, ..Pulse::default() };
+    denied_reader.send(Message::Binary(pulse.encode().into())).await?;
+    let Some(Ok(Message::Binary(bytes))) =
+        tokio::time::timeout(Duration::from_secs(4), denied_reader.next()).await?
+    else {
+        anyhow::bail!("missing idle reply");
+    };
+    assert!(Reply::decode(&bytes, 2).context("invalid idle reply")?.entries.is_none());
     Ok(())
 }

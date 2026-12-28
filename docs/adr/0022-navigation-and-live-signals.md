@@ -56,7 +56,10 @@ Empty route stops typing. Zero with a route cannot extend a deadline.
 Replies are [serial, entries] with entries either null (retain previous
 deadlines) or a replacement array of [account, online_ms, route, typing_ms].
 Bound replies to 32 KiB and 64 rows. Merge live sessions by account and
-route. Never return individual device identities.
+route. Never return individual device identities. Compare unexpired,
+authorized deadlines for this reader before emitting a replacement.
+A restricted typing change alone must produce the same null reply as
+idle polling. This does not provide network timing resistance.
 
 Use monotonic deadlines. Charge relay transit against the previous
 exchange and count received lifetimes from the local request start.
