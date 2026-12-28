@@ -21,6 +21,10 @@ Item {
     property int matchingMessages: 0
     function updateMessageMatches() {
         const query = messageSearch.text.toLowerCase();
+        if (!query) {
+            matchingMessages = desktop.messages.count;
+            return;
+        }
         let count = 0;
         for (let index = 0; index < desktop.messages.count; ++index) {
             if (desktop.messages.get(index).body.toLowerCase().includes(query))
@@ -53,11 +57,31 @@ Item {
     }
     Shortcut {
         sequence: "Ctrl+F"
-        enabled: !!shell.route && !shell.settingsOpen
+        enabled: !!shell.route && !shell.settingsOpen && !finder.opened
         onActivated: {
             messageSearch.forceActiveFocus();
             messageSearch.selectAll();
         }
+    }
+    ConversationFinder {
+        id: finder
+        desktop: shell.desktop
+        contextScope: shell.draftScope
+        onNavigating: {
+            messageSearch.clear();
+            filter.clear();
+            messages.followTail = false;
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+F"
+        enabled: !!shell.route && !shell.settingsOpen && !finder.opened
+        onActivated: finder.begin(false, messageSearch.text)
+    }
+    Shortcut {
+        sequence: "Ctrl+K"
+        enabled: !shell.settingsOpen && !finder.opened
+        onActivated: finder.begin(true, "")
     }
     function continuesMessage(previous, current) {
         return !!current.account && current.account === previous.account
@@ -117,7 +141,7 @@ Item {
     }
     readonly property bool actionsAllowed: !!desktop.state.supportsInteractions
         && !composerRestriction && !!desktop.state.connected && !desktop.busy
-    readonly property bool activityAvailable: !showSettings && !showAdmin && !desktop.busy
+    readonly property bool activityAvailable: !finder.opened && !showSettings && !showAdmin && !desktop.busy
         && !!route && channel.id === route && !!channel.firstUnread
     Shortcut {
         sequence: "Ctrl+Shift+U"
@@ -459,10 +483,21 @@ Item {
                             shell.desktop.authenticate();
                     }
                 }
-                CordsField {
-                    id: filter
-                    placeholderText: "Find a channel"
+                RowLayout {
                     Layout.fillWidth: true
+                    CordsField {
+                        id: filter
+                        placeholderText: "Find a channel"
+                        Layout.fillWidth: true
+                    }
+                    CordsButton {
+                        text: "⇄"
+                        objectName: "openSwitcher"
+                        Accessible.name: "Switch channel or server"
+                        help: "Switch channel or server (Ctrl+K)"
+                        implicitWidth: 34
+                        onClicked: finder.begin(true, filter.text)
+                    }
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -494,10 +529,10 @@ Item {
                         id: channelButton
                         required property var row
                         width: channelList.width
-                        text: (row.unread ? "● " : "") + "# " + row.name + (row.retired ? " · archive" : "")
+                        text: (row.unread ? "● " : "") + (row.favorite ? "★ " : "") + "# " + row.name + (row.retired ? " · archive" : "")
                         font.bold: !!row.unread
                         rightPadding: row.unread ? activityBadge.width + 16 : 8
-                        Accessible.name: row.name + (row.unread ? ", " + row.unread + " unread, " + row.mentions + " mentions" : "")
+                        Accessible.name: row.name + (row.favorite ? ", favorite" : "") + (row.unread ? ", " + row.unread + " unread, " + row.mentions + " mentions" : "")
                         CordsLabel {
                             id: activityBadge
                             anchors.right: parent.right
@@ -514,6 +549,13 @@ Item {
                         selected: row.id === shell.route
                         enabled: !shell.desktop.busy
                         help: row.mode === "public" ? "Public: server can read messages" : "End-to-end encrypted"
+                        Keys.onMenuPressed: channelMenu.popup()
+                        Keys.onPressed: event => {
+                            if (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)) {
+                                channelMenu.popup();
+                                event.accepted = true;
+                            }
+                        }
                         onClicked: {
                             shell.showSettings = false;
                             shell.showAdmin = false;
@@ -529,6 +571,11 @@ Item {
                                 text: "Open channel"
                                 enabled: !shell.desktop.busy
                                 onTriggered: shell.desktop.selectChannel(channelButton.row.id)
+                            }
+                            CordsMenuItem {
+                                text: channelButton.row.favorite ? "Remove from favorites" : "Add to favorites"
+                                enabled: !shell.desktop.busy && !channelButton.row.retired && (channelButton.row.mode === "public" || channelButton.row.joined)
+                                onTriggered: shell.desktop.favoriteChannel(channelButton.row.id, !channelButton.row.favorite)
                             }
                             CordsMenuItem {
                                 text: shell.desktop.state.routeMuted ? "Unmute conversation" : "Mute conversation"
@@ -609,12 +656,20 @@ Item {
                     CordsField {
                         id: messageSearch
                         objectName: "messageSearch"
-                        placeholderText: "Search loaded messages"
-                        help: "Filters the message bodies currently loaded in this conversation (Ctrl+F)"
+                        placeholderText: "Filter page"
+                        help: "Filter this page (Ctrl+F). Press Enter to search local history."
+                        onAccepted: finder.begin(false, text)
                         onTextChanged: shell.updateMessageMatches()
                         Keys.onEscapePressed: clear()
-                        Layout.preferredWidth: shell.width < 850 ? 120 : 210
+                        Layout.preferredWidth: shell.width < 850 ? 82 : 130
                         visible: shell.route.length > 0 && !shell.showSettings && !shell.showAdmin
+                    }
+                    CordsButton {
+                        text: "Search"
+                        objectName: "openHistorySearch"
+                        visible: !!shell.route && !shell.settingsOpen
+                        help: "Search local history, authors and pins (Ctrl+Shift+F)"
+                        onClicked: finder.begin(false, messageSearch.text)
                     }
                     CordsButton {
                         text: "Activity"
@@ -782,7 +837,8 @@ Item {
                             }
                         }
                         CordsButton {
-                            text: "Latest"
+                            text: shell.desktop.state.historyNewer ? "Latest ↓" : "Latest"
+                            help: shell.desktop.state.historyNewer ? "Newer posts are available. Return to the latest messages." : "Follow incoming messages"
                             objectName: "latestMessages"
                             visible: !!shell.desktop.state.historyBrowsing
                             enabled: !shell.desktop.busy
@@ -799,6 +855,7 @@ Item {
                         function focusTarget() {
                             const index = shell.desktop.messages.indexOf(focusedAnchor);
                             if (index < 0 || !focusedAnchor) return;
+                            followTail = false;
                             forceLayout();
                             positionViewAtIndex(index, ListView.Contain);
                             currentIndex = index;
@@ -828,17 +885,17 @@ Item {
                             readonly property var person: shell.desktop.state.people ? shell.desktop.state.people[row.account] || ({}) : ({})
                             width: messages.width - messages.leftMargin - messages.rightMargin
                             visible: !messageSearch.text || row.body.toLowerCase().includes(messageSearch.text.toLowerCase())
-                            height: visible ? implicitHeight : 0
+                            height: visible ? undefined : 0
                             padding: 8
                             topPadding: grouped ? 2 : 12
                             bottomPadding: 2
                             hoverEnabled: true
                             Accessible.name: (firstUnread ? "First unread. " : "") + "Message from " + row.author + ", " + new Date(row.timestamp * 1000).toLocaleString()
                             Accessible.description: row.body
-                            Keys.onMenuPressed: messageMenu.popup()
+                            Keys.onMenuPressed: message.openActions()
                             Keys.onPressed: event => {
                                 if (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)) {
-                                    messageMenu.popup();
+                                    message.openActions();
                                     event.accepted = true;
                                 }
                             }
@@ -932,22 +989,28 @@ Item {
                                                 elide: Text.ElideRight
                                             }
                                         }
-                                        CordsButton {
-                                            visible: !!message.row.reply
+                                        Loader {
+                                            active: !!message.row.reply
+                                            visible: active
                                             Layout.fillWidth: true
-                                            quiet: true
-                                            text: message.row.reply ? "↳ " + shell.previewTitle(message.row.reply) : ""
-                                            help: "Go to original message in local history"
-                                            enabled: !shell.desktop.busy
-                                            onClicked: shell.jumpTo(message.row.reply)
+                                            sourceComponent: CordsButton {
+                                                quiet: true
+                                                text: message.row.reply ? "↳ " + shell.previewTitle(message.row.reply) : ""
+                                                help: "Go to original message in local history"
+                                                enabled: !shell.desktop.busy
+                                                onClicked: shell.jumpTo(message.row.reply)
+                                            }
                                         }
-                                        CordsButton {
-                                            visible: !!message.row.mention
-                                            text: "@" + (message.row.mentionName || "")
+                                        Loader {
+                                            active: !!message.row.mention
+                                            visible: active
                                             Layout.maximumWidth: parent.width
-                                            help: message.row.mention || ""
-                                            quiet: true
-                                            onClicked: shell.openProfile(message.row.mention, this)
+                                            sourceComponent: CordsButton {
+                                                text: "@" + (message.row.mentionName || "")
+                                                help: message.row.mention || ""
+                                                quiet: true
+                                                onClicked: shell.openProfile(message.row.mention, this)
+                                            }
                                         }
                                         CordsLabel {
                                             visible: !!message.row.pinned || !!message.row.edited || messages.focusedAnchor === message.row.id
@@ -974,7 +1037,7 @@ Item {
                                             MouseArea {
                                                 anchors.fill: parent
                                                 acceptedButtons: Qt.RightButton
-                                                onClicked: messageMenu.popup()
+                                                onClicked: message.openActions()
                                             }
                                         }
                                         Flow {
@@ -1083,61 +1146,69 @@ Item {
                             }
                             TapHandler {
                                 acceptedButtons: Qt.RightButton
-                                onTapped: messageMenu.popup()
+                                onTapped: message.openActions()
                             }
                             CordsIconButton {
                                 iconName: "more"
                                 text: "Message actions"
-                                visible: messageHover.hovered || message.visualFocus || messageMenu.opened
+                                visible: messageHover.hovered || message.visualFocus || !!message.actionsMenu?.opened
                                 anchors.right: parent.right
                                 anchors.top: parent.top
                                 anchors.topMargin: message.dayStart ? 28 : 0
                                 implicitWidth: 32
                                 implicitHeight: 32
-                                onClicked: messageMenu.popup()
+                                onClicked: message.openActions()
                             }
-                            CordsMenu {
-                                id: messageMenu
-                                objectName: "messageContextMenu"
-                                CordsMenuItem {
-                                    text: "Reply…"
-                                    available: message.canAct
-                                    onTriggered: interaction.begin("Reply", message.row)
-                                }
-                                CordsMenuItem {
-                                    text: "React…"
-                                    available: message.canAct
-                                    onTriggered: interaction.begin("React", message.row)
-                                }
-                                CordsMenuItem {
-                                    text: message.row.pinned ? "Unpin" : "Pin for channel"
-                                    available: message.canAct
-                                    onTriggered: shell.desktop.pinMessage(shell.route, message.row.id, !message.row.pinned)
-                                }
-                                CordsMenuItem {
-                                    readonly property bool saved: shell.channel.savedPlace === message.row.id
-                                    text: saved ? "Clear saved place" : "Save my place here"
-                                    available: !shell.desktop.busy && !!message.row.actionable && !message.row.deleted
-                                        && !shell.channel.retired && shell.channel.id === shell.route
-                                    onTriggered: shell.desktop.savePlace(shell.route, saved ? "" : message.row.id)
-                                }
-                                CordsMenuItem {
-                                    text: "Edit…"
-                                    available: message.canAct && message.ownMessage
-                                    onTriggered: interaction.begin("Edit", message.row)
-                                }
-                                CordsMenuItem {
-                                    text: "Delete…"
-                                    available: message.canAct && message.ownMessage
-                                    onTriggered: interaction.begin("Delete", message.row)
-                                }
-                                CordsMenuItem {
-                                    text: "Copy message"
-                                    onTriggered: shell.desktop.copy(message.row.body)
-                                }
-                                CordsMenuItem {
-                                    text: "Copy message ID"
-                                    onTriggered: shell.desktop.copy(message.row.id)
+                            // Allocate actions only for messages whose menu is opened.
+                            property var actionsMenu: null
+                            function openActions() {
+                                if (!actionsMenu) actionsMenu = menuTemplate.createObject(message);
+                                if (actionsMenu) actionsMenu.popup();
+                            }
+                            Component {
+                                id: menuTemplate
+                                CordsMenu {
+                                    objectName: "messageContextMenu"
+                                    CordsMenuItem {
+                                        text: "Reply…"
+                                        available: message.canAct
+                                        onTriggered: interaction.begin("Reply", message.row)
+                                    }
+                                    CordsMenuItem {
+                                        text: "React…"
+                                        available: message.canAct
+                                        onTriggered: interaction.begin("React", message.row)
+                                    }
+                                    CordsMenuItem {
+                                        text: message.row.pinned ? "Unpin" : "Pin for channel"
+                                        available: message.canAct
+                                        onTriggered: shell.desktop.pinMessage(shell.route, message.row.id, !message.row.pinned)
+                                    }
+                                    CordsMenuItem {
+                                        readonly property bool saved: shell.channel.savedPlace === message.row.id
+                                        text: saved ? "Clear saved place" : "Save my place here"
+                                        available: !shell.desktop.busy && !!message.row.actionable && !message.row.deleted
+                                            && !shell.channel.retired && shell.channel.id === shell.route
+                                        onTriggered: shell.desktop.savePlace(shell.route, saved ? "" : message.row.id)
+                                    }
+                                    CordsMenuItem {
+                                        text: "Edit…"
+                                        available: message.canAct && message.ownMessage
+                                        onTriggered: interaction.begin("Edit", message.row)
+                                    }
+                                    CordsMenuItem {
+                                        text: "Delete…"
+                                        available: message.canAct && message.ownMessage
+                                        onTriggered: interaction.begin("Delete", message.row)
+                                    }
+                                    CordsMenuItem {
+                                        text: "Copy message"
+                                        onTriggered: shell.desktop.copy(message.row.body)
+                                    }
+                                    CordsMenuItem {
+                                        text: "Copy message ID"
+                                        onTriggered: shell.desktop.copy(message.row.id)
+                                    }
                                 }
                             }
                         }

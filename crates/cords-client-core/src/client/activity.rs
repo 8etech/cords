@@ -7,6 +7,8 @@ pub(super) struct Position {
     through: u64,
     #[serde(default)]
     saved: String,
+    #[serde(default)]
+    favorite: bool,
     // Relay order is independent of local arrival and UUID ordering.
     pending: BTreeMap<u64, String>,
     mentions: std::collections::BTreeSet<u64>,
@@ -20,6 +22,7 @@ pub struct Activity {
     pub mention: String,
     pub latest: String,
     pub saved: String,
+    pub favorite: bool,
 }
 
 impl Position {
@@ -36,6 +39,7 @@ impl Position {
     fn summary(&self) -> Activity {
         let mut result = Activity {
             saved: self.saved.clone(),
+            favorite: self.favorite,
             ..Activity::default()
         };
         if let Some((_, first)) = self.pending.first_key_value() {
@@ -95,7 +99,7 @@ impl Client {
         }
     }
 
-    fn activity_allowed(&self, server: &str, key: &str) -> bool {
+    pub(super) fn activity_allowed(&self, server: &str, key: &str) -> bool {
         let Some(local) = self.durable.channel_identities.get(key) else {
             return false;
         };
@@ -216,6 +220,21 @@ impl Client {
                     mentions + p.mentions.len() as u64,
                 )
             })
+    }
+
+    /// Prioritize a channel on this device, independently of shared pins.
+    /// # Errors
+    /// Rejects changed access or scope and failed authenticated storage.
+    pub async fn favorite_channel(
+        &mut self,
+        account: &str,
+        server: &str,
+        route: &str,
+        favorite: bool,
+    ) -> Result<()> {
+        let key = self.reading_scope(account, server, route)?;
+        self.durable.reading.entry(key).or_default().favorite = favorite;
+        self.persist(&[], &[]).await
     }
 
     /// Set a private return point independently of read counts and shared pins.

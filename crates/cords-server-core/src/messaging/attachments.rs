@@ -133,12 +133,27 @@ async fn reserve(
             .parse()
             .map_err(|_| unavailable())?
     } else {
-        let usage = sqlx::query("SELECT COALESCE(sum(a.ciphertext_len),0)::bigint AS server_bytes, COALESCE(sum(a.ciphertext_len) FILTER (WHERE d.account_id=$1),0)::bigint AS account_bytes, count(*) FILTER (WHERE d.account_id=$1 AND a.associated_at IS NULL AND NOT a.cancelled AND a.expires_at>$2) AS open FROM attachment_reservations a JOIN device_contacts d ON d.device_id=a.uploader_device_id")
-            .bind(&member.value.account_id).bind(clock).fetch_one(&mut *tx).await?;
+        // A cancelled or expired tiny upload still consumes a row and may
+        // own an entire directory. Charge staging slots until GC commits,
+        // separately from byte quotas and currently usable upload slots.
+        let usage = sqlx::query(
+            "SELECT COALESCE(sum(a.ciphertext_len),0)::bigint AS server_bytes,
+             COALESCE(sum(a.ciphertext_len) FILTER (WHERE d.account_id=$1),0)::bigint AS account_bytes,
+             count(*) FILTER (WHERE d.account_id=$1 AND a.associated_at IS NULL AND NOT a.cancelled AND a.expires_at>$2) AS open,
+             count(*) FILTER (WHERE d.account_id=$1 AND a.event_sequence IS NULL) AS account_staged,
+             count(*) FILTER (WHERE a.event_sequence IS NULL) AS server_staged
+             FROM attachment_reservations a JOIN device_contacts d ON d.device_id=a.uploader_device_id",
+        )
+        .bind(&member.value.account_id)
+        .bind(clock)
+        .fetch_one(&mut *tx)
+        .await?;
         let size = int(upload.ciphertext_len)?;
         if usage.try_get::<i64, _>("account_bytes")? + size > 1024_i64.pow(3)
             || usage.try_get::<i64, _>("server_bytes")? + size > 20 * 1024_i64.pow(3)
             || usage.try_get::<i64, _>("open")? >= 8
+            || usage.try_get::<i64, _>("account_staged")? >= 128
+            || usage.try_get::<i64, _>("server_staged")? >= 4096
         {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,

@@ -90,6 +90,11 @@ public:
     Q_INVOKABLE void deleteMessage(QString channel, QString target);
     Q_INVOKABLE void react(QString channel, QString target, QString emoji, bool active);
     Q_INVOKABLE void pinMessage(QString channel, QString target, bool active);
+    Q_INVOKABLE void findPosts(QString token, QString query, QString author, bool all, bool pinned, bool files);
+    Q_INVOKABLE void searchPage(QString token, bool more);
+    Q_INVOKABLE void favoriteChannel(QString channel, bool favorite);
+    Q_INVOKABLE void openSaved(QString channel, QString target);
+    Q_INVOKABLE void openHit(QString token, int index);
     Q_INVOKABLE void savePlace(QString channel, QString target);
     Q_INVOKABLE void markRead(QString channel, QString target);
     Q_INVOKABLE void jumpMessage(QString channel, QString target);

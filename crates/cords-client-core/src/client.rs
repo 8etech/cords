@@ -4,6 +4,7 @@ mod attachment_transfer;
 pub use attachment_transfer::PreparedAttachmentDownload;
 mod composer_drafts;
 pub mod interactions;
+pub mod search;
 pub(crate) mod server_tls;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_crypto::{
@@ -5956,6 +5957,118 @@ mod tests {
         assert!(a.history(route).await.is_err());
         Ok(())
     }
+    #[tokio::test]
+    async fn local_search_pages_accepted_posts_and_rejects_tampered_cache() -> Result<()> {
+        use cords_protocol::messaging::{ChannelIdentity, ChannelTransition};
+        let temp = tempfile::tempdir()?;
+        let server = Identity::generate(now()?)?;
+        let mut client = Client::open(temp.path(), &migrations(), Some(PASS), None).await?;
+        client.durable.server_id = "test-server".into();
+        client.durable.server_key = server.authorization.value.root_public_key.clone();
+        client.durable.origin = "https://example.com".into();
+        client.durable.admission_state = "active".into();
+        let route = id();
+        let mut channel = Channel {
+            joined_sequence: None,
+            channel_id: route.clone(),
+            name: "same display name".into(),
+            creator_device_id: client.status().device_id,
+            epoch: 0,
+            members: Vec::new(),
+            binding: None,
+            confidentiality_mode: ConfidentialityMode::Public,
+            identity: None,
+            transition: None,
+            requires_public_acknowledgement: false,
+            locally_archived: false,
+        };
+        channel.identity = Some(server.sign_root(ChannelIdentity {
+            version: 1,
+            server_id: "test-server".into(),
+            channel_id: route.clone(),
+            name: channel.name.clone(),
+            creator_device_id: channel.creator_device_id.clone(),
+            confidentiality_mode: ConfidentialityMode::Public,
+            created_at: 1,
+        })?);
+        channel.transition = Some(Box::new(server.sign_root(ChannelTransition {
+            version: 1,
+            server_id: "test-server".into(),
+            channel_id: route.clone(),
+            retired: false,
+            generation: 0,
+            succession: None,
+            predecessor_succession: None,
+        })?));
+        client.observe_channel(channel.clone()).await?;
+        let author = client.status().account_id;
+        let device = client.status().device_id;
+        let large = std::env::var_os("CORDS_MEASURE_HISTORY").is_some();
+        let count = if large { 10_000 } else { 130 };
+        let posts: Vec<_> = (0..=count)
+            .map(|i| {
+                (
+                    route.clone(),
+                    (i + 1) / 2,
+                    Message {
+                        schema_version: 1,
+                        message_id: format!("item-{i:05}"),
+                        sender_account_id: author.clone(),
+                        sender_device_id: device.clone(),
+                        client_timestamp: 10,
+                        attachments: Vec::new(),
+                        event_kind: "message.create".into(),
+                        body: format!("Synthetic line {i} and retained text"),
+                    },
+                )
+            })
+            .collect();
+        client.persist(&posts, &[]).await?;
+        let mut find =
+            client.search_local(&route, false, "synthetic LINE", &author, false, false)?;
+        let start = std::time::Instant::now();
+        let mut seen = 0;
+        let mut pages = 0;
+        loop {
+            while find.scanning() {
+                find.step(&client, &route).await?;
+            }
+            pages += 1;
+            let hits = find.hits(&client, &route);
+            assert!(hits.len() <= 32);
+            for hit in hits {
+                assert_eq!(hit.id, format!("item-{:05}", count - seen));
+                seen += 1;
+            }
+            if !find.more() {
+                break;
+            }
+            find.resume();
+        }
+        assert_eq!(seen, count);
+        let paged = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut absent = client.search_local(&route, true, "absent marker", "", false, false)?;
+        while absent.scanning() {
+            absent.step(&client, &route).await?;
+        }
+        assert!(absent.hits(&client, &route).is_empty());
+        if large {
+            println!(
+                "search posts={seen} pages={pages} matches={paged:?} absent={:?}",
+                start.elapsed()
+            );
+        }
+        let mut damaged = client.search_local(&route, false, "retained", "", false, false)?;
+        sqlx::query("UPDATE message_cache SET sealed=zeroblob(64) WHERE message_id=?1")
+            .bind(format!("item-{count:05}"))
+            .execute(client.store.pool())
+            .await?;
+        assert!(damaged.step(&client, &route).await.is_err());
+        assert!(damaged.hits(&client, &route).is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // One durable identity/archive/restart security scenario.
     async fn channel_identity_conflict_tombstone_survives_restart() -> Result<()> {

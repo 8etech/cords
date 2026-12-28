@@ -1,6 +1,7 @@
 //! Single-owner orchestration over the existing Client, independent of Qt headers.
 use crate::download_publication::{DownloadPublication, private_file};
 use crate::ffi;
+mod discovery;
 use crate::live::Live;
 use anyhow::{Context as _, Result, ensure};
 use cords_client_core::notifications::{self, Approved, Classifier};
@@ -67,6 +68,11 @@ pub(super) enum Command {
     LatestMessages(String),
     MarkRead(String, String),
     SavePlace(String, String),
+    FindPosts(String, Zeroizing<String>, String, bool, bool, bool),
+    SearchPage(String, bool),
+    OpenHit(String, u32),
+    OpenSaved(String, String),
+    Favorite(String, bool),
     Jump(String, String),
     Interact(String, cords_client_core::client::interactions::Action),
     CreateChannel(String, bool),
@@ -350,6 +356,10 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         supports_interactions: false,
         pinned_ids: Vec::new(),
         history_anchor: String::new(),
+        search_token: String::new(),
+        search_running: false,
+        search_more: false,
+        search_hits: Vec::new(),
         transfer_id: 0,
         transfer_route: String::new(),
         transfer_server: String::new(),
@@ -428,6 +438,7 @@ pub(super) struct Worker {
     recoveries: BTreeMap<String, cords_protocol::roles::ChannelRecoveryCandidate>,
     people: BTreeMap<String, ffi::PersonRow>,
     history_scope: (String, String, String),
+    search: Option<cords_client_core::client::search::Search>,
     jump_focus: Option<String>,
     history_end: Option<String>,
     history_limit: u32,
@@ -505,6 +516,7 @@ impl Worker {
             recoveries: BTreeMap::new(),
             people: BTreeMap::new(),
             history_scope: (String::new(), String::new(), String::new()),
+            search: None,
             jump_focus: None,
             history_end: None,
             history_limit: 100,
@@ -644,6 +656,10 @@ impl Worker {
                         previous = Instant::now();
                     }
                 }
+                () = std::future::ready(()), if worker.view.search_running => {
+                    phase.set("private history search");
+                    worker.scan_history().await;
+                }
             }
         }
         phase.set("shutdown");
@@ -660,6 +676,26 @@ impl Worker {
         let roster = matches!(&envelope.command, Command::Add(..) | Command::Remove(..));
         self.view.error.clear();
         self.view.notice.clear();
+        // Starting, paging and cancelling a read-only scan must not write
+        // preferences or rebuild the entire conversation model.
+        if matches!(
+            &envelope.command,
+            Command::FindPosts(..) | Command::SearchPage(..)
+        ) {
+            phase.set("private search request");
+            if envelope.expected.account == self.view.account
+                && envelope.expected.server == self.view.server
+                && envelope.expected.route == self.view.route
+                && !lock.pending()
+                && let Err(error) = self.discovery(envelope.command).await
+            {
+                self.clear_search();
+                self.view.error = error.to_string();
+            }
+            self.view.completed = self.view.completed.wrapping_add(1);
+            self.publish();
+            return;
+        }
         if matches!(&envelope.command, Command::Authenticate) {
             self.view.notice = match self.view.admission.as_str() {
                 "pending" => "Checking approval status…",
@@ -885,7 +921,13 @@ impl Worker {
             Err(error) => eprintln!("Cords scope exchange failed: {error}"),
         }
         match self.output.lock() {
-            Ok(mut slot) => *slot = Some(self.view.clone()),
+            Ok(mut slot) => {
+                let mut view = self.view.clone();
+                if self.search.is_some() && !self.search_current() {
+                    discovery::reset(&mut view);
+                }
+                *slot = Some(view);
+            }
             Err(error) => eprintln!("Cords presentation exchange failed: {error}"),
         }
     }
@@ -1242,6 +1284,7 @@ impl Worker {
     }
 
     async fn close(&mut self, sign_out: bool) {
+        self.clear_search();
         self.live.clear();
         self.live_pending.clear();
         self.transfers.inline.clear();
@@ -1346,6 +1389,13 @@ impl Worker {
                 envelope.expected.server == self.view.server,
                 "Server changed before operation; review the current target"
             );
+        }
+        if matches!(envelope.command, Command::OpenHit(..)) {
+            ensure!(
+                envelope.expected.route == self.view.route,
+                "Search context changed"
+            );
+            return self.discovery(envelope.command).await;
         }
         Box::pin(self.apply(envelope.command)).await
     }
@@ -1725,6 +1775,9 @@ impl Worker {
                 let result = client.retry_pending_burns().await?;
                 self.view.notice = format!("{} deliveries pending", result.pending.len());
             }
+            Command::FindPosts(..) | Command::OpenHit(..) | Command::SearchPage(..) => {
+                anyhow::bail!("Search requires a verified source channel")
+            }
             Command::SelectChannel(route) => {
                 ensure!(
                     client
@@ -1784,6 +1837,29 @@ impl Worker {
                 client
                     .mark_read(&self.view.account, &self.view.server, &route, &target)
                     .await?;
+            }
+            Command::Favorite(route, favorite) => {
+                client
+                    .favorite_channel(&self.view.account, &self.view.server, &route, favorite)
+                    .await?;
+            }
+            Command::OpenSaved(route, target) => {
+                ensure!(
+                    !target.is_empty()
+                        && client.channel_activity(&self.view.server, &route).saved == target,
+                    "Saved place changed"
+                );
+                let end = client.page_after(&route, &target, 75).await?;
+                client.history_window(&route, Some(&target), 1).await?;
+                self.history_scope = (
+                    self.view.account.clone(),
+                    self.view.server.clone(),
+                    route.clone(),
+                );
+                self.view.route = route;
+                self.jump_focus = Some(target);
+                self.history_end = Some(end);
+                self.history_limit = 100;
             }
             Command::Jump(route, target) => {
                 ensure!(route == self.view.route, "Conversation changed");
@@ -2604,6 +2680,7 @@ impl Worker {
     }
 
     fn reset_server_views(&mut self) {
+        self.clear_search();
         self.history_scope = (String::new(), String::new(), String::new());
         self.jump_focus = None;
         self.history_end = None;
@@ -3016,6 +3093,7 @@ impl Worker {
         Ok(())
     }
     async fn refresh(&mut self) -> Result<()> {
+        self.check_search();
         self.refresh_accounts().await?;
         let Some(client) = self.client.as_ref() else {
             return Ok(());
@@ -3148,6 +3226,7 @@ impl Worker {
                     first_mention: activity.mention,
                     last_unread: activity.latest,
                     saved_place: activity.saved,
+                    favorite: activity.favorite,
                     id: channel.channel_id.clone(),
                     name: channel.name,
                     mode: if channel.confidentiality_mode == ConfidentialityMode::Public {
@@ -3225,6 +3304,7 @@ impl Worker {
                 }
             })
             .collect();
+        self.view.channels.sort_by_key(|row| !row.favorite);
         if !self
             .view
             .channels
@@ -3252,6 +3332,7 @@ impl Worker {
                     channel: self.view.route.clone(),
                 });
         self.refresh_notifications()?;
+        self.check_search();
         self.refresh_messages().await
     }
 

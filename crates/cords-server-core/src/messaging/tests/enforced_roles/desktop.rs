@@ -348,6 +348,12 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
         let target = owner.send(route, "original").await?;
         peer.synchronize().await?;
         let sid = peer.status().server_id;
+        let mut original_search = peer.search_local(route, false, "Original", "", false, false)?;
+        while original_search.scanning() {
+            original_search.step(&peer, route).await?;
+        }
+        assert_eq!(original_search.hits(&peer, route).len(), 1);
+        assert!(original_search.hits(&owner, route).is_empty());
         let initial = peer.channel_activity(&sid, route);
         assert_eq!(initial.unread, 1);
         assert_eq!(initial.first, target);
@@ -358,6 +364,7 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
                 .await
                 .is_err()
         );
+        peer.favorite_channel(&who, &sid, route, true).await?;
         peer.save_place(&who, &sid, route, &target).await?;
         let edit = Action::Edit {
             target: target.clone(),
@@ -418,10 +425,35 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
         peer = peer_registry.unlock(&who, password).await?;
         let view = peer.history_window(route, None, 2).await?;
         assert_eq!(view.messages.len(), 2);
+        assert!(original_search.hits(&peer, route).is_empty());
+        let mut pinned = peer.search_local(other, true, "CORRECTED", &author, true, false)?;
+        while pinned.scanning() {
+            pinned.step(&peer, other).await?;
+        }
+        let [hit] = pinned.hits(&peer, other) else {
+            anyhow::bail!("Expected a single accessible edited pin")
+        };
+        assert_eq!(hit.route, *route);
+        assert_eq!(hit.id, target);
+        assert_eq!(hit.excerpt, "corrected");
+        assert!(pinned.hits(&peer, route).is_empty());
+        for (body, actor, matches) in [
+            ("original", "", 0),
+            ("corrected", &who, 0),
+            ("follow up", &author, 1),
+        ] {
+            let mut find = peer.search_local(route, false, body, actor, false, false)?;
+            while find.scanning() {
+                find.step(&peer, route).await?;
+            }
+            assert_eq!(find.hits(&peer, route).len(), matches);
+        }
         let activity = peer.channel_activity(&sid, route);
         assert_eq!(activity.unread, 2);
         assert_eq!(activity.first, target);
         assert_eq!(activity.saved, target);
+        assert!(activity.favorite);
+        assert!(!owner.channel_activity(&sid, route).favorite);
         assert_eq!(activity.mention, reply);
         assert_eq!(peer.server_activity(&sid), (2, 1));
         assert_eq!(peer.server_activity("foreign"), (0, 0));
@@ -456,6 +488,12 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
         peer.synchronize().await?;
         let view = peer.history_window(route, None, 2).await?;
         assert!(view.decorations[&target].deleted);
+        assert!(pinned.hits(&peer, other).is_empty());
+        let mut removed = peer.search_local(other, true, "corrected", "", false, false)?;
+        while removed.scanning() {
+            removed.step(&peer, other).await?;
+        }
+        assert!(removed.hits(&peer, other).is_empty());
         assert_eq!(peer.channel_activity(&sid, route).first, reply);
         assert!(peer.channel_activity(&sid, route).saved.is_empty());
         assert!(peer.save_place(&who, &sid, route, &target).await.is_err());

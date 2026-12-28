@@ -2699,7 +2699,71 @@ async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
             .status(),
         StatusCode::OK
     );
+    // The owner has one open reservation. Cancelled rows still consume
+    // storage even when each ciphertext is only a few bytes.
+    let pool = service.0.store.pool();
+    let seed = |n: i32| {
+        sqlx::query(
+        "INSERT INTO attachment_reservations
+         (object_id, upload_id, route_id, uploader_device_id, format, ciphertext_len, created_at, expires_at, cancelled)
+         SELECT gen_random_uuid(), gen_random_uuid(), route_id, uploader_device_id, 1, 17, 1, 2, TRUE
+         FROM (SELECT route_id, uploader_device_id FROM attachment_reservations
+               WHERE ciphertext_len=104864000 LIMIT 1) owner_row CROSS JOIN generate_series(1,$1)"
+    ).bind(n).execute(pool)
+    };
+    seed(126).await?;
+    let tiny = || AttachmentUploadV1 {
+        ciphertext_len: 17,
+        ..quota_upload()
+    };
+    let reserve = |upload: &AttachmentUploadV1| {
+        http.post(&url)
+            .bearer_auth(&owner.token)
+            .json(upload)
+            .send()
+    };
+    let left = tiny();
+    let right = tiny();
+    let (a, b) = tokio::join!(reserve(&left), reserve(&right));
+    let (a, b) = (a?, b?);
+    let (winner, replay, loser) = if a.status().is_success() {
+        (a, &left, b)
+    } else {
+        (b, &right, a)
+    };
+    assert_eq!(winner.status(), StatusCode::OK);
+    assert_eq!(loser.status(), StatusCode::TOO_MANY_REQUESTS);
+    let manifest = winner.json::<AttachmentManifestV1>().await?;
+    assert_eq!(
+        reserve(replay)
+            .await?
+            .json::<AttachmentManifestV1>()
+            .await?,
+        manifest
+    );
+    assert_eq!(
+        reserve(&tiny()).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    super::super::attachments::collect(&service).await?;
+    assert_eq!(reserve(&tiny()).await?.status(), StatusCode::OK);
+
     let active = &allowed[0];
+    // Fill only the disposable database with synthetic tiny metadata from
+    // another uploader. The owner's own byte and slot limits still have room.
+    sqlx::query(
+        "INSERT INTO attachment_reservations
+         (object_id, upload_id, route_id, uploader_device_id, format, ciphertext_len, created_at, expires_at, cancelled)
+         SELECT gen_random_uuid(), gen_random_uuid(), route_id, uploader_device_id, 1, 17, 1, 2, TRUE
+         FROM attachment_reservations CROSS JOIN generate_series(1,4096-(SELECT count(*) FROM attachment_reservations))
+         WHERE object_id=$1::text::uuid"
+    ).bind(active.object_id.to_string()).execute(pool).await?;
+    assert_eq!(
+        reserve(&tiny()).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    super::super::attachments::collect(&service).await?;
+    assert_eq!(reserve(&tiny()).await?.status(), StatusCode::OK);
     let path = format!("{url}/{}", active.object_id);
     let chunk = format!("{path}/0");
     assert_eq!(
@@ -3051,6 +3115,12 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
     }
     assert_eq!(member.server_activity(&sid), (2, 0));
     let pending = member.channel_activity(&sid, &affected).first;
+    let mut find =
+        member.search_local(&unaffected, true, "before policy loss", "", false, false)?;
+    while find.scanning() {
+        find.step(&member, &unaffected).await?;
+    }
+    assert_eq!(find.hits(&member, &unaffected).len(), 2);
     deny_channel(&service, &unaffected, Permission::SendMessages).await?;
     let rejected_id = member
         .stage_send(&unaffected, "definitively refused")
@@ -3161,6 +3231,12 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
     assert!(!scoped.permissions.contains(&Permission::ReadMessages));
     assert!(!scoped.permissions.contains(&Permission::CommitMls));
     member.effective_actions(Some(&unaffected)).await?;
+    assert!(find.hits(&member, &unaffected).is_empty());
+    assert!(
+        member
+            .search_local(&affected, false, "before", "", false, false)
+            .is_err()
+    );
     assert_eq!(member.channel_activity(&sid, &affected).unread, 0);
     assert_eq!(member.server_activity(&sid), (1, 0));
     assert!(

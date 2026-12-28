@@ -780,6 +780,80 @@ private slots:
         QVERIFY(composer->property("text").toString().isEmpty());
         item->setParentItem(nullptr);
     }
+    void conversationWindowWorkload() {
+        if (!qEnvironmentVariableIsSet("CORDS_TEST_NAVIGATION_COST") || QGuiApplication::platformName() != "offscreen")
+            QSKIP("Optional offscreen release workload");
+        QTemporaryDir state;
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.state().isEmpty(), 5000);
+        controller.m_poll.stop();
+        // Presentation-only input test; this does not claim a server authorized sending.
+        controller.m_state = {{"unlocked", true}, {"account", "account-a"}, {"server", "server-a"}, {"route", "channel-a"}, {"admission", "active"}, {"connected", true}};
+        controller.channels()->replace({{{"id", "channel-a"}, {"name", "general"}, {"mode", "public"}, {"joined", true}}, {{"id", "channel-b"}, {"name", "other"}, {"mode", "encrypted"}, {"joined", false}}});
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));
+        QQuickWindow window;
+        QScopedPointer<QObject> shell(component.createWithInitialProperties({{"desktop", QVariant::fromValue(&controller)}}));
+        QVERIFY2(shell, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(shell.data());
+        QVERIFY(item);
+        window.resize(1024, 768); item->setParentItem(window.contentItem()); item->setSize(window.size()); window.show();
+        emit controller.stateChanged();
+        auto *list = shell->findChild<QQuickItem *>("messageList");
+        QVERIFY(list);
+        controller.m_state["transferId"] = 1;
+        controller.m_state["transferKind"] = "Downloading attachment";
+        controller.m_state["transferTotal"] = 100;
+        QList<QVariantMap> history;
+        for (int i = 0; i < 10000; ++i) {
+            history.append({{"id", QString::number(i)}, {"author", "Reader"}, {"account", "reader"},
+                {"timestamp", 1700000000 + i}, {"body", QString("Local post %1 ").arg(i).repeated(i % 8 + 1)}});
+        }
+        const auto draw = [&] {
+            QCoreApplication::processEvents();
+            return !window.grabWindow().isNull();
+        };
+        QList<qint64> pages, switches, progress;
+        QElapsedTimer timer;
+        controller.m_state["historyBrowsing"] = true;
+        for (int i = 0; i < 20; ++i) {
+            timer.restart();
+            controller.messages()->replace(history.mid(5000 + (i < 10 ? i : 19 - i) * 90, 300));
+            emit controller.stateChanged();
+            QVERIFY(draw());
+            pages.append(timer.nsecsElapsed());
+        }
+        list->setProperty("followTail", false);
+        list->setProperty("currentIndex", 130);
+        QVERIFY(draw());
+        const auto anchor = list->property("contentY").toReal();
+        controller.m_state["historyNewer"] = true;
+        emit controller.stateChanged();
+        QVERIFY(draw());
+        QVERIFY(qAbs(anchor - list->property("contentY").toReal()) < 2);
+        for (int i = 0; i < 40; ++i) {
+            timer.restart();
+            controller.m_state["transferDone"] = i + 1;
+            emit controller.stateChanged();
+            list->setProperty("contentY", anchor + 50 * i);
+            QVERIFY(draw());
+            progress.append(timer.nsecsElapsed());
+        }
+        for (int i = 0; i < 20; ++i) {
+            timer.restart();
+            controller.m_state["route"] = i % 2 ? "channel-a" : "channel-b";
+            controller.messages()->replace(history.mid(i % 2 ? 0 : 9900, 100));
+            emit controller.stateChanged();
+            QVERIFY(draw());
+            switches.append(timer.nsecsElapsed());
+        }
+        for (auto *samples : {&pages, &progress, &switches}) {
+            std::sort(samples->begin(), samples->end());
+            qInfo() << "render samples, median and p95 microseconds" << samples->size()
+                << samples->at(samples->size()/2)/1000 << samples->at(samples->size()*95/100 - 1)/1000;
+        }
+    }
+
     void nativeComponentThemesAndSizing() {
         QQmlEngine engine;
         QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/../tests/controls-gallery.qml"));
@@ -1127,7 +1201,71 @@ private slots:
         QTRY_VERIFY(!owner.busy());
         owner.savePlace(lobby, {});
         QTRY_VERIFY_WITH_TIMEOUT(channel()["savedPlace"].toString().isEmpty() && !owner.busy(), 10000);
+        // An independent account posts while the reader is anchored in history.
+        Controller sender(root + "/admin", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!sender.state().isEmpty(), 10000);
+        sender.unlockAccount(ready["admin"].toString(), "Local admin desktop fixture 84136!");
+        QTRY_VERIFY_WITH_TIMEOUT(!sender.busy() && sender.state()["connected"].toBool(), 30000);
+        sender.selectChannel(lobby);
+        QTRY_VERIFY_WITH_TIMEOUT(!sender.busy() && sender.state()["route"] == lobby, 15000);
+        const auto before = owner.messages()->rowCount();
+        sender.sendMessage(lobby, "New arrival beyond saved position");
+        QTRY_VERIFY_WITH_TIMEOUT(owner.state()["historyNewer"].toBool() && channel()["unread"].toInt() == 1, 30000);
+        QCOMPARE(owner.state()["historyAnchor"].toString(), first);
+        QCOMPARE(owner.messages()->rowCount(), before);
+        QTRY_VERIFY(!owner.busy());
+        QVERIFY(click("latestMessages"));
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["historyBrowsing"].toBool() && owner.messages()->rowCount() == before + 1, 15000);
+        QCOMPARE(channel()["unread"].toInt(), 1);
+        QTRY_VERIFY(!owner.busy());
+        QVERIFY(click("markChannelRead"));
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && channel()["unread"].toInt() == 0, 15000);
+        sender.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!sender.state()["unlocked"].toBool(), 10000);
+        auto *finder = shell->findChild<QObject *>("conversationFinder");
+        auto *input = shell->findChild<QQuickItem *>("finderInput");
+        auto *scope = shell->findChild<QObject *>("finderScope");
+        auto *results = shell->findChild<QObject *>("finderResults");
+        QVERIFY(finder && input && scope && results);
+        owner.favoriteChannel(lobby, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && channel()["favorite"].toBool(), 15000);
+        QCOMPARE(owner.channels()->get(0)["id"].toString(), lobby);
+        QVERIFY(click("openHistorySearch"));
+        QTRY_VERIFY(input->hasActiveFocus());
+        QVERIFY(click("withFiles"));
+        input->forceActiveFocus();
+        input->setProperty("text", "encrypted media lab");
+        QTest::keyClick(&window, Qt::Key_Return);
+        const auto settled = [&] {
+            return !owner.busy() && !owner.state()["searchToken"].toString().isEmpty()
+                && !owner.state()["searchRunning"].toBool();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(settled(), 15000);
+        QCOMPARE(results->property("count").toInt(), 0);
+        scope->setProperty("currentIndex", 1);
+        QTest::keyClick(&window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(settled() && results->property("count").toInt() == 1, 15000);
+        const auto hit = owner.state()["searchHits"].toList().first().toMap();
+        QCOMPARE(hit["channel"].toString(), QString("Media lab"));
+        QCOMPARE(hit["excerpt"].toString(), QString("Encrypted media lab"));
+        QTest::keyClick(&window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["historyAnchor"] == hit["id"], 15000);
+        QCOMPARE(owner.state()["route"], hit["route"]);
+        QCOMPARE(server()["unreadCount"].toInt(), 1);
+        QTRY_VERIFY(!finder->property("visible").toBool());
+        QTest::keyClick(&window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY(input->hasActiveFocus());
+        QVERIFY(finder->property("switching").toBool());
+        QTRY_VERIFY(!finder->property("choices").toList().isEmpty());
+        QCOMPARE(finder->property("choices").toList().first().toMap()["id"], hit["route"]);
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QTRY_VERIFY(!finder->property("visible").toBool());
+        owner.findPosts(owner.newId(), "direct mention", ready["member"].toString(), true, false, false);
+        QTRY_VERIFY_WITH_TIMEOUT(settled(), 15000);
+        QCOMPARE(owner.state()["searchHits"].toList().size(), 1);
+        QCOMPARE(owner.state()["searchHits"].toList().first().toMap()["id"].toString(), mention);
         owner.lockAccount();
+        QVERIFY(owner.state()["searchHits"].toList().isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool(), 10000);
         QCOMPARE(owner.channels()->rowCount(), 0);
         QCOMPARE(owner.servers()->rowCount(), 0);
@@ -1255,6 +1393,44 @@ private slots:
             QTRY_VERIFY(!owner.m_desktop->inline_active());
             QCOMPARE(visibleMedia(), 2);
             QVERIFY(QMetaObject::invokeMethod(load, "click"));
+            if (qEnvironmentVariableIsSet("CORDS_TEST_SCROLL_TRANSFER")) {
+                auto *timeline = shell->findChild<QQuickItem *>("messageList");
+                QVERIFY(timeline);
+                window.resize(1320, 740);
+                item->setSize(window.size());
+                QTRY_VERIFY_WITH_TIMEOUT(owner.m_desktop->inline_active(), 10000);
+                timeline->setProperty("followTail", false);
+                const auto origin = timeline->property("originY").toReal();
+                const auto range = timeline->property("contentHeight").toReal() - timeline->height();
+                QVERIFY(range > 25);
+                QTRY_VERIFY_WITH_TIMEOUT(owner.m_desktop->inline_percent() > 0
+                    && owner.m_desktop->inline_percent() < 99, 15000);
+                const int startPercent = owner.m_desktop->inline_percent();
+                int frames = 0, lastPercent = startPercent;
+                QElapsedTimer scrolling;
+                scrolling.start();
+                while (owner.m_desktop->inline_active() && scrolling.elapsed() < 15000) {
+                    const auto previousY = timeline->property("contentY").toReal();
+                    const auto nextY = previousY > origin + range - 12 ? range - 24 : range;
+                    timeline->setProperty("contentY", origin + nextY);
+                    QCoreApplication::processEvents();
+                    QVERIFY(!window.grabWindow().isNull());
+                    const auto percent = owner.m_desktop->inline_percent();
+                    if (!percent || percent >= 99) break;
+                    if (qAbs(timeline->property("contentY").toReal() - previousY) > 10) {
+                        ++frames;
+                        lastPercent = percent;
+                    }
+                    if (frames >= 20 && lastPercent > startPercent) break;
+                    QTest::qWait(8);
+                }
+                qInfo() << "Scrolled frames during inline transfer" << frames << "in ms" << scrolling.elapsed()
+                    << "percent range" << startPercent << lastPercent;
+                QVERIFY(frames >= 2 && lastPercent > startPercent);
+                window.resize(1320, 1450);
+                item->setSize(window.size());
+                timeline->setProperty("followTail", true);
+            }
             QTRY_COMPARE_WITH_TIMEOUT(visibleMedia(), 3, 60000);
             video = large->findChild<InlineMedia *>("inlineSurface");
             QVERIFY(video && video->movie() && !video->playing() && !video->audioOnly());

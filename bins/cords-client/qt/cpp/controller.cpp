@@ -73,7 +73,7 @@ void Controller::apply(const cords::Snapshot &s) {
     m_channels.replace(rows(s.channels, [](const auto &r) -> QVariantMap {
         return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"mode", qs(r.mode)}, {"epoch", QVariant::fromValue(r.epoch)},
                 {"unread", QVariant::fromValue(r.unread)}, {"mentions", QVariant::fromValue(r.mentions)},
-                {"firstUnread", qs(r.first_unread)}, {"firstMention", qs(r.first_mention)}, {"lastUnread", qs(r.last_unread)}, {"savedPlace", qs(r.saved_place)},
+                {"firstUnread", qs(r.first_unread)}, {"firstMention", qs(r.first_mention)}, {"lastUnread", qs(r.last_unread)}, {"savedPlace", qs(r.saved_place)}, {"favorite", r.favorite},
                 {"joined", r.joined}, {"retired", r.retired}, {"acknowledgement", r.acknowledgement},
                 {"canManage", r.can_manage}, {"canRoster", r.can_roster}, {"canRetire", r.can_retire},
                 {"canReplace", r.can_replace}, {"permissionsKnown", r.permissions_known},
@@ -152,6 +152,16 @@ void Controller::apply(const cords::Snapshot &s) {
     m_state.insert("supportsAttachments", s.supports_attachments);
     m_state.insert("supportsInteractions", s.supports_interactions);
     m_state.insert("pinnedIds", strings(s.pinned_ids));
+    QVariantList matches;
+    for (const auto &hit : s.search_hits) {
+        matches.append(QVariantMap{{"channel", qs(hit.channel)}, {"id", qs(hit.id)}, {"route", qs(hit.route)},
+            {"author", qs(hit.author)}, {"account", qs(hit.account)}, {"excerpt", qs(hit.excerpt)},
+            {"timestamp", QVariant::fromValue(hit.timestamp)}, {"pinned", hit.pinned}});
+    }
+    m_state.insert("searchHits", matches);
+    m_state.insert("searchToken", qs(s.search_token));
+    m_state.insert("searchRunning", s.search_running);
+    m_state.insert("searchMore", s.search_more);
     m_state.insert("historyAnchor", qs(s.history_anchor));
     m_state.insert("transferId", s.transfer_id);
     m_state.insert("transferRoute", qs(s.transfer_route));
@@ -465,6 +475,22 @@ void Controller::react(QString route, QString target, QString emoji, bool active
 }
 void Controller::pinMessage(QString route, QString target, bool active) {
     submit([&] { m_desktop->pin_message(rs(route), rs(target), active); });
+}
+void Controller::findPosts(QString token, QString query, QString author, bool all, bool pinned, bool files) {
+    submit([&] { m_desktop->find_posts(rs(token), rs(query), rs(author), all, pinned, files); });
+}
+void Controller::searchPage(QString token, bool more) {
+    submit([&] { m_desktop->search_page(rs(token), more); });
+}
+void Controller::favoriteChannel(QString channel, bool favorite) {
+    submit([&] { m_desktop->favorite_channel(rs(channel), favorite); });
+}
+void Controller::openSaved(QString channel, QString target) {
+    submit([&] { m_desktop->open_saved(rs(channel), rs(target)); });
+}
+void Controller::openHit(QString token, int index) {
+    if (index < 0) return;
+    submit([&] { m_desktop->open_hit(rs(token), static_cast<uint32_t>(index)); });
 }
 void Controller::savePlace(QString channel, QString target) {
     submit([&] { m_desktop->save_place(rs(channel), rs(target)); });

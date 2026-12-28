@@ -50,7 +50,7 @@ ListView {
     }
     onHistoryScopeChanged: {
         anchorId = "";
-        followTail = true;
+        followTail = !browsing;
         Qt.callLater(restoreViewport);
     }
     onBrowsingChanged: if (!browsing) {

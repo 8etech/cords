@@ -78,6 +78,7 @@ pub mod ffi {
         first_mention: String,
         last_unread: String,
         saved_place: String,
+        favorite: bool,
         id: String,
         name: String,
         mode: String,
@@ -341,8 +342,23 @@ pub mod ffi {
         rgba: Vec<u8>,
         text: String,
     }
+    #[derive(Clone)]
+    struct SearchHit {
+        channel: String,
+        route: String,
+        id: String,
+        author: String,
+        account: String,
+        excerpt: String,
+        timestamp: u64,
+        pinned: bool,
+    }
     #[derive(Clone, Debug)]
     struct Snapshot {
+        search_token: String,
+        search_running: bool,
+        search_more: bool,
+        search_hits: Vec<SearchHit>,
         completed: u64,
         recorded_submission: u64,
         recorded_interaction: u64,
@@ -552,6 +568,19 @@ pub mod ffi {
         ) -> Result<()>;
         fn pin_message(self: &Desktop, channel: String, target: String, active: bool)
         -> Result<()>;
+        fn find_posts(
+            self: &Desktop,
+            token: String,
+            query: String,
+            author: String,
+            all: bool,
+            pinned: bool,
+            files: bool,
+        ) -> Result<()>;
+        fn search_page(self: &Desktop, token: String, more: bool) -> Result<()>;
+        fn favorite_channel(self: &Desktop, route: String, favorite: bool) -> Result<()>;
+        fn open_saved(self: &Desktop, route: String, target: String) -> Result<()>;
+        fn open_hit(self: &Desktop, token: String, index: u32) -> Result<()>;
         fn save_place(self: &Desktop, channel: String, target: String) -> Result<()>;
         fn mark_read(self: &Desktop, channel: String, target: String) -> Result<()>;
         fn jump_message(self: &Desktop, channel: String, target: String) -> Result<()>;
@@ -1313,6 +1342,46 @@ impl Desktop {
     }
     /// # Errors
     /// Rejects unavailable or stale worker submissions.
+    pub fn find_posts(
+        &self,
+        token: String,
+        query: String,
+        author: String,
+        all: bool,
+        pinned: bool,
+        files: bool,
+    ) -> Result<()> {
+        self.submit(Command::FindPosts(
+            token,
+            Zeroizing::new(query),
+            author,
+            all,
+            pinned,
+            files,
+        ))
+    }
+    /// # Errors
+    /// Refuses stale or unavailable worker submissions.
+    pub fn search_page(&self, token: String, more: bool) -> Result<()> {
+        self.submit(Command::SearchPage(token, more))
+    }
+    /// # Errors
+    /// Refuses stale or unavailable worker submissions.
+    pub fn favorite_channel(&self, route: String, favorite: bool) -> Result<()> {
+        self.submit(Command::Favorite(route, favorite))
+    }
+    /// # Errors
+    /// Refuses stale or unavailable worker submissions.
+    pub fn open_saved(&self, route: String, target: String) -> Result<()> {
+        self.submit(Command::OpenSaved(route, target))
+    }
+    /// # Errors
+    /// Refuses stale or unavailable worker submissions.
+    pub fn open_hit(&self, token: String, index: u32) -> Result<()> {
+        self.submit(Command::OpenHit(token, index))
+    }
+    /// # Errors
+    /// Refuses stale or unavailable worker submissions.
     pub fn save_place(&self, channel: String, target: String) -> Result<()> {
         self.submit(Command::SavePlace(channel, target))
     }
@@ -1779,5 +1848,11 @@ impl Drop for Desktop {
         {
             eprintln!("Cords account worker failed during shutdown");
         }
+    }
+}
+
+impl std::fmt::Debug for ffi::SearchHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SearchHit [private]")
     }
 }
