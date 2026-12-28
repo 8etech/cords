@@ -371,31 +371,55 @@ pub(super) async fn associate(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn collect(service: &Service) -> Result<()> {
+    collect_batch(service, &mut None).await
+}
+
+// Advance past failed removals, including across ticks. A bad directory must
+// remain charged but must not pin the entire reclamation queue behind it.
+pub(super) async fn collect_batch(
+    service: &Service,
+    cursor: &mut Option<(i64, String)>,
+) -> Result<()> {
     let blobs = store(service)?;
+    let mut failure = None;
+    let cutoff = int(now()?)?;
     for _ in 0..16 {
         let mut tx = service.0.store.pool().begin().await?;
-        let row: Option<String> = sqlx::query_scalar(
-            "SELECT object_id::text FROM attachment_reservations
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT expires_at, object_id::text FROM attachment_reservations
              WHERE event_sequence IS NULL AND (cancelled OR associated_at IS NOT NULL OR expires_at <= $1)
-             ORDER BY expires_at LIMIT 1 FOR UPDATE SKIP LOCKED",
-        ).bind(int(now()?)?).fetch_optional(&mut *tx).await?;
-        let Some(row) = row else {
+             AND ($2::bigint IS NULL OR (expires_at, object_id) > ($2, $3::text::uuid))
+             ORDER BY expires_at, attachment_reservations.object_id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(cutoff)
+        .bind(cursor.as_ref().map(|v| v.0))
+        .bind(cursor.as_ref().map(|v| &v.1))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((expiry, id)) = row else {
+            *cursor = None;
             break;
         };
-        let object: Uuid = row.parse().map_err(|_| unavailable())?;
+        let object: Uuid = id.parse().map_err(|_| unavailable())?;
         let blobs = blobs.clone();
-        let mut tx = tokio::task::spawn_blocking(move || {
-            blobs.remove_object(object).map_err(storage_error)?;
-            Ok::<_, ApiError>(tx)
-        })
-        .await
-        .map_err(|_| unavailable())??;
-        sqlx::query("DELETE FROM attachment_reservations WHERE object_id=$1::text::uuid")
-            .bind(row)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+        // Keep the reservation lock even if the async waiter goes away.
+        let (mut tx, removal) =
+            tokio::task::spawn_blocking(move || (tx, blobs.remove_object(object)))
+                .await
+                .map_err(|_| unavailable())?;
+        if let Err(error) = removal {
+            failure.get_or_insert_with(|| storage_error(error));
+            tx.rollback().await?;
+            *cursor = Some((expiry, id));
+        } else {
+            sqlx::query("DELETE FROM attachment_reservations WHERE object_id=$1::text::uuid")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }

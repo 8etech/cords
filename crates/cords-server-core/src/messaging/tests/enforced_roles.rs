@@ -2747,6 +2747,94 @@ async fn attachment_quota_and_live_send_revocation_over_tls() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn attachment_cleanup_advances_past_failures_and_reclaims_abandoned_chunks() -> Result<()> {
+    use super::super::attachments::collect_batch;
+    use std::fs;
+    use uuid::Uuid;
+
+    let (service, directory) = fixture().await?;
+    let root = directory.path().join("blobs");
+    let service = service.with_attachment_blobs(
+        crate::attachment_blobs::LocalAttachmentBlobs::new(root.clone())?,
+    );
+    let (identity, contact) = identity()?;
+    let owner = grant_fixture_owner(&service, join(&service, &identity, contact).await?).await?;
+    let route = create_channel(
+        State(service.clone()),
+        headers(&owner)?,
+        Json(ChannelCreate {
+            name: id(),
+            confidentiality_mode: ConfidentialityMode::Public,
+            idempotency_key: id(),
+        }),
+    )
+    .await?
+    .0;
+    let pool = service.0.store.pool();
+    let device: String = sqlx::query_scalar("SELECT device_id FROM memberships LIMIT 1")
+        .fetch_one(pool)
+        .await?;
+    let count = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM attachment_reservations").fetch_one(pool)
+    };
+    let mut failed = Vec::new();
+    let mut cursor = None;
+    for cycle in 0..4 {
+        for i in 0..48 {
+            let object = Uuid::now_v7().to_string();
+            // Expired partial uploads, cancelled objects and associations whose
+            // referenced event has already been removed by retention.
+            sqlx::query(
+                "INSERT INTO attachment_reservations
+                 (object_id,upload_id,route_id,uploader_device_id,format,ciphertext_len,
+                  created_at,expires_at,cancelled,sealed_at,associated_at)
+                 VALUES ($1::text::uuid,$1::text::uuid,$2,$3,1,17,1,$4,$5,$6,$6)",
+            )
+            .bind(&object)
+            .bind(&route)
+            .bind(&device)
+            .bind(if i % 3 == 0 {
+                i64::from(i + 3)
+            } else {
+                i64::MAX
+            })
+            .bind(i % 3 == 1)
+            .bind((i % 3 == 2).then_some(2_i64))
+            .execute(pool)
+            .await?;
+            let path = root.join(object);
+            if cycle == 0 && i % 3 == 0 {
+                // An undeletable directory entry. All sixteen oldest objects fail.
+                fs::write(&path, b"unavailable")?;
+                failed.push(path);
+            } else if i != 47 {
+                fs::create_dir(&path)?;
+                fs::write(path.join("0"), [9; 17])?;
+                fs::write(path.join(".partial"), [4; 7])?;
+            }
+        }
+        assert_eq!(count().await?, 48);
+        let bad = cycle == 0;
+        assert_eq!(collect_batch(&service, &mut cursor).await.is_err(), bad);
+        assert_eq!(count().await?, if bad { 48 } else { 32 });
+        collect_batch(&service, &mut cursor).await?;
+        collect_batch(&service, &mut cursor).await?;
+        assert_eq!(count().await?, if bad { 16 } else { 0 });
+        assert_eq!(fs::read_dir(&root)?.count(), failed.len());
+        for path in failed.drain(..) {
+            fs::remove_file(path)?;
+        }
+        collect_batch(&service, &mut cursor).await?;
+        assert!(cursor.is_none());
+        collect_batch(&service, &mut cursor).await?;
+        assert_eq!(count().await?, 0);
+        assert_eq!(fs::read_dir(&root)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires disposable PostgreSQL and authenticated TLS"]
 async fn attachment_global_quota_serializes_accounts_over_tls() -> Result<()> {
     use cords_protocol::attachments::{
@@ -2955,6 +3043,14 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
         member.sync_route(route).await?;
     }
     activate_candidate(&service).await?;
+    let sid = member.status().server_id;
+    member.channels().await?;
+    member.effective_actions(None).await?;
+    for route in [&affected, &unaffected] {
+        member.effective_actions(Some(route)).await?;
+    }
+    assert_eq!(member.server_activity(&sid), (2, 0));
+    let pending = member.channel_activity(&sid, &affected).first;
     deny_channel(&service, &unaffected, Permission::SendMessages).await?;
     let rejected_id = member
         .stage_send(&unaffected, "definitively refused")
@@ -3064,6 +3160,17 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
     let scoped = member.effective_actions(Some(&affected)).await?;
     assert!(!scoped.permissions.contains(&Permission::ReadMessages));
     assert!(!scoped.permissions.contains(&Permission::CommitMls));
+    member.effective_actions(Some(&unaffected)).await?;
+    assert_eq!(member.channel_activity(&sid, &affected).unread, 0);
+    assert_eq!(member.server_activity(&sid), (1, 0));
+    assert!(
+        member
+            .mark_read(&account, &sid, &affected, &pending)
+            .await
+            .is_err()
+    );
+    member.channels().await?;
+    assert_eq!(member.server_activity(&sid), (1, 0));
     assert!(member.sync_route(&affected).await.is_err());
     owner
         .send(&unaffected, "unaffected route continues")
@@ -3149,6 +3256,9 @@ async fn policy_loss_completes_real_mls_removal_and_requires_fresh_enrollment() 
     member.publish_key_package().await?;
     owner.add_member(&affected, &device).await?;
     member.join_channel(&affected).await?;
+    member.channels().await?;
+    member.effective_actions(Some(&affected)).await?;
+    assert_eq!(member.channel_activity(&sid, &affected).first, pending);
     let resumed = owner
         .send(&affected, "fresh enrollment resumes delivery")
         .await?;

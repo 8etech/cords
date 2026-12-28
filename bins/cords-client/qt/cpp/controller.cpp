@@ -69,9 +69,11 @@ void Controller::apply(const cords::Snapshot &s) {
     if (changed || !previewsAllowed || !s.preferences.link_previews) m_titles.clear();
     if (changed || !previewsAllowed || (!s.preferences.link_previews && !m_inlineUrl.isEmpty())) releaseInline(m_inlineTarget);
     m_accounts.replace(rows(s.accounts, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"avatar", qs(r.avatar)}, {"shape", qs(r.shape)}, {"xMilli", r.x_milli}, {"yMilli", r.y_milli}, {"zoomMilli", r.zoom_milli}}; }));
-    m_servers.replace(rows(s.servers, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", r.name.empty() ? qs(r.origin) : qs(r.name)}, {"origin", qs(r.origin)}, {"image", qs(r.image)}, {"shape", qs(r.shape)}, {"state", qs(r.state)}, {"selected", r.selected}, {"archived", r.archived}, {"connected", r.connected}, {"error", qs(r.error)}, {"unread", r.unread}}; }));
+    m_servers.replace(rows(s.servers, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", r.name.empty() ? qs(r.origin) : qs(r.name)}, {"origin", qs(r.origin)}, {"image", qs(r.image)}, {"shape", qs(r.shape)}, {"state", qs(r.state)}, {"selected", r.selected}, {"archived", r.archived}, {"connected", r.connected}, {"error", qs(r.error)}, {"unread", r.unread}, {"unreadCount", QVariant::fromValue(r.unread_count)}, {"mentions", QVariant::fromValue(r.mentions)}}; }));
     m_channels.replace(rows(s.channels, [](const auto &r) -> QVariantMap {
         return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"mode", qs(r.mode)}, {"epoch", QVariant::fromValue(r.epoch)},
+                {"unread", QVariant::fromValue(r.unread)}, {"mentions", QVariant::fromValue(r.mentions)},
+                {"firstUnread", qs(r.first_unread)}, {"firstMention", qs(r.first_mention)}, {"lastUnread", qs(r.last_unread)}, {"savedPlace", qs(r.saved_place)},
                 {"joined", r.joined}, {"retired", r.retired}, {"acknowledgement", r.acknowledgement},
                 {"canManage", r.can_manage}, {"canRoster", r.can_roster}, {"canRetire", r.can_retire},
                 {"canReplace", r.can_replace}, {"permissionsKnown", r.permissions_known},
@@ -194,7 +196,7 @@ ONE(confirmDeploymentHost, confirm_deployment_host)
 ONE(verifyDeploymentSudo, verify_deployment_sudo)
 ONE(recoverOwnership, recover_ownership) ONE(designateSuccessor, designate_successor) ONE(acceptSuccessor, accept_successor)
 ONE(archiveServer, archive_server) ONE(selectChannel, select_channel) ONE(retireChannel, retire_channel)
-ONE(olderMessages, older_messages) ONE(latestMessages, latest_messages)
+ONE(newerMessages, newer_messages) ONE(olderMessages, older_messages) ONE(latestMessages, latest_messages)
 ONE(acknowledgePublic, acknowledge_public) ONE(joinChannel, join_channel) ONE(loadDirectory, load_directory)
 ONE(approveRequest, approve_request) ONE(rejectRequest, reject_request) ONE(loadAccountRoles, load_account_roles)
 ONE(loadRequestProfile, load_request_profile)
@@ -463,6 +465,12 @@ void Controller::react(QString route, QString target, QString emoji, bool active
 }
 void Controller::pinMessage(QString route, QString target, bool active) {
     submit([&] { m_desktop->pin_message(rs(route), rs(target), active); });
+}
+void Controller::savePlace(QString channel, QString target) {
+    submit([&] { m_desktop->save_place(rs(channel), rs(target)); });
+}
+void Controller::markRead(QString channel, QString target) {
+    submit([&] { m_desktop->mark_read(rs(channel), rs(target)); });
 }
 void Controller::jumpMessage(QString route, QString target) {
     submit([&] { m_desktop->jump_message(rs(route), rs(target)); });

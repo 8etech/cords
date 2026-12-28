@@ -127,6 +127,19 @@ async fn packaged_admin_fixture() -> Result<()> {
             peer.flush().await?;
         }
     }
+    if std::env::var_os("CORDS_TEST_ACTIVITY").is_some() {
+        peer.members().await?;
+        peer.stage_action(
+            &lobby,
+            cords_protocol::interactions::Action::Post {
+                text: "Direct mention".into(),
+                reply: None,
+                mention: Some(owner.status().account_id),
+            },
+        )
+        .await?;
+        peer.flush().await?;
+    }
     peer.publish_key_package().await?;
     admin.publish_key_package().await?;
     owner.synchronize().await?;
@@ -334,6 +347,18 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
     for route in [&public, &encrypted] {
         let target = owner.send(route, "original").await?;
         peer.synchronize().await?;
+        let sid = peer.status().server_id;
+        let initial = peer.channel_activity(&sid, route);
+        assert_eq!(initial.unread, 1);
+        assert_eq!(initial.first, target);
+        assert_eq!(initial.mentions, 0);
+        assert_eq!(owner.server_activity(&sid), (0, 0));
+        assert!(
+            peer.save_place(&owner.status().account_id, &sid, route, &target)
+                .await
+                .is_err()
+        );
+        peer.save_place(&who, &sid, route, &target).await?;
         let edit = Action::Edit {
             target: target.clone(),
             text: "corrected".into(),
@@ -393,6 +418,20 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
         peer = peer_registry.unlock(&who, password).await?;
         let view = peer.history_window(route, None, 2).await?;
         assert_eq!(view.messages.len(), 2);
+        let activity = peer.channel_activity(&sid, route);
+        assert_eq!(activity.unread, 2);
+        assert_eq!(activity.first, target);
+        assert_eq!(activity.saved, target);
+        assert_eq!(activity.mention, reply);
+        assert_eq!(peer.server_activity(&sid), (2, 1));
+        assert_eq!(peer.server_activity("foreign"), (0, 0));
+        assert_eq!(peer.page_after(route, &target, 75).await?, reply);
+        assert!(peer.mark_read(&author, &sid, route, &reply).await.is_err());
+        assert!(
+            peer.mark_read(&who, "foreign", route, &reply)
+                .await
+                .is_err()
+        );
         assert_eq!(view.messages[0].body, "corrected");
         assert_eq!(view.messages[1].body, "follow up");
         assert_eq!(view.decorations[&reply].reply.as_ref(), Some(&target));
@@ -417,6 +456,15 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
         peer.synchronize().await?;
         let view = peer.history_window(route, None, 2).await?;
         assert!(view.decorations[&target].deleted);
+        assert_eq!(peer.channel_activity(&sid, route).first, reply);
+        assert!(peer.channel_activity(&sid, route).saved.is_empty());
+        assert!(peer.save_place(&who, &sid, route, &target).await.is_err());
+        assert_eq!(peer.server_activity(&sid), (1, 1));
+        peer.mark_read(&who, &sid, route, &reply).await?;
+        peer.shutdown().await;
+        peer = peer_registry.unlock(&who, password).await?;
+        peer.synchronize().await?;
+        assert_eq!(peer.server_activity(&sid), (0, 0));
         assert_eq!(view.messages[0].body, "Message deleted");
         assert!(peer.stage_action(route, pin(true)).await.is_err());
         println!(

@@ -164,14 +164,15 @@ Popup {
                 clip: true
                 model: card.availableRoles.filter(role => !roleSearch.text.trim() || role.name.toLowerCase().includes(roleSearch.text.trim().toLowerCase()))
                 delegate: CordsButton {
+                    id: assignRoleButton
                     required property var modelData
                     width: selectorList.width
                     text: "$" + modelData.name
                     Accessible.name: "Assign $" + modelData.name
                     enabled: card.roleActionsLoaded && !card.desktop.busy
                     contentItem: RowLayout {
-                        Rectangle { implicitWidth: 10; implicitHeight: 10; radius: 5; color: modelData.color || Theme.secondary }
-                        CordsLabel { text: modelData.name; elide: Text.ElideRight; wrapMode: Text.NoWrap; Layout.fillWidth: true }
+                        Rectangle { implicitWidth: 10; implicitHeight: 10; radius: 5; color: assignRoleButton.modelData.color || Theme.secondary }
+                        CordsLabel { text: assignRoleButton.modelData.name; elide: Text.ElideRight; wrapMode: Text.NoWrap; Layout.fillWidth: true }
                     }
                     onClicked: card.changeRole(modelData.id, false)
                 }

@@ -1058,6 +1058,81 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !admin.busy(), 30000);
     }
 
+    void liveUnreadNavigation() {
+        const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
+        if (!qEnvironmentVariableIsSet("CORDS_TEST_ACTIVITY") || root.isEmpty() || QGuiApplication::platformName() != "offscreen")
+            QSKIP("Requires a fresh disposable activity fixture");
+        QFile file(root + "/ready.json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto ready = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(ready["fixture"].toString(), QString("desktop-admin-v1"));
+        Controller owner(root + "/owner", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state().isEmpty(), 10000);
+        owner.unlockAccount(ready["owner"].toString(), "Local admin desktop fixture 84136!");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["unlocked"].toBool(), 30000);
+        // Vault opening restores cached history before the network is ready.
+        QTRY_VERIFY_WITH_TIMEOUT(owner.state()["connected"].toBool()
+            && owner.state()["supportsAttachments"].toBool(), 30000);
+        QString lobby;
+        for (int i = 0; i < owner.channels()->rowCount(); ++i) {
+            const auto row = owner.channels()->get(i);
+            if (row["name"] == "Lobby") lobby = row["id"].toString();
+        }
+        QVERIFY(!lobby.isEmpty());
+        owner.selectChannel(lobby);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["route"] == lobby, 30000);
+        QVERIFY(!owner.state()["preferences"].toMap()["linkPreviews"].toBool());
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));
+        QQuickWindow window;
+        QScopedPointer<QObject> shell(component.createWithInitialProperties({{"desktop", QVariant::fromValue(&owner)}}));
+        QVERIFY2(shell, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(shell.data());
+        QVERIFY(item);
+        window.resize(1320, 1450);
+        item->setParentItem(window.contentItem());
+        item->setSize(window.size());
+        window.show();
+        emit owner.stateChanged();
+        const auto channel = [&] { return owner.channels()->get(owner.channels()->indexOf(lobby)); };
+        const auto server = [&] { return owner.servers()->get(owner.servers()->indexOf(owner.state()["server"].toString())); };
+        QTRY_COMPARE(channel()["unread"].toInt(), 3);
+        QCOMPARE(channel()["mentions"].toInt(), 1);
+        QCOMPARE(server()["unreadCount"].toInt(), 4);
+        const auto first = channel()["firstUnread"].toString();
+        const auto mention = channel()["firstMention"].toString();
+        QVERIFY(!first.isEmpty() && !mention.isEmpty() && first != mention);
+        const auto click = [&](const char *name) {
+            auto *button = shell->findChild<QObject *>(name);
+            return button && button->property("visible").toBool() && button->property("enabled").toBool()
+                && QMetaObject::invokeMethod(button, "click");
+        };
+        QVERIFY(click("firstUnread"));
+        QTRY_COMPARE_WITH_TIMEOUT(owner.state()["historyAnchor"].toString(), first, 10000);
+        QTRY_VERIFY(!owner.busy());
+        QVERIFY(click("firstMention"));
+        QTRY_COMPARE_WITH_TIMEOUT(owner.state()["historyAnchor"].toString(), mention, 10000);
+        QTRY_VERIFY(!owner.busy());
+        QCOMPARE(channel()["unread"].toInt(), 3);
+        owner.savePlace(lobby, first);
+        QTRY_COMPARE_WITH_TIMEOUT(channel()["savedPlace"].toString(), first, 10000);
+        QTRY_VERIFY(!owner.busy());
+        QVERIFY(click("markChannelRead"));
+        QTRY_COMPARE_WITH_TIMEOUT(channel()["unread"].toInt(), 0, 15000);
+        QCOMPARE(server()["unreadCount"].toInt(), 1);
+        QCOMPARE(server()["mentions"].toInt(), 0);
+        QTRY_VERIFY(!owner.busy());
+        QVERIFY(click("resumeReading"));
+        QTRY_COMPARE_WITH_TIMEOUT(owner.state()["historyAnchor"].toString(), first, 10000);
+        QTRY_VERIFY(!owner.busy());
+        owner.savePlace(lobby, {});
+        QTRY_VERIFY_WITH_TIMEOUT(channel()["savedPlace"].toString().isEmpty() && !owner.busy(), 10000);
+        owner.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool(), 10000);
+        QCOMPARE(owner.channels()->rowCount(), 0);
+        QCOMPARE(owner.servers()->rowCount(), 0);
+    }
+
     void liveInlineMedia() {
         const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
         if (!qEnvironmentVariableIsSet("CORDS_TEST_INLINE_MP4") || root.isEmpty() || QGuiApplication::platformName() != "offscreen")

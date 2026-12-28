@@ -52,6 +52,11 @@ fn compiled() -> Result<&'static (Engine, Module)> {
                 // Parallelize only compilation of the pinned module. Never
                 // share a decoder store or borrow the global Rayon pool.
                 let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+                #[cfg(test)]
+                let workers = std::env::var("CORDS_TEST_JXL_WORKERS")
+                    .ok()
+                    .and_then(|limit| limit.parse::<usize>().ok())
+                    .map_or(workers, |limit| limit.clamp(1, workers));
                 let pool = (workers > 1).then(|| rayon::ThreadPoolBuilder::new()
                     .num_threads(workers)
                     .thread_name(|n| format!("avatar-compile-{n}"))

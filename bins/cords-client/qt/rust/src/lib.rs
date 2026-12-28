@@ -67,9 +67,17 @@ pub mod ffi {
         connected: bool,
         error: String,
         unread: bool,
+        unread_count: u64,
+        mentions: u64,
     }
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct ChannelRow {
+        unread: u64,
+        mentions: u64,
+        first_unread: String,
+        first_mention: String,
+        last_unread: String,
+        saved_place: String,
         id: String,
         name: String,
         mode: String,
@@ -505,6 +513,7 @@ pub mod ffi {
         fn burn_identity(self: &Desktop) -> Result<()>;
         fn retry_burns(self: &Desktop) -> Result<()>;
         fn select_channel(self: &Desktop, channel: String) -> Result<()>;
+        fn newer_messages(self: &Desktop, channel: String) -> Result<()>;
         fn older_messages(self: &Desktop, channel: String) -> Result<()>;
         fn latest_messages(self: &Desktop, channel: String) -> Result<()>;
         fn create_channel(self: &Desktop, name: String, is_public: bool) -> Result<()>;
@@ -543,6 +552,8 @@ pub mod ffi {
         ) -> Result<()>;
         fn pin_message(self: &Desktop, channel: String, target: String, active: bool)
         -> Result<()>;
+        fn save_place(self: &Desktop, channel: String, target: String) -> Result<()>;
+        fn mark_read(self: &Desktop, channel: String, target: String) -> Result<()>;
         fn jump_message(self: &Desktop, channel: String, target: String) -> Result<()>;
         fn send_message(self: &Desktop, channel: String, body: String) -> Result<()>;
         fn edit_composer_draft(
@@ -1187,6 +1198,11 @@ impl Desktop {
     }
     /// # Errors
     /// Returns a worker submission or stale-conversation error.
+    pub fn newer_messages(&self, channel: String) -> Result<()> {
+        self.submit(Command::NewerMessages(channel))
+    }
+    /// # Errors
+    /// Rejects unavailable or stale worker submissions.
     pub fn older_messages(&self, channel: String) -> Result<()> {
         self.submit(Command::OlderMessages(channel))
     }
@@ -1294,6 +1310,16 @@ impl Desktop {
             channel,
             cords_client_core::client::interactions::Action::Pin { target, active },
         ))
+    }
+    /// # Errors
+    /// Rejects unavailable or stale worker submissions.
+    pub fn save_place(&self, channel: String, target: String) -> Result<()> {
+        self.submit(Command::SavePlace(channel, target))
+    }
+    /// # Errors
+    /// Rejects unavailable or stale worker submissions.
+    pub fn mark_read(&self, channel: String, target: String) -> Result<()> {
+        self.submit(Command::MarkRead(channel, target))
     }
     /// # Errors
     /// Rejects unavailable or stale worker submissions.

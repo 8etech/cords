@@ -199,9 +199,10 @@ impl Service {
     /// Run the bounded attachment reclamation loop until the server stops.
     pub async fn maintain_attachment_storage(self) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
+        let mut cursor = None;
         loop {
             interval.tick().await;
-            if let Err(error) = attachments::collect(&self).await {
+            if let Err(error) = attachments::collect_batch(&self, &mut cursor).await {
                 tracing::warn!(code = error.1, "attachment storage cleanup will retry");
             }
         }

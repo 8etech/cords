@@ -173,6 +173,11 @@ impl Client {
         Ok(())
     }
 
+    pub(super) fn deleted(&self, route: &str, id: &str) -> bool {
+        self.changes(&self.durable.server_id, route, id)
+            .is_some_and(|c| c.deleted)
+    }
+
     fn changes(&self, server: &str, route: &str, id: &str) -> Option<&Changes> {
         self.durable
             .timelines

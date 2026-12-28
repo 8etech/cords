@@ -117,8 +117,26 @@ Item {
     }
     readonly property bool actionsAllowed: !!desktop.state.supportsInteractions
         && !composerRestriction && !!desktop.state.connected && !desktop.busy
+    readonly property bool activityAvailable: !showSettings && !showAdmin && !desktop.busy
+        && !!route && channel.id === route && !!channel.firstUnread
+    Shortcut {
+        sequence: "Ctrl+Shift+U"
+        enabled: shell.activityAvailable
+        onActivated: shell.jumpTo(shell.channel.firstUnread)
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+M"
+        enabled: shell.activityAvailable && !!shell.channel.firstMention
+        onActivated: shell.jumpTo(shell.channel.firstMention)
+    }
     function jumpTo(id) {
+        if (!id) return;
         messageSearch.clear();
+        messages.followTail = false;
+        if (desktop.state.historyAnchor === id) {
+            Qt.callLater(messages.focusTarget);
+            return;
+        }
         desktop.jumpMessage(route, id);
     }
     function previewTitle(id) {
@@ -228,7 +246,7 @@ Item {
                         height: Theme.serverIconSize
                         padding: 0
                         text: (row.name || row.origin.replace("https://", "")).slice(0, 2).toUpperCase()
-                        Accessible.name: row.name || row.origin
+                        Accessible.name: (row.name || row.origin) + (row.unread ? ", " + row.unreadCount + " unread, " + row.mentions + " mentions" : "")
                         primary: row.selected
                         contentItem: Item {
                             CordsAvatar {
@@ -271,12 +289,20 @@ Item {
                         help: row.origin + (row.archived ? " (archived)" : row.error ? " · " + row.error : row.state === "pending" ? " · Waiting for administrator approval" : row.state === "rejected" ? " · Membership denied" : row.connected ? " · Connected" : " · Not connected")
                         Rectangle {
                             visible: !!serverButton.row.unread
-                            width: 7
-                            height: 7
-                            radius: 4
-                            color: Theme.text
-                            anchors.left: parent.left
-                            anchors.top: parent.top
+                            width: serverButton.row.mentions ? Math.max(18, serverMentions.implicitWidth + 8) : 9
+                            height: serverButton.row.mentions ? 18 : 9
+                            radius: height / 2
+                            color: Theme.accent
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            CordsLabel {
+                                id: serverMentions
+                                anchors.centerIn: parent
+                                text: serverButton.row.mentions ? "@" + Math.min(serverButton.row.mentions, 99) : ""
+                                color: Theme.textOnAccent
+                                font.pixelSize: Theme.captionSize
+                                font.bold: true
+                            }
                         }
                         enabled: !shell.desktop.busy && !row.archived
                         onClicked: {
@@ -468,7 +494,20 @@ Item {
                         id: channelButton
                         required property var row
                         width: channelList.width
-                        text: "# " + row.name + (row.retired ? " · archive" : "")
+                        text: (row.unread ? "● " : "") + "# " + row.name + (row.retired ? " · archive" : "")
+                        font.bold: !!row.unread
+                        rightPadding: row.unread ? activityBadge.width + 16 : 8
+                        Accessible.name: row.name + (row.unread ? ", " + row.unread + " unread, " + row.mentions + " mentions" : "")
+                        CordsLabel {
+                            id: activityBadge
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: Theme.accent
+                            font.bold: true
+                            text: channelButton.row.mentions ? "@" + channelButton.row.mentions
+                                : channelButton.row.unread ? String(channelButton.row.unread) : ""
+                        }
                         visible: filter.text.length === 0 || row.name.toLowerCase().includes(filter.text.toLowerCase())
                         height: visible ? Theme.rowHeight : 0
                         quiet: true
@@ -687,8 +726,40 @@ Item {
                         Layout.fillWidth: true
                         Layout.leftMargin: 14
                         Layout.rightMargin: 14
-                        visible: !!shell.route && (!!shell.desktop.state.historyOlder || !!shell.desktop.state.historyBrowsing)
+                        visible: !!shell.route && (!!shell.channel.savedPlace || !!shell.channel.firstUnread || !!shell.desktop.state.historyOlder || !!shell.desktop.state.historyBrowsing)
                         spacing: 8
+                        CordsButton {
+                            objectName: "firstUnread"
+                            visible: !!shell.channel.firstUnread
+                            enabled: shell.activityAvailable
+                            text: "First unread · " + (shell.channel.unread || 0)
+                            help: "Jump to the oldest unread post on this device (Ctrl+Shift+U)"
+                            onClicked: shell.jumpTo(shell.channel.firstUnread)
+                        }
+                        CordsButton {
+                            objectName: "firstMention"
+                            visible: !!shell.channel.firstMention
+                            enabled: shell.activityAvailable
+                            text: "Mentions · " + (shell.channel.mentions || 0)
+                            help: "Jump to your first unread direct mention (Ctrl+Shift+M)"
+                            onClicked: shell.jumpTo(shell.channel.firstMention)
+                        }
+                        CordsButton {
+                            objectName: "markChannelRead"
+                            visible: !!shell.channel.lastUnread
+                            enabled: shell.activityAvailable
+                            text: "Mark as read"
+                            help: "Clear all current unread posts in this channel on this device, including newer pages"
+                            onClicked: shell.desktop.markRead(shell.route, shell.channel.lastUnread)
+                        }
+                        CordsButton {
+                            objectName: "resumeReading"
+                            visible: !!shell.channel.savedPlace
+                            enabled: !shell.desktop.busy
+                            text: "Saved place"
+                            help: "Jump to the post you saved on this device"
+                            onClicked: shell.jumpTo(shell.channel.savedPlace)
+                        }
                         CordsButton {
                             text: "Older messages"
                             objectName: "olderMessages"
@@ -700,7 +771,18 @@ Item {
                             }
                         }
                         CordsButton {
-                            text: shell.desktop.state.historyNewer ? "Newer messages · Latest" : "Latest"
+                            text: "Newer messages"
+                            objectName: "newerMessages"
+                            visible: !!shell.desktop.state.historyNewer && !shell.channel.retired
+                            enabled: !shell.desktop.busy
+                            onClicked: {
+                                messageSearch.clear();
+                                messages.followTail = false;
+                                shell.desktop.newerMessages(shell.route);
+                            }
+                        }
+                        CordsButton {
+                            text: "Latest"
                             objectName: "latestMessages"
                             visible: !!shell.desktop.state.historyBrowsing
                             enabled: !shell.desktop.busy
@@ -740,7 +822,8 @@ Item {
                             required property var row
                             required property int index
                             readonly property var previous: index > 0 ? shell.desktop.messages.get(index - 1) : ({})
-                            readonly property bool grouped: !messageSearch.text && shell.continuesMessage(previous, row)
+                            readonly property bool firstUnread: !!shell.channel.firstUnread && row.id === shell.channel.firstUnread
+                            readonly property bool grouped: !firstUnread && !messageSearch.text && shell.continuesMessage(previous, row)
                             readonly property bool dayStart: index === 0 || new Date(previous.timestamp * 1000).toDateString() !== new Date(row.timestamp * 1000).toDateString()
                             readonly property var person: shell.desktop.state.people ? shell.desktop.state.people[row.account] || ({}) : ({})
                             width: messages.width - messages.leftMargin - messages.rightMargin
@@ -750,7 +833,7 @@ Item {
                             topPadding: grouped ? 2 : 12
                             bottomPadding: 2
                             hoverEnabled: true
-                            Accessible.name: "Message from " + row.author + ", " + new Date(row.timestamp * 1000).toLocaleString()
+                            Accessible.name: (firstUnread ? "First unread. " : "") + "Message from " + row.author + ", " + new Date(row.timestamp * 1000).toLocaleString()
                             Accessible.description: row.body
                             Keys.onMenuPressed: messageMenu.popup()
                             Keys.onPressed: event => {
@@ -772,6 +855,16 @@ Item {
                             }
                             contentItem: ColumnLayout {
                                 spacing: 8
+                                RowLayout {
+                                    visible: message.firstUnread && !messageSearch.text
+                                    Layout.fillWidth: true
+                                    CordsLabel {
+                                        text: "New messages"
+                                        font.bold: true
+                                        color: Theme.accent
+                                    }
+                                    Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.accent }
+                                }
                                 RowLayout {
                                     visible: message.dayStart && !messageSearch.text
                                     Layout.fillWidth: true
@@ -922,6 +1015,8 @@ Item {
                                                 readonly property bool videoHint: /\.(mp4|m4v|mov)$/i.test(modelData.name) || modelData.media === "video/mp4"
                                                 readonly property bool audioHint: /\.wav$/i.test(modelData.name) || modelData.media === "audio/wav"
                                                 readonly property bool playable: videoHint || audioHint
+                                                readonly property bool canOpen: !playable && Number(modelData.size) > 0
+                                                    && Number(modelData.size) <= 8388608
                                                 readonly property bool imageHint: /\.(png|jpg|jpeg|gif|webp|jxl|avif|bmp)$/i.test(modelData.name)
                                                     || String(modelData.media || "").startsWith("image/")
                                                 Loader {
@@ -947,9 +1042,10 @@ Item {
                                                 RowLayout {
                                                     Layout.fillWidth: true
                                                     CordsLabel {
-                                                        visible: fileActions.playable
+                                                        visible: !fileActions.canOpen
                                                         Layout.fillWidth: true
                                                         text: fileActions.modelData.name + " · " + Number(fileActions.modelData.size).toLocaleString(Qt.locale(), "f", 0) + " bytes"
+                                                            + (fileActions.playable || fileActions.imageHint ? "" : " · Save to view")
                                                         elide: Text.ElideMiddle
                                                         maximumLineCount: 1
                                                     }
@@ -957,8 +1053,8 @@ Item {
                                                         && !shell.desktop.state.transferId
                                                     CordsButton {
                                                         Layout.fillWidth: true
-                                                        visible: !fileActions.playable
-                                                        text: "Open " + fileActions.modelData.name
+                                                        visible: fileActions.canOpen
+                                                        text: "Preview " + fileActions.modelData.name
                                                         help: (fileActions.modelData.media || "File") + " · " + Number(fileActions.modelData.size || 0).toLocaleString(Qt.locale(), "f", 0) + " bytes · Verified image or plain-text preview up to 8 MiB"
                                                         onClicked: shell.desktop.openAttachment(shell.route, message.row.id, fileActions.modelData.id)
                                                     }
@@ -1017,6 +1113,13 @@ Item {
                                     text: message.row.pinned ? "Unpin" : "Pin for channel"
                                     available: message.canAct
                                     onTriggered: shell.desktop.pinMessage(shell.route, message.row.id, !message.row.pinned)
+                                }
+                                CordsMenuItem {
+                                    readonly property bool saved: shell.channel.savedPlace === message.row.id
+                                    text: saved ? "Clear saved place" : "Save my place here"
+                                    available: !shell.desktop.busy && !!message.row.actionable && !message.row.deleted
+                                        && !shell.channel.retired && shell.channel.id === shell.route
+                                    onTriggered: shell.desktop.savePlace(shell.route, saved ? "" : message.row.id)
                                 }
                                 CordsMenuItem {
                                     text: "Edit…"

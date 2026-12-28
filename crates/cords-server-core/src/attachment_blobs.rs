@@ -75,13 +75,14 @@ impl LocalAttachmentBlobs {
     }
 }
 
-impl AttachmentBlobs for LocalAttachmentBlobs {
-    fn put(
+impl LocalAttachmentBlobs {
+    fn put_with(
         &self,
         object_id: Uuid,
         layout: ChunkLayout,
         index: u64,
         ciphertext: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) -> Result<(), BlobError> {
         if object_id.is_nil() || layout.ciphertext_chunk_len(index) != Some(ciphertext.len()) {
             return Err(BlobError::InvalidChunk);
@@ -90,7 +91,7 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
         let directory = destination.parent().ok_or(BlobError::InvalidChunk)?;
         fs::create_dir_all(directory)?;
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(ciphertext)?;
+        write(temporary.as_file_mut(), ciphertext)?;
         temporary.as_file().sync_all()?;
         match temporary.persist_noclobber(&destination) {
             Ok(_) => {}
@@ -104,6 +105,20 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
         sync_directory(directory)?;
         sync_directory(&self.root)?;
         Ok(())
+    }
+}
+
+impl AttachmentBlobs for LocalAttachmentBlobs {
+    fn put(
+        &self,
+        object_id: Uuid,
+        layout: ChunkLayout,
+        index: u64,
+        ciphertext: &[u8],
+    ) -> Result<(), BlobError> {
+        self.put_with(object_id, layout, index, ciphertext, |file, bytes| {
+            file.write_all(bytes)
+        })
     }
 
     fn read(&self, object_id: Uuid, layout: ChunkLayout, index: u64) -> Result<Vec<u8>, BlobError> {
@@ -136,6 +151,30 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_write_on_full_storage_never_publishes_a_partial_chunk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let store = LocalAttachmentBlobs::new(scratch.path().to_path_buf())?;
+        let layout = ChunkLayout::new(4).ok_or(BlobError::InvalidChunk)?;
+        let object = Uuid::now_v7();
+        let full = |file: &mut File, bytes: &[u8]| {
+            file.write_all(&bytes[..7])?;
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        };
+        for _ in 0..32 {
+            assert!(matches!(store.put_with(object, layout, 0, &[1;20], full),
+                Err(BlobError::Storage(e)) if e.kind() == io::ErrorKind::StorageFull));
+        }
+        let directory = scratch.path().join(object.to_string());
+        assert_eq!(fs::read_dir(&directory)?.count(), 0);
+        store.put(object, layout, 0, &[2; 20])?;
+        assert!(store.put_with(object, layout, 0, &[3; 20], full).is_err());
+        assert_eq!(fs::read_dir(directory)?.count(), 1);
+        assert_eq!(store.read(object, layout, 0)?, [2; 20]);
+        Ok(())
+    }
 
     #[test]
     fn immutable_chunk_survives_reopening() -> Result<(), Box<dyn std::error::Error>> {

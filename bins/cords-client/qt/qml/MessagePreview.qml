@@ -118,6 +118,15 @@ Rectangle {
             visible: !card.external && loaded && !failed && !audioOnly
             Accessible.role: Accessible.Graphic
             Accessible.name: (movie ? "Verified video " : "Verified image ") + card.fileName
+            activeFocusOnTab: visible
+            Keys.onSpacePressed: media.movie ? media.toggle() : card.expand()
+            Keys.onReturnPressed: media.movie ? media.toggle() : card.expand()
+            Rectangle {
+                anchors.fill: parent
+                color: "transparent"
+                border.width: media.activeFocus ? 2 : 0
+                border.color: Theme.focus
+            }
             TapHandler {
                 onTapped: media.movie ? media.toggle() : card.expand()
             }
@@ -154,7 +163,7 @@ Rectangle {
                 live: false
                 onMoved: if (!pressed) media.seek(value)
                 onPressedChanged: if (!pressed && enabled) media.seek(position * to)
-                Accessible.name: "Video position"
+                Accessible.name: (media.audioOnly ? "Audio position " : "Video position ") + card.fileName
                 palette.highlight: Theme.accent
                 palette.button: Theme.secondary
                 palette.mid: Theme.controlBorder

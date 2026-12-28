@@ -62,8 +62,11 @@ pub(super) enum Command {
     Burn,
     RetryBurns,
     SelectChannel(String),
+    NewerMessages(String),
     OlderMessages(String),
     LatestMessages(String),
+    MarkRead(String, String),
+    SavePlace(String, String),
     Jump(String, String),
     Interact(String, cords_client_core::client::interactions::Action),
     CreateChannel(String, bool),
@@ -402,7 +405,7 @@ pub(super) struct Worker {
     scope: Arc<Mutex<Scope>>,
     draft_edits: Arc<DraftEdits>,
     sync_cursor: usize,
-    server_health: BTreeMap<String, (bool, String, bool)>,
+    server_health: BTreeMap<String, (bool, String)>,
     loaded_routes: BTreeMap<String, Vec<String>>,
     admission_checks: BTreeMap<String, Instant>,
     lock: Arc<LockSignal>,
@@ -425,6 +428,7 @@ pub(super) struct Worker {
     recoveries: BTreeMap<String, cords_protocol::roles::ChannelRecoveryCandidate>,
     people: BTreeMap<String, ffi::PersonRow>,
     history_scope: (String, String, String),
+    jump_focus: Option<String>,
     history_end: Option<String>,
     history_limit: u32,
     avatar_draft: Option<Arc<crate::avatar::Draft>>,
@@ -501,6 +505,7 @@ impl Worker {
             recoveries: BTreeMap::new(),
             people: BTreeMap::new(),
             history_scope: (String::new(), String::new(), String::new()),
+            jump_focus: None,
             history_end: None,
             history_limit: 100,
             avatar_draft: None,
@@ -570,7 +575,7 @@ impl Worker {
                         Command::Sync => "manual synchronization",
                         _ => "account command",
                     });
-                    worker.execute(envelope, &lock, &mut input).await;
+                    worker.execute(envelope, &lock, &mut input, phase).await;
                     previous = Instant::now();
                 }
                 _ = draft_tick.tick(), if worker.client.is_some() => {
@@ -650,7 +655,9 @@ impl Worker {
         envelope: Envelope,
         lock: &LockSignal,
         input: &mut mpsc::Receiver<Envelope>,
+        phase: &Cell<&'static str>,
     ) {
+        let roster = matches!(&envelope.command, Command::Add(..) | Command::Remove(..));
         self.view.error.clear();
         self.view.notice.clear();
         if matches!(&envelope.command, Command::Authenticate) {
@@ -690,12 +697,22 @@ impl Worker {
         if self.transfer_jobs.is_empty() {
             self.view.transfer_id = 0;
         }
+        phase.set(if roster {
+            "navigation storage after MLS roster change"
+        } else {
+            "navigation storage"
+        });
         let result = match result {
             Ok(()) => self.save_navigation().await,
             Err(error) => Err(error),
         };
         if let Err(error) = result {
             self.view.error = format!("{error:#}");
+            phase.set(if roster {
+                "storage recovery after MLS roster error"
+            } else {
+                "account storage recovery"
+            });
             // Restore the last durable state after a failed mutating
             // operation, exactly as the original desktop adapter did.
             if let Some(client) = self.client.as_mut()
@@ -709,6 +726,11 @@ impl Worker {
             self.priority_close(lock, input).await;
             return;
         }
+        phase.set(if roster {
+            "refresh after MLS roster change"
+        } else {
+            "account refresh"
+        });
         if let Err(error) = self.refresh().await {
             self.view.error = format!("Refresh failed: {error:#}");
         }
@@ -950,11 +972,6 @@ impl Worker {
                     self.view.error.clear();
                 }
                 health.1.clear();
-                health.2 |= id != &self.view.server
-                    && result
-                        .messages
-                        .iter()
-                        .any(|message| message.sender_account_id != self.view.account);
                 self.classify(id, &result)?;
             }
             Err(error) => {
@@ -1259,6 +1276,7 @@ impl Worker {
         self.avatar_draft = None;
         self.server_icon_draft = None;
         self.history_scope = (String::new(), String::new(), String::new());
+        self.jump_focus = None;
         self.history_end = None;
         self.history_limit = 100;
         self.channel_by_server.clear();
@@ -1655,9 +1673,6 @@ impl Worker {
                 } else {
                     client.select_server(&server).await?;
                 }
-                if let Some(health) = self.server_health.get_mut(&server) {
-                    health.2 = false;
-                }
                 self.reset_server_views();
                 self.view.route = self
                     .channel_by_server
@@ -1720,6 +1735,22 @@ impl Worker {
                 );
                 self.view.route = route;
             }
+            Command::NewerMessages(route) => {
+                ensure!(
+                    route == self.view.route && self.view.history_newer,
+                    "Conversation changed"
+                );
+                let anchor = self
+                    .view
+                    .messages
+                    .last()
+                    .context("No cached history")?
+                    .id
+                    .clone();
+                self.history_end = Some(client.page_after(&route, &anchor, 90).await?);
+                self.jump_focus = Some(anchor);
+                self.history_limit = 100;
+            }
             Command::OlderMessages(route) => {
                 ensure!(
                     route == self.view.route,
@@ -1738,8 +1769,21 @@ impl Worker {
                         .checked_sub(1)
                         .context("No cached history")?
                 };
+                self.jump_focus = None;
                 self.history_end = Some(self.view.messages[end_index].id.clone());
                 self.history_limit = (self.history_limit + 100).min(300);
+            }
+            Command::SavePlace(route, target) => {
+                ensure!(route == self.view.route, "Conversation changed");
+                client
+                    .save_place(&self.view.account, &self.view.server, &route, &target)
+                    .await?;
+            }
+            Command::MarkRead(route, target) => {
+                ensure!(route == self.view.route, "Conversation changed");
+                client
+                    .mark_read(&self.view.account, &self.view.server, &route, &target)
+                    .await?;
             }
             Command::Jump(route, target) => {
                 ensure!(route == self.view.route, "Conversation changed");
@@ -1747,7 +1791,19 @@ impl Worker {
                     .history_window(&route, Some(&target), 1)
                     .await
                     .context("Original message unavailable in local history")?;
-                self.history_end = Some(target);
+                self.history_end = Some(
+                    if self
+                        .view
+                        .channels
+                        .iter()
+                        .any(|c| c.id == route && c.retired)
+                    {
+                        target.clone()
+                    } else {
+                        client.page_after(&route, &target, 75).await?
+                    },
+                );
+                self.jump_focus = Some(target);
                 self.history_limit = 100;
             }
             Command::Interact(route, action) => {
@@ -1761,6 +1817,7 @@ impl Worker {
                 // must not invite the composer to issue a second operation.
                 self.view.recorded_interaction = self.view.recorded_interaction.wrapping_add(1);
                 if posting {
+                    self.jump_focus = None;
                     self.history_end = None;
                     self.history_limit = 100;
                 }
@@ -1778,6 +1835,7 @@ impl Worker {
                     route == self.view.route,
                     "Conversation changed; reopen its history"
                 );
+                self.jump_focus = None;
                 self.history_end = None;
                 self.history_limit = 100;
             }
@@ -1974,6 +2032,7 @@ impl Worker {
                     self.view.composer_text.clear();
                 }
                 self.view.recorded_submission = self.view.recorded_submission.wrapping_add(1);
+                self.jump_focus = None;
                 self.history_end = None;
                 self.history_limit = 100;
                 // Publish the handoff independently of the relay response.
@@ -2546,6 +2605,7 @@ impl Worker {
 
     fn reset_server_views(&mut self) {
         self.history_scope = (String::new(), String::new(), String::new());
+        self.jump_focus = None;
         self.history_end = None;
         self.history_limit = 100;
         self.view.route.clear();
@@ -3065,7 +3125,7 @@ impl Worker {
                 }
             }
         }
-        if let Some((connected, error, _)) = self.server_health.get(&self.view.server) {
+        if let Some((connected, error)) = self.server_health.get(&self.view.server) {
             self.view.connected = *connected && self.view.admission == "active";
             if !error.is_empty() && self.view.error.is_empty() {
                 self.view.error = format!("Synchronization failed: {error}");
@@ -3080,7 +3140,14 @@ impl Worker {
                     .filter(|actions| {
                         actions.active && actions.policy_revision >= self.view.revision
                     });
+                let activity = client.channel_activity(&self.view.server, &channel.channel_id);
                 ffi::ChannelRow {
+                    unread: activity.unread,
+                    mentions: activity.mentions,
+                    first_unread: activity.first,
+                    first_mention: activity.mention,
+                    last_unread: activity.latest,
+                    saved_place: activity.saved,
                     id: channel.channel_id.clone(),
                     name: channel.name,
                     mode: if channel.confidentiality_mode == ConfidentialityMode::Public {
@@ -3277,13 +3344,14 @@ impl Worker {
         );
         if self.history_scope != scope {
             self.history_scope = scope;
+            self.jump_focus = None;
             self.history_end = None;
             self.history_limit = 100;
         }
         self.view.history_older = false;
         self.view.history_newer = false;
         self.view.history_browsing = self.history_end.is_some();
-        self.view.history_anchor = self.history_end.clone().unwrap_or_default();
+        self.view.history_anchor = self.jump_focus.clone().unwrap_or_default();
         self.view.history_loaded = self
             .loaded_routes
             .get(&self.view.server)
@@ -3482,7 +3550,7 @@ fn append_directory(
 }
 fn server_rows(
     client: &Client,
-    health: &BTreeMap<String, (bool, String, bool)>,
+    health: &BTreeMap<String, (bool, String)>,
     order: &[String],
 ) -> Vec<ffi::ServerRow> {
     let mut servers = client.servers();
@@ -3496,6 +3564,12 @@ fn server_rows(
         .into_iter()
         .map(|server| {
             let status = health.get(&server.server_id).cloned().unwrap_or_default();
+            let (unread_count, mentions) = if server.archived || server.admission_state != "active"
+            {
+                (0, 0)
+            } else {
+                client.server_activity(&server.server_id)
+            };
             ffi::ServerRow {
                 name: server.name,
                 image: String::new(),
@@ -3511,7 +3585,9 @@ fn server_rows(
                 archived: server.archived,
                 connected: status.0 && server.admission_state == "active",
                 error: status.1,
-                unread: status.2,
+                unread: unread_count > 0,
+                unread_count,
+                mentions,
             }
         })
         .collect()

@@ -6,6 +6,7 @@ import QtQuick.Layouts
 
 RowLayout {
     id: workspace
+    component RoleDragSource: Item { required property string roleId }
     objectName: "rolesWorkspace"
     required property Controller desktop
     readonly property bool confirmationOpen: editor.modalOpen || discard.visible || reorder.visible
@@ -197,9 +198,9 @@ RowLayout {
                         Layout.preferredWidth: 24
                         Layout.preferredHeight: 32
                         CordsLabel { anchors.centerIn: parent; text: "⠿"; color: Theme.secondary }
-                        Item {
+                        RoleDragSource {
                             id: dragProxy
-                            property string roleId: role.row.id
+                            roleId: role.row.id
                             Drag.active: dragHandle.drag.active
                             Drag.source: dragProxy
                             Drag.keys: ["cords-role"]
@@ -256,7 +257,9 @@ RowLayout {
                     anchors.fill: parent
                     keys: ["cords-role"]
                     onDropped: drop => {
-                        workspace.moveRole(drop.source.roleId, role.row.id, drop.y < height / 2);
+                        const source = drop.source as RoleDragSource;
+                        if (!source || !source.roleId) return;
+                        workspace.moveRole(source.roleId, role.row.id, drop.y < height / 2);
                         drop.acceptProposedAction();
                     }
                     Rectangle {

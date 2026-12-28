@@ -841,6 +841,9 @@ async fn independent_tls_clients_admission_mls_multiserver_departure_archive_and
             .iter()
             .any(|item| item.message_id == background)
     );
+    assert_eq!(owner.server_activity(&foreground), (0, 0));
+    assert_eq!(owner.server_activity(&pin1), (1, 0));
+    assert_eq!(owner.channel_activity(&pin1, &route).first, background);
     drop(background_notices);
     tokio::time::timeout(Duration::from_secs(5), background_socket).await??;
     let missed = member.send(&route, "missed while disconnected").await?;
@@ -865,12 +868,20 @@ async fn independent_tls_clients_admission_mls_multiserver_departure_archive_and
             .iter()
             .any(|item| item.message_id == missed)
     );
+    assert_eq!(owner.server_activity(&pin1), (2, 0));
+    assert_eq!(owner.channel_activity(&pin1, &route).latest, missed);
     drop(foreground_notices);
     assert_eq!(owner.status().server_id, foreground);
     owner.reload().await?;
     assert_eq!(owner.status().server_id, foreground);
     owner.select_server(&pin1).await?;
     owner.authenticate().await?;
+    assert_eq!(owner.server_activity(&pin1), (2, 0));
+    owner
+        .mark_read(&owner.status().account_id, &pin1, &route, &background)
+        .await?;
+    assert_eq!(owner.channel_activity(&pin1, &route).first, missed);
+    assert_eq!(owner.server_activity(&pin1), (1, 0));
     let restored = owner.history(&route).await?;
     assert!(restored.iter().any(|item| {
         item.message_id == background && item.body == "background encrypted acceptance marker"
@@ -884,6 +895,7 @@ async fn independent_tls_clients_admission_mls_multiserver_departure_archive_and
     );
     assert!(member.remove_server(&pin1, false).await?.remote_confirmed);
     assert!(member.servers().is_empty());
+    assert_eq!(member.server_activity(&pin1), (0, 0));
     assert!(member.history(&route).await?.is_empty());
     assert_eq!(owner.account_directory("").await?.accounts.len(), 1);
     owner.synchronize().await?;

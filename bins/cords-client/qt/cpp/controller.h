@@ -74,6 +74,7 @@ public:
     Q_INVOKABLE void burnIdentity();
     Q_INVOKABLE void retryBurns();
     Q_INVOKABLE void selectChannel(QString channel);
+    Q_INVOKABLE void newerMessages(QString channel);
     Q_INVOKABLE void olderMessages(QString channel);
     Q_INVOKABLE void latestMessages(QString channel);
     Q_INVOKABLE void createChannel(QString name, bool isPublic);
@@ -89,6 +90,8 @@ public:
     Q_INVOKABLE void deleteMessage(QString channel, QString target);
     Q_INVOKABLE void react(QString channel, QString target, QString emoji, bool active);
     Q_INVOKABLE void pinMessage(QString channel, QString target, bool active);
+    Q_INVOKABLE void savePlace(QString channel, QString target);
+    Q_INVOKABLE void markRead(QString channel, QString target);
     Q_INVOKABLE void jumpMessage(QString channel, QString target);
     Q_INVOKABLE void sendMessage(QString channel, QString body);
     Q_INVOKABLE void sendWithAttachments(QString channel, QString body, QStringList objects);

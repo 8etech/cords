@@ -1,4 +1,5 @@
 //! Native client orchestration shared by the CLI and desktop frontends.
+pub mod activity;
 mod attachment_transfer;
 pub use attachment_transfer::PreparedAttachmentDownload;
 mod composer_drafts;
@@ -137,6 +138,8 @@ struct Durable {
     outgoing: BTreeMap<String, OutgoingState>,
     #[serde(default)]
     timelines: BTreeMap<String, interactions::Timeline>,
+    #[serde(default)]
+    reading: BTreeMap<String, activity::Position>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1176,6 +1179,7 @@ impl Client {
     ) -> Result<()> {
         for (route, sequence, message) in messages {
             self.project_action(route, *sequence, message).await?;
+            self.observe_activity(route, *sequence, message);
         }
         self.durable.identity = encode(self.identity.export_secret()?.as_slice());
         self.durable.crypto = encode(self.crypto.snapshot()?.as_slice());
@@ -1472,6 +1476,9 @@ impl Client {
         let prefix = format!("{server_id}/");
         self.durable
             .member_profiles
+            .retain(|key, _| !key.starts_with(&prefix));
+        self.durable
+            .reading
             .retain(|key, _| !key.starts_with(&prefix));
         self.durable.timelines.retain(|key, _| {
             !key.starts_with(&prefix)
@@ -5547,6 +5554,20 @@ mod tests {
         assert_eq!(older.messages[0].message_id, "m0451");
         assert_eq!(older.messages[299].message_id, "m0750");
         assert!(older.has_older && older.has_newer);
+        let mut anchor = "m0000".to_owned();
+        for i in 1..=12 {
+            let next = client.next_visible_end("history", &anchor, 90).await?;
+            assert_eq!(next, format!("m{:04}", (i * 90).min(1000)));
+            let page = client.history_window("history", Some(&next), 100).await?;
+            assert!(page.messages.iter().any(|m| m.message_id == anchor));
+            anchor = next;
+        }
+        assert!(
+            client
+                .next_visible_end("history", "foreign-route", 1)
+                .await
+                .is_err()
+        );
         let first = client.history_window("history", Some("m0000"), 300).await?;
         assert_eq!(first.messages.len(), 1);
         assert!(!first.has_older && first.has_newer);
