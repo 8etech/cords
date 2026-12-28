@@ -1132,6 +1132,115 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !admin.busy(), 30000);
     }
 
+    void liveOrganizationAndSharing() {
+        const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
+        if (!qEnvironmentVariableIsSet("CORDS_TEST_ORGANIZATION") || root.isEmpty() || QGuiApplication::platformName() != "offscreen")
+            QSKIP("Requires a fresh disposable activity fixture");
+        QFile file(root + "/ready.json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto ready = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(ready["fixture"].toString(), QString("desktop-admin-v1"));
+        Controller owner(root + "/owner", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state().isEmpty(), 10000);
+        owner.unlockAccount(ready["owner"].toString(), "Local admin desktop fixture 84136!");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["unlocked"].toBool(), 30000);
+        // Vault opening restores cached history before the network is ready.
+        QTRY_VERIFY_WITH_TIMEOUT(owner.state()["connected"].toBool()
+            && owner.state()["supportsAttachments"].toBool(), 30000);
+        QString lobby;
+        for (int i = 0; i < owner.channels()->rowCount(); ++i) {
+            const auto row = owner.channels()->get(i);
+            if (row["name"] == "Lobby") lobby = row["id"].toString();
+        }
+        QVERIFY(!lobby.isEmpty());
+        owner.selectChannel(lobby);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["route"] == lobby, 30000);
+        QVERIFY(!owner.state()["preferences"].toMap()["linkPreviews"].toBool());
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));
+        QQuickWindow window;
+        QScopedPointer<QObject> shell(component.createWithInitialProperties({{"desktop", QVariant::fromValue(&owner)}}));
+        QVERIFY2(shell, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(shell.data());
+        QVERIFY(item);
+        window.resize(1320, 1450);
+        item->setParentItem(window.contentItem());
+        item->setSize(window.size());
+        window.show();
+        emit owner.stateChanged();
+        Controller observer(root + "/admin", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!observer.state().isEmpty(), 10000);
+        observer.unlockAccount(ready["admin"].toString(), "Local admin desktop fixture 84136!");
+        QTRY_VERIFY_WITH_TIMEOUT(!observer.busy() && observer.state()["connected"].toBool(), 30000);
+        observer.selectChannel(lobby);
+        QTRY_VERIFY_WITH_TIMEOUT(!observer.busy() && observer.state()["route"] == lobby, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(owner.state()["canOrganize"].toBool() && !owner.busy(),15000);
+        auto *admin = shell->findChild<QQuickItem *>("serverSettings");
+        auto *name = shell->findChild<QQuickItem *>("categoryName");
+        auto *create = shell->findChild<QQuickItem *>("createCategory");
+        QVERIFY(admin && name && create);
+        shell->setProperty("showAdmin", true);
+        admin->setProperty("page", 4);
+        QTRY_VERIFY(name->isVisible());
+        name->setProperty("text", "Test area");
+        QTRY_VERIFY_WITH_TIMEOUT(create->isEnabled(),30000);
+        QVERIFY(QMetaObject::invokeMethod(create, "click"));
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["categories"].toList().size() == 1, 30000);
+        const auto group = owner.state()["categories"].toList().first().toMap()["id"].toString();
+        QVERIFY(!group.isEmpty());
+        owner.organize(owner.state()["categoryRevision"].toULongLong(), "move", group, lobby, {});
+        const auto header = "group/" + group;
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.navigation()->indexOf(header) >= 0,30000);
+        QTRY_VERIFY_WITH_TIMEOUT(observer.navigation()->indexOf(header) >= 0,30000);
+        shell->setProperty("showAdmin", false);
+        const auto section = [&] {return owner.navigation()->get(owner.navigation()->indexOf(header));};
+        QCOMPARE(section()["mentions"].toInt(),1);
+        owner.collapseCategory(group, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && section()["collapsed"].toBool(),15000);
+        QCOMPARE(section()["unread"].toInt(),3);
+        QCOMPARE(owner.navigation()->indexOf(lobby),-1);
+        QVERIFY(observer.navigation()->indexOf(lobby)>=0);
+        owner.favoriteChannel(lobby,true);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.navigation()->indexOf(lobby)==0,15000);
+        owner.favoriteChannel(lobby,false);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.navigation()->indexOf(lobby)<0,15000);
+        owner.collapseCategory(group,false);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.navigation()->indexOf(lobby)>=0,15000);
+        QVERIFY(!owner.state()["shareAvailability"].toBool() && !owner.state()["shareTyping"].toBool());
+        auto *sharing = shell->findChild<QQuickItem *>("liveSharing");
+        auto *online = shell->findChild<QQuickItem *>("shareAvailability");
+        auto *typing = shell->findChild<QQuickItem *>("shareTyping");
+        QVERIFY(sharing && online && typing);
+        QVERIFY(QMetaObject::invokeMethod(sharing,"click"));
+        QTRY_VERIFY(online->isVisible() && typing->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(online,"click"));
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["shareAvailability"].toBool(),15000);
+        QVERIFY(QMetaObject::invokeMethod(typing,"click"));
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["shareTyping"].toBool(),15000);
+        QTest::keyClick(&window,Qt::Key_Escape);
+        observer.shareActivity({},true);
+        QTRY_VERIFY_WITH_TIMEOUT(!observer.busy() && observer.state()["shareAvailability"].toBool(),15000);
+        observer.shareActivity(lobby,true);
+        QTRY_VERIFY_WITH_TIMEOUT(!observer.busy() && observer.state()["shareTyping"].toBool(),15000);
+        const auto author=ready["owner"].toString();
+        QTRY_VERIFY_WITH_TIMEOUT(observer.liveActivity()["available"].toStringList().contains(author),30000);
+        auto *composer=shell->findChild<QQuickItem *>("messageComposer");
+        QVERIFY(composer);
+        composer->forceActiveFocus();
+        QTRY_VERIFY(composer->hasActiveFocus());
+        QTest::keyClick(&window,Qt::Key_T);
+        QTRY_VERIFY_WITH_TIMEOUT(observer.liveActivity()["typing"].toStringList().contains(author),15000);
+        QTest::keyClick(&window,Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(observer.liveActivity()["typing"].toStringList().isEmpty(),10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && composer->property("text").toString().isEmpty(),30000);
+        owner.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool(),15000);
+        QVERIFY(owner.liveActivity().isEmpty() && owner.navigation()->rowCount()==0);
+        QTRY_VERIFY_WITH_TIMEOUT(!observer.liveActivity()["available"].toStringList().contains(author),15000);
+        observer.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!observer.state()["unlocked"].toBool(),15000);
+    }
+
     void liveUnreadNavigation() {
         const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
         if (!qEnvironmentVariableIsSet("CORDS_TEST_ACTIVITY") || root.isEmpty() || QGuiApplication::platformName() != "offscreen")

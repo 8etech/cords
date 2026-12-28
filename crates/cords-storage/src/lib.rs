@@ -54,7 +54,7 @@ impl PostgresStore {
     /// Returns [`StorageError`] if the schema is absent or inaccessible.
     pub async fn require_current(&self) -> Result<(), StorageError> {
         let version: Option<i64> =
-            sqlx::query_scalar("SELECT version FROM cords_schema_metadata WHERE singleton = TRUE")
+            sqlx::query_scalar("SELECT version FROM cords_schema_metadata WHERE singleton = TRUE AND EXISTS (SELECT 1 FROM channel_layout WHERE singleton)")
                 .fetch_optional(&self.pool)
                 .await?;
         if !matches!(version, Some(22 | 23)) {

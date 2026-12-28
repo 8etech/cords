@@ -4,8 +4,10 @@ mod attachment_transfer;
 pub use attachment_transfer::PreparedAttachmentDownload;
 mod composer_drafts;
 pub mod interactions;
+pub mod organization;
 pub mod search;
 pub(crate) mod server_tls;
+pub mod signals;
 use anyhow::{Context as _, Result, bail, ensure};
 use cords_crypto::{
     conversation::{ConversationCrypto, Processed},
@@ -69,6 +71,8 @@ fn transport_connect_error(error: &anyhow::Error) -> bool {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Durable {
+    #[serde(default)]
+    navigation: BTreeMap<String, organization::Navigation>,
     #[serde(default)]
     deployment_recovery: BTreeMap<String, crate::deployment::Recovery>,
     #[serde(default)]
@@ -1490,6 +1494,7 @@ impl Client {
                     .is_some_and(|local| local.archived)
         });
         self.durable.profile_refresh.remove(server_id);
+        self.durable.navigation.remove(server_id);
         self.durable.pending_departures.remove(server_id);
         self.durable.servers.remove(server_id);
         if self.durable.server_id == server_id {
@@ -2846,6 +2851,11 @@ impl Client {
     pub async fn channels(&mut self) -> Result<Vec<Channel>> {
         self.ensure_session().await?;
         let channels: Vec<Channel> = self.get("/api/v1/channels").await?;
+        // Optional layout failure cannot delay a permission loss or replace
+        // the signed channel list. Hide grouping until it can be verified.
+        if self.refresh_layout().await.is_err() {
+            self.hide_layout();
+        }
         for local in self.durable.channel_identities.values_mut() {
             if local
                 .channel

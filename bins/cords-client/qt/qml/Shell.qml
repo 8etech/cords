@@ -63,6 +63,55 @@ Item {
             messageSearch.selectAll();
         }
     }
+    CordsDialog {
+        id: liveSharing
+        title: "Live activity"
+        width: Math.min(490, shell.width - 32)
+        readonly property string scope: shell.draftScope
+        onScopeChanged: close()
+        ColumnLayout {
+            width: parent.width
+            spacing: 10
+            CordsLabel {
+                text: shell.desktop.state.origin || ""
+                Layout.fillWidth: true
+                font.bold: true
+            }
+            CordsButton {
+                objectName: "shareAvailability"
+                text: shell.desktop.state.shareAvailability ? "Stop sharing availability" : "Share availability"
+                enabled: !shell.desktop.busy
+                selected: !!shell.desktop.state.shareAvailability
+                onClicked: shell.desktop.shareActivity("", !shell.desktop.state.shareAvailability)
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                text: "Show and see availability while this server is selected and unlocked. Members can see when you are available. Silence means unknown. No last-seen time is sent."
+            }
+            CordsButton {
+                objectName: "shareTyping"
+                visible: !!shell.desktop.state.typingAllowed || !!shell.desktop.state.shareTyping
+                text: shell.desktop.state.shareTyping ? "Stop sharing typing" : "Share typing in #" + (shell.channel.name || "")
+                enabled: !shell.desktop.busy
+                selected: !!shell.desktop.state.shareTyping
+                Layout.maximumWidth: parent.width
+                onClicked: shell.desktop.shareActivity(shell.route, !shell.desktop.state.shareTyping)
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                text: shell.channel.mode === "encrypted" ? "Typing stays private in encrypted channels. Encrypted live signals are unavailable."
+                    : shell.desktop.state.typingAllowed ? "Show and see typing in this public channel. The server and readers can see when you type. Signals expire within six seconds. Draft text stays on this device."
+                    : "Select a public channel where you can send messages to share typing."
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: (!!shell.desktop.state.shareAvailability || !!shell.desktop.state.shareTyping) && !shell.desktop.liveActivity.ready
+                text: "Live activity is unavailable. Messaging uses a separate connection."
+                color: Theme.secondary
+            }
+            CordsButton { text: "Close"; onClicked: liveSharing.close() }
+        }
+    }
     ConversationFinder {
         id: finder
         desktop: shell.desktop
@@ -521,18 +570,18 @@ Item {
                     id: channelList
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    model: shell.desktop.channels
-                    reuseItems: true
+                    model: filter.text || !shell.desktop.state.categories ? shell.desktop.channels : shell.desktop.navigation
+                    reuseItems: false
                     clip: true
                     spacing: 4
                     delegate: CordsButton {
                         id: channelButton
                         required property var row
                         width: channelList.width
-                        text: (row.unread ? "● " : "") + (row.favorite ? "★ " : "") + "# " + row.name + (row.retired ? " · archive" : "")
-                        font.bold: !!row.unread
+                        text: row.category ? (row.collapsed ? "▸  " : "▾  ") + row.name : (row.unread ? "● " : "") + (row.favorite ? "★ " : "") + "# " + row.name + (row.retired ? " · archive" : "")
+                        font.bold: !!row.category || !!row.unread
                         rightPadding: row.unread ? activityBadge.width + 16 : 8
-                        Accessible.name: row.name + (row.favorite ? ", favorite" : "") + (row.unread ? ", " + row.unread + " unread, " + row.mentions + " mentions" : "")
+                        Accessible.name: (row.category ? (row.collapsed ? "Expand " : "Collapse ") : "") + row.name + (row.favorite ? ", favorite" : "") + (row.unread ? ", " + row.unread + " unread, " + row.mentions + " mentions" : "")
                         CordsLabel {
                             id: activityBadge
                             anchors.right: parent.right
@@ -548,22 +597,26 @@ Item {
                         quiet: true
                         selected: row.id === shell.route
                         enabled: !shell.desktop.busy
-                        help: row.mode === "public" ? "Public: server can read messages" : "End-to-end encrypted"
-                        Keys.onMenuPressed: channelMenu.popup()
+                        help: row.category ? "Show or hide channels on this device" : row.mode === "public" ? "Public: server can read messages" : "End-to-end encrypted"
+                        Keys.onMenuPressed: if (!row.category) channelMenu.popup()
                         Keys.onPressed: event => {
                             if (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)) {
-                                channelMenu.popup();
+                                if (!row.category) channelMenu.popup();
                                 event.accepted = true;
                             }
                         }
                         onClicked: {
+                            if (row.category) {
+                                shell.desktop.collapseCategory(row.category, !row.collapsed);
+                                return;
+                            }
                             shell.showSettings = false;
                             shell.showAdmin = false;
                             shell.desktop.selectChannel(row.id);
                         }
                         TapHandler {
                             acceptedButtons: Qt.RightButton
-                            onTapped: channelMenu.popup()
+                            onTapped: if (!channelButton.row.category) channelMenu.popup()
                         }
                         CordsMenu {
                             id: channelMenu
@@ -574,7 +627,7 @@ Item {
                             }
                             CordsMenuItem {
                                 text: channelButton.row.favorite ? "Remove from favorites" : "Add to favorites"
-                                enabled: !shell.desktop.busy && !channelButton.row.retired && (channelButton.row.mode === "public" || channelButton.row.joined)
+                                enabled: !channelButton.row.category && !shell.desktop.busy && !channelButton.row.retired && (channelButton.row.mode === "public" || !!channelButton.row.joined)
                                 onTriggered: shell.desktop.favoriteChannel(channelButton.row.id, !channelButton.row.favorite)
                             }
                             CordsMenuItem {
@@ -585,6 +638,14 @@ Item {
                         }
                     }
                     ScrollBar.vertical: ScrollBar {}
+                }
+                CordsButton {
+                    objectName: "liveSharing"
+                    visible: !!shell.desktop.state.supportsActivity && !!shell.desktop.state.server
+                    Layout.fillWidth: true
+                    text: shell.desktop.state.shareAvailability ? "Availability shared" : "Live activity"
+                    help: "Manage availability for this server and typing for the current public channel"
+                    onClicked: liveSharing.open()
                 }
                 CordsButton {
                     text: shell.desktop.state.preferences ? shell.desktop.state.preferences.name : "Your account"
@@ -1368,6 +1429,8 @@ Item {
                                     background: null
                                     Accessible.name: "Message composer"
                                     Accessible.description: shell.composerRestriction || "Enter to send. Shift+Enter for a new line."
+                                    onTextEdited: if (!shell.restoringDraft && activeFocus)
+                                        shell.desktop.typingInput(shell.route, text.length > 0)
                                     onTextChanged: {
                                         if (!shell.restoringDraft && shell.route && shell.desktop.state.unlocked) {
                                             const revision = shell.desktop.editComposerDraft(shell.route, text);
@@ -1400,6 +1463,7 @@ Item {
                                 onClicked: {
                                     if (!enabled)
                                         return;
+                                    shell.desktop.typingInput(shell.route, false);
                                     if (shell.attachmentDrafts.length) {
                                         drafts.beginAttachment(shell.editingScope, shell.desktop.state.recordedAttachmentSubmission);
                                         shell.desktop.sendComposerDraft(shell.route, composer.text,
@@ -1411,6 +1475,18 @@ Item {
                                 }
                             }
                         }
+                    }
+                    CordsLabel {
+                        objectName: "typingIndicator"
+                        readonly property var accounts: shell.desktop.liveActivity.typing || []
+                        visible: accounts.length > 0 && !!shell.desktop.state.shareTyping
+                        text: accounts.length === 1 ? (shell.desktop.state.people?.[accounts[0]]?.name || "Someone") + " is typing…"
+                            : accounts.length + " people are typing…"
+                        font.pixelSize: Theme.captionSize
+                        color: Theme.accent
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
+                        Layout.fillWidth: true
                     }
                     CordsLabel {
                         objectName: "composerFeedback"

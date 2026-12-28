@@ -178,6 +178,12 @@ CordsDialog {
                 font.pixelSize: Theme.headingSize
                 Layout.fillWidth: true
             }
+            CordsLabel {
+                Layout.fillWidth: true
+                visible: !!popup.desktop.state.shareAvailability && popup.account !== popup.desktop.state.account
+                text: (popup.desktop.liveActivity.available || []).includes(popup.account) ? "Available on this server" : "Availability unknown"
+                color: Theme.secondary
+            }
             CordsField {
                 text: popup.account
                 readOnly: true

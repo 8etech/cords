@@ -32,6 +32,7 @@ Controller::Controller(QString statePath, QString migrations, QString ca, QObjec
 void Controller::poll() {
     try {
         for (const auto &snapshot : m_desktop->take_updates()) apply(snapshot);
+        pollActivity();
         pollInline();
         for (const auto &preview : m_desktop->take_previews()) {
             if (m_locking || !m_state.value("unlocked").toBool() ||
@@ -70,7 +71,7 @@ void Controller::apply(const cords::Snapshot &s) {
     if (changed || !previewsAllowed || (!s.preferences.link_previews && !m_inlineUrl.isEmpty())) releaseInline(m_inlineTarget);
     m_accounts.replace(rows(s.accounts, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"avatar", qs(r.avatar)}, {"shape", qs(r.shape)}, {"xMilli", r.x_milli}, {"yMilli", r.y_milli}, {"zoomMilli", r.zoom_milli}}; }));
     m_servers.replace(rows(s.servers, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", r.name.empty() ? qs(r.origin) : qs(r.name)}, {"origin", qs(r.origin)}, {"image", qs(r.image)}, {"shape", qs(r.shape)}, {"state", qs(r.state)}, {"selected", r.selected}, {"archived", r.archived}, {"connected", r.connected}, {"error", qs(r.error)}, {"unread", r.unread}, {"unreadCount", QVariant::fromValue(r.unread_count)}, {"mentions", QVariant::fromValue(r.mentions)}}; }));
-    m_channels.replace(rows(s.channels, [](const auto &r) -> QVariantMap {
+    const auto channels = rows(s.channels, [](const auto &r) -> QVariantMap {
         return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"mode", qs(r.mode)}, {"epoch", QVariant::fromValue(r.epoch)},
                 {"unread", QVariant::fromValue(r.unread)}, {"mentions", QVariant::fromValue(r.mentions)},
                 {"firstUnread", qs(r.first_unread)}, {"firstMention", qs(r.first_mention)}, {"lastUnread", qs(r.last_unread)}, {"savedPlace", qs(r.saved_place)}, {"favorite", r.favorite},
@@ -79,7 +80,38 @@ void Controller::apply(const cords::Snapshot &s) {
                 {"canReplace", r.can_replace}, {"permissionsKnown", r.permissions_known},
                 {"canViewChannel", r.can_view_channel}, {"canReadMessages", r.can_read_messages},
                 {"canSendMessages", r.can_send_messages}};
-    }));
+    });
+    m_channels.replace(channels);
+    QList<QVariantMap> navigation;
+    QHash<QString, QVariantMap> pending;
+    for (const auto &row : channels) {
+        if (row["favorite"].toBool()) navigation.append(row);
+        else pending.insert(row["id"].toString(), row);
+    }
+    auto appendRow = [&](const QString &id) {
+        if (pending.contains(id)) navigation.append(pending.take(id));
+    };
+    for (const auto &id : s.loose) appendRow(qs(id));
+    QVariantList categories;
+    for (const auto &group : s.categories) {
+        const auto ids = strings(group.routes);
+        categories.append(QVariantMap{{"id", qs(group.id)}, {"name", qs(group.name)}, {"routes", ids}});
+        qulonglong unread = 0, mentions = 0;
+        QList<QVariantMap> children;
+        for (const auto &id : ids) {
+            if (!pending.contains(id)) continue;
+            const auto child = pending.take(id);
+            unread += child["unread"].toULongLong();
+            mentions += child["mentions"].toULongLong();
+            children.append(child);
+        }
+        if (children.isEmpty()) continue;
+        navigation.append(QVariantMap{{"id", "group/" + qs(group.id)}, {"category", qs(group.id)},
+            {"name", qs(group.name)}, {"collapsed", group.collapsed}, {"unread", unread}, {"mentions", mentions}});
+        if (!group.collapsed) navigation.append(children);
+    }
+    for (const auto &row : channels) appendRow(row["id"].toString());
+    m_navigation.replace(navigation);
     m_messages.replace(rows(s.messages, [](const auto &r) -> QVariantMap {
         QVariantList attachments;
         for (const auto &attachment : r.attachments)
@@ -150,6 +182,15 @@ void Controller::apply(const cords::Snapshot &s) {
     m_state.insert("recordedInteraction", QVariant::fromValue(s.recorded_interaction));
     m_state.insert("recordedAttachmentSubmission", QVariant::fromValue(s.recorded_attachment_submission));
     m_state.insert("supportsAttachments", s.supports_attachments);
+    m_state.insert("categories", categories);
+    m_state.insert("looseChannels", strings(s.loose));
+    m_state.insert("categoryRevision", QVariant::fromValue(s.category_revision));
+    m_state.insert("supportsActivity", s.supports_activity);
+    m_state.insert("shareAvailability", s.presence);
+    m_state.insert("shareTyping", s.typing);
+    m_state.insert("typingAllowed", s.typing_allowed);
+    if (changed && !m_liveActivity.isEmpty()) { m_liveActivity.clear(); emit liveActivityChanged(); }
+    m_state.insert("canOrganize", s.can_organize);
     m_state.insert("supportsInteractions", s.supports_interactions);
     m_state.insert("pinnedIds", strings(s.pinned_ids));
     QVariantList matches;
@@ -223,7 +264,8 @@ void Controller::hideWhileLocking() {
     releaseInline(m_inlineTarget);
     m_titles.clear();
     m_busy = true;
-    m_servers.replace({}); m_channels.replace({}); m_messages.replace({});
+    m_liveActivity.clear(); emit liveActivityChanged();
+    m_servers.replace({}); m_channels.replace({}); m_navigation.replace({}); m_messages.replace({});
     m_members.replace({}); m_devices.replace({}); m_requests.replace({});
     m_recoveries.replace({});
     m_roles.replace({}); m_audit.replace({}); m_notifications.replace({});
@@ -481,6 +523,31 @@ void Controller::findPosts(QString token, QString query, QString author, bool al
 }
 void Controller::searchPage(QString token, bool more) {
     submit([&] { m_desktop->search_page(rs(token), more); });
+}
+void Controller::pollActivity() {
+    QVariantMap next;
+    if (!m_locking && m_state.value("unlocked").toBool() && m_state.value("connected").toBool()
+        && (m_state.value("shareAvailability").toBool() || m_state.value("shareTyping").toBool())) {
+        const auto live = m_desktop->activity_view(rs(m_state.value("account").toString()),
+            rs(m_state.value("server").toString()), rs(m_state.value("route").toString()));
+        next.insert("ready", live.ready);
+        if (m_state.value("shareAvailability").toBool()) next.insert("available", strings(live.available));
+        if (m_state.value("shareTyping").toBool()) next.insert("typing", strings(live.typing));
+    }
+    if (m_liveActivity != next) { m_liveActivity = next; emit liveActivityChanged(); }
+}
+void Controller::shareActivity(QString route, bool enabled) {
+    submit([&] { m_desktop->share_activity(rs(route), enabled); });
+}
+void Controller::typingInput(QString route, bool active) {
+    if (!m_locking && route == m_state.value("route").toString() && m_state.value("shareTyping").toBool())
+        m_desktop->typing_input(rs(route), active);
+}
+void Controller::organize(qulonglong revision, QString action, QString group, QString value, QString before) {
+    submit([&] { m_desktop->organize(revision, rs(action), rs(group), rs(value), rs(before)); });
+}
+void Controller::collapseCategory(QString id, bool collapsed) {
+    submit([&] { m_desktop->collapse_category(rs(id), collapsed); });
 }
 void Controller::favoriteChannel(QString channel, bool favorite) {
     submit([&] { m_desktop->favorite_channel(rs(channel), favorite); });

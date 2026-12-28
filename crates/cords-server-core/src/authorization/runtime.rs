@@ -178,6 +178,32 @@ pub async fn load(
     Ok(decision)
 }
 
+/// Apply the same channel resolver to a bounded display list within one
+/// transaction. Reuse the verified subject and policy under their locks.
+pub(crate) async fn readable_layout(
+    tx: &mut Tx<'_>,
+    device: &str,
+    server: &str,
+    key: &str,
+    now: u64,
+    routes: &[String],
+) -> Result<(bool, BTreeSet<String>), Error> {
+    let mut decision = load(tx, device, server, key, now, None).await?;
+    decision.require(Permission::ViewServer)?;
+    let manage = decision.permissions.contains(&Permission::ManageServer);
+    let policy = persistence::load(tx).await?.policy.ok_or(Error::NotReady)?;
+    let mut visible = BTreeSet::new();
+    for route in routes {
+        channel_access(tx, &policy, &mut decision, device, route).await?;
+        if decision.permissions.contains(&Permission::ReadMessages)
+            && decision.permissions.contains(&Permission::ViewChannel)
+        {
+            visible.insert(route.clone());
+        }
+    }
+    Ok((manage, visible))
+}
+
 async fn channel_access(
     tx: &mut Tx<'_>,
     policy: &super::Policy,

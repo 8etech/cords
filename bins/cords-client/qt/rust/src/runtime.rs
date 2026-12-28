@@ -72,6 +72,9 @@ pub(super) enum Command {
     SearchPage(String, bool),
     OpenHit(String, u32),
     OpenSaved(String, String),
+    ShareActivity(String, bool),
+    Organize(cords_protocol::organization::Edit),
+    Collapse(String, bool),
     Favorite(String, bool),
     Jump(String, String),
     Interact(String, cords_client_core::client::interactions::Action),
@@ -122,6 +125,7 @@ pub(super) enum Command {
 
 #[derive(Default)]
 pub(super) struct Environment {
+    pub signals: Mutex<cords_client_core::client::signals::Link>,
     pub visible: AtomicBool,
     pub allowed: AtomicBool,
 }
@@ -354,6 +358,14 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         composer_revision: String::new(),
         supports_attachments: false,
         supports_interactions: false,
+        categories: Vec::new(),
+        loose: Vec::new(),
+        category_revision: 0,
+        can_organize: false,
+        supports_activity: false,
+        presence: false,
+        typing: false,
+        typing_allowed: false,
         pinned_ids: Vec::new(),
         history_anchor: String::new(),
         search_token: String::new(),
@@ -536,6 +548,18 @@ impl Worker {
         let mut inline_job = tokio::task::JoinSet::new();
         loop {
             phase.set("live subscription maintenance");
+            if let Ok(mut link) = worker.environment.signals.lock() {
+                if let Some(client) = worker.client.as_ref().filter(|_| {
+                    worker.view.unlocked
+                        && worker.view.connected
+                        && !lock.pending()
+                        && !stopping.load(Ordering::Acquire)
+                }) {
+                    client.maintain_activity(&mut link, &worker.view.route);
+                } else {
+                    link.clear();
+                }
+            }
             if stopping.load(Ordering::Acquire) {
                 break;
             }
@@ -1284,6 +1308,9 @@ impl Worker {
     }
 
     async fn close(&mut self, sign_out: bool) {
+        if let Ok(mut link) = self.environment.signals.lock() {
+            link.clear();
+        }
         self.clear_search();
         self.live.clear();
         self.live_pending.clear();
@@ -1838,6 +1865,20 @@ impl Worker {
                     .mark_read(&self.view.account, &self.view.server, &route, &target)
                     .await?;
             }
+            Command::ShareActivity(route, enabled) => {
+                ensure!(
+                    route.is_empty() || route == self.view.route,
+                    "Channel changed"
+                );
+                if !enabled && let Ok(mut link) = self.environment.signals.lock() {
+                    link.clear();
+                }
+                client
+                    .share_activity((!route.is_empty()).then_some(route.as_str()), enabled)
+                    .await?;
+            }
+            Command::Organize(edit) => client.organize(edit).await?,
+            Command::Collapse(id, collapsed) => client.collapse(id, collapsed).await?,
             Command::Favorite(route, favorite) => {
                 client
                     .favorite_channel(&self.view.account, &self.view.server, &route, favorite)
@@ -3305,6 +3346,39 @@ impl Worker {
             })
             .collect();
         self.view.channels.sort_by_key(|row| !row.favorite);
+        self.view.categories.clear();
+        self.view.loose.clear();
+        self.view.can_organize = false;
+        self.view.category_revision = 0;
+        if let Some(layout) = client.layout() {
+            self.view.can_organize = layout.manage;
+            self.view.category_revision = layout.revision;
+            let visible: BTreeSet<_> = self
+                .view
+                .channels
+                .iter()
+                .filter(|ch| !ch.retired)
+                .map(|ch| &ch.id)
+                .collect();
+            let allowed = |ids: &[String]| {
+                ids.iter()
+                    .filter(|id| visible.contains(id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            self.view.loose = allowed(&layout.loose);
+            for group in &layout.groups {
+                let routes = allowed(&group.routes);
+                if !routes.is_empty() || layout.manage {
+                    self.view.categories.push(ffi::Category {
+                        id: group.id.clone(),
+                        name: group.name.clone(),
+                        routes,
+                        collapsed: client.collapsed(&group.id),
+                    });
+                }
+            }
+        }
         if !self
             .view
             .channels
@@ -3401,6 +3475,10 @@ impl Worker {
         }
         self.view.supports_attachments = client.supports_attachments();
         self.view.supports_interactions = client.supports_interactions();
+        self.view.supports_activity = client.supports_activity();
+        self.view.presence = client.shares_availability();
+        self.view.typing_allowed = client.typing_allowed(&self.view.route);
+        self.view.typing = client.shares_typing(&self.view.route);
         self.view.pinned_ids = client.pinned_messages(&self.view.route);
         self.view.attachment_drafts.clear();
         if self.view.supports_attachments

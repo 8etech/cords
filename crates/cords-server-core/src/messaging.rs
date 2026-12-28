@@ -46,6 +46,7 @@ struct Inner {
     store: PostgresStore,
     identity: crate::ServerIdentity,
     notifications: broadcast::Sender<Notice>,
+    activity: activity::Hub,
     challenge_seconds: u64,
     session_seconds: u64,
     authentication_budget: Mutex<(Instant, u32)>,
@@ -175,6 +176,7 @@ impl Service {
             store,
             identity,
             notifications: broadcast::channel(256).0,
+            activity: activity::Hub::default(),
             challenge_seconds,
             session_seconds,
             authentication_budget: Mutex::new((Instant::now(), 0)),
@@ -750,6 +752,10 @@ pub fn router(service: Service) -> Router {
         )
         .route("/api/v1/key-packages", post(upload_package))
         .route("/api/v1/key-packages/{account}", get(packages))
+        .route(
+            "/api/v1/layout",
+            get(organization::read).post(organization::write),
+        )
         .route("/api/v1/channels", get(channels).post(create_channel))
         .route("/api/v1/channels/{route}/replace", post(replace_channel))
         .route("/api/v1/channels/{route}/retire", post(retire_channel))
@@ -2694,6 +2700,14 @@ async fn websocket(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response> {
+    // Use the already configured upgrade path with an independent socket.
+    if headers
+        .get("sec-websocket-protocol")
+        .and_then(|h| h.to_str().ok())
+        == Some(cords_protocol::activity::PROTOCOL)
+    {
+        return activity::socket(State(s), headers, upgrade).await;
+    }
     s.authenticate(&headers, "channel.read").await?;
     if !headers
         .get("sec-websocket-protocol")
@@ -2801,10 +2815,12 @@ async fn socket_notice(
     Ok(())
 }
 
+mod activity;
 mod attachments;
 mod departure;
 mod directory;
 mod lifecycle;
+mod organization;
 mod profiles;
 mod recovery;
 mod role_workspace;

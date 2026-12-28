@@ -4,6 +4,8 @@ pub mod attachments;
 pub mod directory;
 pub mod interactions;
 pub mod messaging;
+pub mod organization;
+pub mod activity;
 pub mod profiles;
 pub mod roles;
 pub mod server_profile;

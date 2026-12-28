@@ -514,3 +514,235 @@ async fn interactions_across_public_and_mls_history() -> Result<()> {
     owner.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and authenticated TLS"]
+async fn display_order_and_private_activity() -> Result<()> {
+    use cords_protocol::organization::{Change, Edit};
+    let (service, directory, code) = fixture_with_state(false).await?;
+    activate_candidate(&service).await?;
+    assert!(service.0.store.require_action_readers(true).await?);
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let ca = directory.path().join("ca.pem");
+    std::fs::write(&ca, certificate.cert.pem())?;
+    let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+    let owner_registry =
+        AccountRegistry::open(&directory.path().join("a"), &migrations, Some(&ca)).await?;
+    let peer_registry =
+        AccountRegistry::open(&directory.path().join("b"), &migrations, Some(&ca)).await?;
+    let password = "Synthetic message events only 8744!";
+    let mut owner = owner_registry.create("Author", password, false).await?;
+    let mut peer = peer_registry.create("Reader", password, false).await?;
+    owner.trust(&tls.origin).await?;
+    owner.claim_ownership(&code).await?;
+    peer.trust(&tls.origin).await?;
+    peer.authenticate().await?;
+
+    owner.members().await?;
+    let public = owner
+        .create_channel_with_mode("Posted", ConfidentialityMode::Public)
+        .await?;
+    peer.join_channel(&public).await?;
+    let encrypted = owner.create_channel("Private").await?;
+
+    owner.synchronize().await?;
+    peer.synchronize().await?;
+    let change = |revision, change| Edit { revision, change };
+    let create = change(
+        0,
+        Change::Create {
+            name: "Workshop".into(),
+        },
+    );
+    assert!(peer.organize(create.clone()).await.is_err());
+    let (_subscription, mut updates) = peer.notifications().await?;
+    owner.organize(create).await?;
+    tokio::time::timeout(Duration::from_secs(10), updates.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no layout update"))?;
+    let group = owner.layout().unwrap().groups[0].id.clone();
+    let mv = |route: &str| Change::Move {
+        route: route.into(),
+        group: Some(group.clone()),
+        before: None,
+    };
+    owner.organize(change(1, mv(&encrypted))).await?;
+    peer.synchronize().await?;
+    assert!(peer.layout().unwrap().groups.is_empty());
+    owner.organize(change(2, mv(&public))).await?;
+    peer.synchronize().await?;
+    assert_eq!(
+        peer.layout().unwrap().groups[0].routes,
+        vec![public.clone()]
+    );
+    peer.collapse(group.clone(), true).await?;
+    assert!(!owner.collapsed(&group));
+    let peer_id = peer.status().account_id;
+    peer.shutdown().await;
+    let mut peer = peer_registry.unlock(&peer_id, password).await?;
+    assert!(peer.collapsed(&group));
+    peer.publish_key_package().await?;
+    owner
+        .add_member(&encrypted, &peer.status().device_id)
+        .await?;
+    peer.join_channel(&encrypted).await?;
+    let epoch = peer
+        .cached_channels()
+        .into_iter()
+        .find(|c| c.channel_id == encrypted)
+        .unwrap()
+        .epoch;
+    owner
+        .organize(change(
+            3,
+            Change::Move {
+                route: public.clone(),
+                group: Some(group.clone()),
+                before: Some(encrypted.clone()),
+            },
+        ))
+        .await?;
+    owner
+        .organize(change(
+            4,
+            Change::Rename {
+                group: group.clone(),
+                name: "Lab".into(),
+            },
+        ))
+        .await?;
+    peer.synchronize().await?;
+    assert_eq!(
+        peer.layout().unwrap().groups[0].routes,
+        vec![public.clone(), encrypted.clone()]
+    );
+    assert_eq!(peer.layout().unwrap().groups[0].name, "Lab");
+    owner
+        .organize(change(
+            5,
+            Change::Remove {
+                group: group.clone(),
+            },
+        ))
+        .await?;
+    peer.synchronize().await?;
+    assert_eq!(
+        peer.layout().unwrap().loose,
+        vec![public.clone(), encrypted.clone()]
+    );
+    assert!(!peer.collapsed(&group));
+    assert_eq!(
+        peer.cached_channels()
+            .into_iter()
+            .find(|c| c.channel_id == encrypted)
+            .unwrap()
+            .epoch,
+        epoch
+    );
+    owner.send(&encrypted, "After reorganization").await?;
+    peer.synchronize().await?;
+    assert!(
+        peer.history(&encrypted)
+            .await?
+            .iter()
+            .any(|m| m.body == "After reorganization")
+    );
+    let mut admin =
+        AccountRegistry::open(&directory.path().join("manager"), &migrations, Some(&ca))
+            .await?
+            .create("Manager", password, false)
+            .await?;
+    admin.trust(&tls.origin).await?;
+    admin.authenticate().await?;
+    owner
+        .change_role_policy(&request(
+            0,
+            RoleChange::AssignRole {
+                account_id: admin.status().account_id,
+                role_id: ADMIN_ROLE.into(),
+            },
+        ))
+        .await?;
+    admin.synchronize().await?;
+    owner.synchronize().await?;
+    assert!(admin.layout().unwrap().manage);
+    let (a, b) = tokio::join!(
+        owner.organize(change(6, Change::Create { name: "A".into() })),
+        admin.organize(change(6, Change::Create { name: "B".into() }))
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(owner.layout().unwrap().revision, 7);
+    assert_eq!(
+        owner.layout().unwrap().groups,
+        admin.layout().unwrap().groups
+    );
+    assert_eq!(admin.layout().unwrap().revision, 7);
+    peer.synchronize().await?;
+    use cords_client_core::client::signals::Link;
+    let mut left = Link::default();
+    let mut right = Link::default();
+    let sid = peer.status().server_id;
+    let author = owner.status().account_id;
+    assert!(!owner.shares_availability() && !owner.shares_typing(&public));
+    assert!(owner.share_activity(Some(&encrypted), true).await.is_err());
+    for client in [&mut owner, &mut peer] {
+        client.share_activity(None, true).await?;
+        client.share_activity(Some(&public), true).await?;
+    }
+    owner.maintain_activity(&mut left, &public);
+    peer.maintain_activity(&mut right, &public);
+    macro_rules! eventually {
+        ($condition:expr) => {
+            tokio::time::timeout(Duration::from_secs(14), async {
+                while !($condition) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("activity timeout at line {}", line!()))?;
+        };
+    }
+    eventually!(
+        left.view(&author, &sid, &public).ready
+            && right
+                .view(&peer_id, &sid, &public)
+                .available
+                .contains(&author)
+    );
+    left.input(&public, true);
+    eventually!(right.view(&peer_id, &sid, &public).typing.contains(&author));
+    assert!(right.view(&peer_id, "other", &public).available.is_empty());
+    assert!(right.view(&author, &sid, &public).available.is_empty());
+    assert!(right.view(&peer_id, &sid, &encrypted).typing.is_empty());
+    eventually!(right.view(&peer_id, &sid, &public).typing.is_empty());
+    left.input(&public, true);
+    eventually!(right.view(&peer_id, &sid, &public).typing.contains(&author));
+    left.input(&public, false);
+    eventually!(right.view(&peer_id, &sid, &public).typing.is_empty());
+    left.clear();
+    eventually!(
+        !right
+            .view(&peer_id, &sid, &public)
+            .available
+            .contains(&author)
+    );
+    owner.maintain_activity(&mut left, &public);
+    eventually!(
+        right
+            .view(&peer_id, &sid, &public)
+            .available
+            .contains(&author)
+    );
+    assert!(right.view(&peer_id, &sid, &public).typing.is_empty());
+    owner.share_activity(None, false).await?;
+    owner.share_activity(Some(&public), false).await?;
+    owner.maintain_activity(&mut left, &public);
+    eventually!(
+        !right
+            .view(&peer_id, &sid, &public)
+            .available
+            .contains(&author)
+    );
+    Ok(())
+}

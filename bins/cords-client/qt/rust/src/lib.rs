@@ -71,6 +71,19 @@ pub mod ffi {
         mentions: u64,
     }
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct ActivityView {
+        available: Vec<String>,
+        typing: Vec<String>,
+        ready: bool,
+    }
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct Category {
+        id: String,
+        name: String,
+        routes: Vec<String>,
+        collapsed: bool,
+    }
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct ChannelRow {
         unread: u64,
         mentions: u64,
@@ -415,6 +428,14 @@ pub mod ffi {
         composer_revision: String,
         supports_attachments: bool,
         supports_interactions: bool,
+        category_revision: u64,
+        can_organize: bool,
+        supports_activity: bool,
+        presence: bool,
+        typing: bool,
+        typing_allowed: bool,
+        categories: Vec<Category>,
+        loose: Vec<String>,
         pinned_ids: Vec<String>,
         history_anchor: String,
         transfer_id: u32,
@@ -578,6 +599,23 @@ pub mod ffi {
             files: bool,
         ) -> Result<()>;
         fn search_page(self: &Desktop, token: String, more: bool) -> Result<()>;
+        fn share_activity(self: &Desktop, route: String, enabled: bool) -> Result<()>;
+        fn typing_input(self: &Desktop, route: String, active: bool);
+        fn activity_view(
+            self: &Desktop,
+            account: String,
+            server: String,
+            route: String,
+        ) -> ActivityView;
+        fn organize(
+            self: &Desktop,
+            revision: u64,
+            action: String,
+            group: String,
+            value: String,
+            before: String,
+        ) -> Result<()>;
+        fn collapse_category(self: &Desktop, group: String, collapsed: bool) -> Result<()>;
         fn favorite_channel(self: &Desktop, route: String, favorite: bool) -> Result<()>;
         fn open_saved(self: &Desktop, route: String, target: String) -> Result<()>;
         fn open_hit(self: &Desktop, token: String, index: u32) -> Result<()>;
@@ -861,7 +899,7 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
                             worker_scope.clone(),
                             worker_lock,
                             worker_transfers.clone(),
-                            worker_environment,
+                            worker_environment.clone(),
                             worker_alerts.clone(),
                             worker_edits.clone(),
                             &phase,
@@ -869,6 +907,9 @@ pub fn start_desktop(state: String, migrations: String, ca: String) -> Result<Bo
                     }))
                     .is_err()
                     {
+                        if let Ok(mut link) = worker_environment.signals.lock() {
+                            link.clear();
+                        }
                         report_worker_failure(
                             &output,
                             &worker_scope,
@@ -1035,6 +1076,9 @@ impl Desktop {
             "Account worker stopped; restart Cords"
         );
         self.lock.request(sign_out);
+        if let Ok(mut link) = self.environment.signals.lock() {
+            link.clear();
+        }
         Ok(())
     }
     /// Apply the verified local account policy to an operating-system event.
@@ -1047,7 +1091,11 @@ impl Desktop {
                 .is_some_and(|sender| !sender.is_closed()),
             "Account worker stopped; restart Cords"
         );
-        Ok(self.lock.platform_request(suspended))
+        let requested = self.lock.platform_request(suspended);
+        if requested && let Ok(mut link) = self.environment.signals.lock() {
+            link.clear();
+        }
+        Ok(requested)
     }
     /// # Errors
     /// Returns a worker submission or input validation error.
@@ -1367,6 +1415,68 @@ impl Desktop {
     }
     /// # Errors
     /// Refuses stale or unavailable worker submissions.
+    pub fn share_activity(&self, route: String, enabled: bool) -> Result<()> {
+        self.submit(Command::ShareActivity(route, enabled))
+    }
+    pub fn typing_input(&self, route: String, active: bool) {
+        if !self.lock.pending()
+            && let Ok(link) = self.environment.signals.lock()
+        {
+            link.input(&route, active);
+        }
+    }
+    pub fn activity_view(
+        &self,
+        account: String,
+        server: String,
+        route: String,
+    ) -> ffi::ActivityView {
+        if self.lock.pending() {
+            return ffi::ActivityView::default();
+        }
+        let Ok(link) = self.environment.signals.lock() else {
+            return ffi::ActivityView::default();
+        };
+        let view = link.view(&account, &server, &route);
+        ffi::ActivityView {
+            available: view.available.into_iter().collect(),
+            typing: view.typing.into_iter().collect(),
+            ready: view.ready,
+        }
+    }
+    /// # Errors
+    /// Refuses an unknown action or unavailable worker.
+    pub fn organize(
+        &self,
+        revision: u64,
+        action: String,
+        group: String,
+        value: String,
+        before: String,
+    ) -> Result<()> {
+        use cords_protocol::organization::{Change, Edit};
+        let before = (!before.is_empty()).then_some(before);
+        let change = match action.as_str() {
+            "create" => Change::Create { name: value },
+            "rename" => Change::Rename { group, name: value },
+            "remove" => Change::Remove { group },
+            "order" => Change::Order { group, before },
+            "move" => Change::Move {
+                route: value,
+                group: (!group.is_empty()).then_some(group),
+                before,
+            },
+            _ => anyhow::bail!("Unknown category action"),
+        };
+        self.submit(Command::Organize(Edit { revision, change }))
+    }
+    /// # Errors
+    /// Requires an available account worker.
+    pub fn collapse_category(&self, group: String, collapsed: bool) -> Result<()> {
+        self.submit(Command::Collapse(group, collapsed))
+    }
+    /// # Errors
+    /// Requires an available account worker.
     pub fn favorite_channel(&self, route: String, favorite: bool) -> Result<()> {
         self.submit(Command::Favorite(route, favorite))
     }

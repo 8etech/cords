@@ -4513,3 +4513,189 @@ async fn native_role_target_controls_use_fresh_enforced_admission_and_live_metad
     assert_eq!(audits, 4);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and TLS"]
+async fn activity_sibling_sessions_and_channel_denials() -> Result<()> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_rustls::{TlsConnector, rustls};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
+
+    let (service, _directory, code) = fixture_with_state(false).await?;
+    activate_candidate(&service).await?;
+    let (owner_id, owner_contact) = identity()?;
+    let owner = claim_ownership(
+        State(service.clone()),
+        Json(ownership_request(&service, &owner_id, owner_contact, &code).await?),
+    )
+    .await?
+    .0;
+    let (member_id, member_contact) = identity()?;
+    let member = join(&service, &member_id, member_contact).await?;
+
+    use cords_protocol::activity::{PROTOCOL, Pulse, Reply};
+    let route = create_channel(
+        State(service.clone()),
+        headers(&owner)?,
+        Json(ChannelCreate {
+            confidentiality_mode: ConfidentialityMode::Public,
+            name: "Public".into(),
+            idempotency_key: id(),
+        }),
+    )
+    .await?
+    .0;
+    let private = create_channel(
+        State(service.clone()),
+        headers(&owner)?,
+        Json(ChannelCreate {
+            confidentiality_mode: ConfidentialityMode::Encrypted,
+            name: "Private".into(),
+            idempotency_key: id(),
+        }),
+    )
+    .await?
+    .0;
+    let key = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+    let mut authorization = member_id.authorization.value.clone();
+    authorization.device_id = id();
+    authorization.device_public_key = encode(key.verifying_key().to_bytes());
+    authorization.generation += 1;
+    authorization.previous_record_hash = Some(hash(canonical(&member_id.authorization)?));
+    let authorization = member_id.sign_root(authorization)?;
+    let crypto = ConversationCrypto::new(authorization.value.device_id.clone())?;
+    let sibling = Contact {
+        mls_binding: cords_identity::sign(
+            &key,
+            cords_protocol::messaging::MlsBinding {
+                version: 1,
+                account_id: authorization.value.account_id.clone(),
+                device_id: authorization.value.device_id.clone(),
+                authorization_hash: hash(canonical(&authorization)?),
+                mls_public_key: encode(crypto.public_key()),
+            },
+        )?,
+        authorization,
+        user_card: None,
+    };
+
+    let second = sibling_session(&service, &sibling, &key).await?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = https_fixture(&service, &certificate).await?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate.cert.der().clone())?;
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let config = Arc::new(config);
+    let connect = |token: String| {
+        let config = config.clone();
+        let tls = &tls;
+        async move {
+            let stream = tokio::net::TcpStream::connect(
+                tls.origin.strip_prefix("https://").context("TLS origin")?,
+            )
+            .await?;
+            let stream = TlsConnector::from(config.clone())
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost")?,
+                    stream,
+                )
+                .await?;
+            let mut request = format!(
+                "{}/api/v1/events",
+                tls.origin.replacen("https://", "wss://", 1)
+            )
+            .into_client_request()?;
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {}", token).parse()?);
+            request
+                .headers_mut()
+                .insert("sec-websocket-protocol", PROTOCOL.parse()?);
+            Ok::<_, anyhow::Error>(tokio_tungstenite::client_async(request, stream).await?.0)
+        }
+    };
+
+    async fn exchange(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        >,
+        serial: u64,
+        route: &str,
+    ) -> Result<Option<Vec<cords_protocol::activity::Entry>>> {
+        let pulse = Pulse {
+            serial,
+            available: true,
+            route: route.to_owned(),
+            remaining_ms: if route.is_empty() { 0 } else { 6000 },
+        };
+        socket.send(Message::Binary(pulse.encode().into())).await?;
+        let Some(Ok(Message::Binary(bytes))) =
+            tokio::time::timeout(Duration::from_secs(4), socket.next()).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            Reply::decode(&bytes, serial)
+                .context("invalid reply")?
+                .entries
+                .unwrap_or_default(),
+        ))
+    }
+    let mut tx = service.0.store.pool().begin().await?;
+    service
+        .require_current_policy(
+            &mut tx,
+            &member.membership.value,
+            Permission::SendMessages,
+            Some(&route),
+        )
+        .await?;
+    tx.commit().await?;
+    // Start the clients together. A raw test socket has no background
+    // heartbeat while the test waits for another TLS handshake.
+    let (mut first, mut other, mut reader) = tokio::try_join!(
+        connect(member.token.clone()), connect(second.token.clone()), connect(owner.token.clone())
+    )?;
+    let (a,b) = tokio::try_join!(exchange(&mut first, 1, &route), exchange(&mut other, 1, ""))?;
+    assert!(a.is_some() && b.is_some());
+    let rows = exchange(&mut reader, 1, "")
+        .await?
+        .context("missing observer snapshot")?;
+    assert_eq!(
+        rows.iter()
+            .filter(|e| e.account == member.membership.value.account_id && e.online_ms > 0)
+            .count(),
+        1
+    );
+    assert!(rows.iter().any(|e| e.route == route));
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let rows = exchange(&mut reader, 2, "")
+        .await?
+        .context("missing observer snapshot")?;
+    assert_eq!(rows.iter().filter(|e| e.online_ms > 0).count(), 1);
+    assert!(rows.iter().all(|e| e.route.is_empty()));
+    drop(other);
+    drop(reader);
+    let mut no_mls = connect(second.token.clone()).await?;
+    assert!(exchange(&mut no_mls, 1, &private).await?.is_none());
+    deny_channel(&service, &route, Permission::SendMessages).await?;
+    let mut denied = connect(member.token.clone()).await?;
+    assert!(exchange(&mut denied, 1, &route).await?.is_none());
+    deny_channel(&service, &route, Permission::ReadMessages).await?;
+    let (mut denied_reader, mut holder) = tokio::try_join!(
+        connect(member.token.clone()), connect(owner.token.clone())
+    )?;
+    assert!(exchange(&mut holder, 1, &route).await?.is_some());
+    let rows = exchange(&mut denied_reader, 1, "")
+        .await?
+        .context("no member snapshot")?;
+    assert!(rows.iter().any(|e| e.online_ms > 0));
+    assert!(rows.iter().all(|e| e.route.is_empty()));
+    Ok(())
+}

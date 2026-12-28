@@ -342,6 +342,8 @@ fn server_features() -> Vec<String> {
         "public-channels-v1",
         "channel-succession-v1",
         "channel-sync-v1",
+        cords_protocol::organization::FEATURE,
+        cords_protocol::activity::FEATURE,
         "server-departure-v1",
         "identity-burn-v1",
         "ownership-recovery-v1",

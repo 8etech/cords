@@ -13,9 +13,11 @@ class Controller : public QObject {
     QML_ELEMENT
     QML_UNCREATABLE("The application owns the account runtime")
     Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap liveActivity READ liveActivity NOTIFY liveActivityChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(Rows *accounts READ accounts CONSTANT)
     Q_PROPERTY(Rows *servers READ servers CONSTANT)
+    Q_PROPERTY(Rows *navigation READ navigation CONSTANT)
     Q_PROPERTY(Rows *channels READ channels CONSTANT)
     Q_PROPERTY(Rows *messages READ messages CONSTANT)
     Q_PROPERTY(Rows *members READ members CONSTANT)
@@ -28,8 +30,12 @@ class Controller : public QObject {
 public:
     Controller(QString statePath, QString migrations, QString ca, QObject *parent = nullptr);
     QVariantMap state() const { return m_state; }
+    QVariantMap liveActivity() const { return m_liveActivity; }
+    Q_INVOKABLE void shareActivity(QString route, bool enabled);
+    Q_INVOKABLE void typingInput(QString route, bool active);
     bool busy() const { return m_busy; }
     Rows *accounts() { return &m_accounts; } Rows *servers() { return &m_servers; }
+    Rows *navigation() { return &m_navigation; }
     Rows *channels() { return &m_channels; } Rows *messages() { return &m_messages; }
     Rows *members() { return &m_members; } Rows *devices() { return &m_devices; }
     Rows *requests() { return &m_requests; } Rows *roles() { return &m_roles; }
@@ -92,6 +98,8 @@ public:
     Q_INVOKABLE void pinMessage(QString channel, QString target, bool active);
     Q_INVOKABLE void findPosts(QString token, QString query, QString author, bool all, bool pinned, bool files);
     Q_INVOKABLE void searchPage(QString token, bool more);
+    Q_INVOKABLE void organize(qulonglong revision, QString action, QString group, QString value, QString before);
+    Q_INVOKABLE void collapseCategory(QString id, bool collapsed);
     Q_INVOKABLE void favoriteChannel(QString channel, bool favorite);
     Q_INVOKABLE void openSaved(QString channel, QString target);
     Q_INVOKABLE void openHit(QString token, int index);
@@ -158,6 +166,7 @@ public:
     Q_INVOKABLE void muteServer(bool muted);
     Q_INVOKABLE void muteRoute(QString route, bool muted);
 signals:
+    void liveActivityChanged();
     void stateChanged();
     void busyChanged();
     void previewReady(QString image, QString text);
@@ -175,7 +184,9 @@ private:
     QVariantMap m_state;
     QString m_platformWarning;
     QString m_notificationStatus;
-    Rows m_accounts, m_servers, m_channels, m_messages, m_members, m_devices, m_requests, m_recoveries, m_roles, m_audit, m_notifications;
+    QVariantMap m_liveActivity;
+    void pollActivity();
+    Rows m_accounts, m_servers, m_navigation, m_channels, m_messages, m_members, m_devices, m_requests, m_recoveries, m_roles, m_audit, m_notifications;
     bool m_busy = false;
     bool m_locking = false;
     QPointer<InlineMedia> m_inlineTarget;

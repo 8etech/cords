@@ -65,7 +65,9 @@ Pane {
                 required property var row
                 readonly property var person: panel.desktop.state.people ? panel.desktop.state.people[row.id] || ({}) : ({})
                 width: ListView.view.width
+                readonly property bool available: (panel.desktop.liveActivity.available || []).includes(row.id)
                 text: row.name
+                Accessible.name: row.name + (available ? ", available" : "")
                 quiet: true
                 height: Theme.memberRowHeight
                 padding: 6
@@ -82,7 +84,7 @@ Pane {
                         playing: member.hovered && member.visible && member.y + member.height >= memberList.contentY && member.y <= memberList.contentY + memberList.height
                     }
                     CordsLabel {
-                        text: member.row.name
+                        text: member.row.name + (member.available ? " · Available" : "")
                         Layout.fillWidth: true
                         wrapMode: Text.NoWrap
                         elide: Text.ElideRight

@@ -179,6 +179,11 @@ Item {
                 ColumnLayout {
                     visible: admin.page === 4
                     Layout.fillWidth: true
+                    CategoryEditor {
+                        desktop: admin.desktop
+                        Layout.fillWidth: true
+                        visible: !!admin.desktop.state.canOrganize
+                    }
                     CordsLabel {
                         text: "Channel lifecycle and encrypted roster"
                         font.pixelSize: Theme.headingSize
