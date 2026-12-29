@@ -96,7 +96,8 @@ Rectangle {
         }
         CordsButton {
             objectName: "inlineLoad"
-            visible: !card.external && (!media.loaded || media.failed || card.large)
+            visible: !card.external && (media.loaded || card.submitted || !!card.desktop.state.connected)
+                && (!media.loaded || media.failed || card.large)
             readonly property bool stop: card.wantsPreview && !media.failed
             text: stop ? (media.loaded ? "Unload" : "Cancel preview")
                 : media.failed ? "Retry preview" : "Load " + card.kind + (card.large ? " · " + (card.byteCount / 1048576).toFixed(1) + " MiB" : "")

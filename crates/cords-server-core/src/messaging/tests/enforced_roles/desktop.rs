@@ -823,7 +823,10 @@ async fn display_order_and_private_activity() -> Result<()> {
                     role_id: cords_protocol::roles::DEFAULT_ROLE.into(),
                     rule: cords_protocol::roles::Override {
                         allow: [].into(),
-                        deny: hidden.then_some(Permission::ReadMessages).into_iter().collect(),
+                        deny: hidden
+                            .then_some(Permission::ReadMessages)
+                            .into_iter()
+                            .collect(),
                     },
                 },
             ))

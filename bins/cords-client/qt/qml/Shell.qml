@@ -9,6 +9,19 @@ Item {
     id: shell
     required property Controller desktop
     property bool showMembers: desktop.state.preferences ? desktop.state.preferences.showMembers : true
+    readonly property bool activityReady: !!desktop.state.connected && !!desktop.liveActivity.ready
+    readonly property string admissionAction: desktop.state.ownership === "UNCLAIMED" ? "Claim server…"
+        : desktop.state.admission === "active" ? (desktop.state.connected ? "Authenticate again" : "Reconnect")
+        : desktop.state.admission === "pending" ? "Check approval status"
+        : desktop.state.admission === "rejected" ? "Submit a new request" : "Request admission"
+    function handleAdmission() {
+        if (desktop.state.ownership === "UNCLAIMED")
+            serverClaim.open();
+        else if (desktop.state.admission === "active" && !desktop.state.connected)
+            desktop.synchronize();
+        else
+            desktop.authenticate();
+    }
     property bool showInfo: false
     property bool showSettings: false
     property bool showAdmin: false
@@ -76,7 +89,7 @@ Item {
     CordsDialog {
         id: liveSharing
         objectName: "liveActivityDialog"
-        onOpened: shareAvailability.forceActiveFocus(Qt.TabFocusReason)
+        onOpened: (shareAvailability.enabled ? shareAvailability : closeSharing).forceActiveFocus(Qt.TabFocusReason)
         onClosed: if (sharingButton.visible && sharingButton.enabled) sharingButton.forceActiveFocus(Qt.TabFocusReason)
         title: "Live activity"
         width: Math.min(490, shell.width - 32)
@@ -94,7 +107,7 @@ Item {
                 id: shareAvailability
                 objectName: "shareAvailability"
                 text: shell.desktop.state.shareAvailability ? "Stop sharing availability" : "Share availability"
-                enabled: !shell.desktop.busy
+                enabled: !shell.desktop.busy && (!!shell.desktop.state.connected || !!shell.desktop.state.shareAvailability)
                 selected: !!shell.desktop.state.shareAvailability
                 onClicked: shell.desktop.shareActivity("", !shell.desktop.state.shareAvailability)
             }
@@ -106,7 +119,7 @@ Item {
                 objectName: "shareTyping"
                 visible: !!shell.desktop.state.typingAllowed || !!shell.desktop.state.shareTyping
                 text: shell.desktop.state.shareTyping ? "Stop sharing typing" : "Share typing in #" + (shell.channel.name || "")
-                enabled: !shell.desktop.busy
+                enabled: !shell.desktop.busy && (!!shell.desktop.state.connected || !!shell.desktop.state.shareTyping)
                 selected: !!shell.desktop.state.shareTyping
                 Layout.maximumWidth: parent.width
                 onClicked: shell.desktop.shareActivity(shell.route, !shell.desktop.state.shareTyping)
@@ -119,11 +132,13 @@ Item {
             }
             CordsLabel {
                 Layout.fillWidth: true
-                visible: (!!shell.desktop.state.shareAvailability || !!shell.desktop.state.shareTyping) && !shell.desktop.liveActivity.ready
-                text: "Live activity is unavailable. Messaging uses a separate connection."
+                visible: !shell.desktop.state.connected || ((!!shell.desktop.state.shareAvailability || !!shell.desktop.state.shareTyping) && !shell.activityReady)
+                text: !shell.desktop.state.connected
+                    ? "Offline. Enabled sharing resumes when you reconnect. You can turn it off here."
+                    : "Live activity is unavailable. Messaging uses a separate connection."
                 color: Theme.secondary
             }
-            CordsButton { text: "Close"; onClicked: liveSharing.close() }
+            CordsButton { id: closeSharing; text: "Close"; onClicked: liveSharing.close() }
         }
     }
     ConversationFinder {
@@ -509,14 +524,9 @@ Item {
                             }
                         }
                         CordsMenuItem {
-                            text: shell.desktop.state.ownership === "UNCLAIMED" ? "Claim server…" : "Authenticate / request admission"
+                            text: shell.admissionAction
                             enabled: !shell.desktop.busy && !!shell.desktop.state.server
-                            onTriggered: {
-                                if (shell.desktop.state.ownership === "UNCLAIMED")
-                                    serverClaim.open();
-                                else
-                                    shell.desktop.authenticate();
-                            }
+                            onTriggered: shell.handleAdmission()
                         }
                         CordsMenuItem {
                             text: shell.desktop.state.serverMuted ? "Unmute server" : "Mute server"
@@ -536,16 +546,12 @@ Item {
                     font.pixelSize: Theme.captionSize
                 }
                 CordsButton {
-                    text: shell.desktop.state.admission === "pending" ? "Check approval status" : shell.desktop.state.admission === "rejected" ? "Submit a new request" : "Authenticate / request admission"
+                    objectName: "admissionActionButton"
+                    text: shell.admissionAction
                     visible: !!shell.desktop.state.server && !shell.desktop.state.connected
                     Layout.fillWidth: true
                     enabled: !shell.desktop.busy
-                    onClicked: {
-                        if (shell.desktop.state.ownership === "UNCLAIMED")
-                            serverClaim.open();
-                        else
-                            shell.desktop.authenticate();
-                    }
+                    onClicked: shell.handleAdmission()
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -707,7 +713,8 @@ Item {
                     objectName: "liveSharing"
                     visible: !!shell.desktop.state.supportsActivity && !!shell.desktop.state.server
                     Layout.fillWidth: true
-                    text: shell.desktop.state.shareAvailability ? "Availability shared" : "Live activity"
+                    text: shell.desktop.state.shareAvailability ? (shell.activityReady ? "Availability shared" : "Availability paused")
+                        : shell.desktop.state.shareTyping && !shell.activityReady ? "Typing paused" : "Live activity"
                     help: "Manage availability for this server and typing for the current public channel"
                     onClicked: liveSharing.open()
                 }
@@ -850,7 +857,7 @@ Item {
                 implicitHeight: 3
             }
             CordsLabel {
-                text: shell.desktop.state.error === "CORDS_SERVER_UNCLAIMED" ? "This server needs an owner. Choose Authenticate to claim it, or ask its operator to finish setup." : shell.desktop.state.error || ""
+                text: shell.desktop.state.error === "CORDS_SERVER_UNCLAIMED" ? "This server needs an owner. Choose Claim server to claim it, or ask its operator to finish setup." : shell.desktop.state.error || ""
                 color: Theme.danger
                 visible: text.length > 0
                 Layout.fillWidth: true
