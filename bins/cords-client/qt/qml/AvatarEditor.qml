@@ -122,7 +122,7 @@ CordsDialog {
             CordsLabel {
                 text: "Zoom · " + editor.zoom.toFixed(1) + "×"
             }
-            Slider {
+            CordsSlider {
                 id: zoomControl
                 objectName: "avatarCropZoom"
                 from: 1

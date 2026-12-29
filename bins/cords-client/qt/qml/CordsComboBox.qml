@@ -4,8 +4,10 @@ import QtQuick.Controls.Basic
 
 ComboBox {
     id: control
+    focusPolicy: Qt.StrongFocus
     implicitHeight: Theme.controlHeight
     font.pixelSize: Theme.bodySize
+    palette.dark: Theme.secondary
     palette.text: Theme.text
     palette.buttonText: Theme.text
     palette.windowText: Theme.text
@@ -27,6 +29,7 @@ ComboBox {
 
         contentItem: Text {
             text: option.text
+            textFormat: Text.PlainText
             font: option.font
             color: option.enabled ? Theme.text : Theme.muted
             verticalAlignment: Text.AlignVCenter

@@ -79,7 +79,7 @@ Item {
     property int page: 0
     onVisibleChanged: if (visible && !desktop.busy && !serverProfileForm.dirty)
         selectPage(page)
-    readonly property bool modalOpen: serverProfileForm.modalOpen || requestsWorkspace.modalOpen || rolesWorkspace.modalOpen || membersWorkspace.modalOpen || confirmation.visible
+    readonly property bool modalOpen: categoryEditor.modalOpen || serverProfileForm.modalOpen || requestsWorkspace.modalOpen || rolesWorkspace.modalOpen || membersWorkspace.modalOpen || confirmation.visible
     function selectPage(index) {
         if (page === 3 && index !== 3 && rolesWorkspace.editorOpen) {
             rolesWorkspace.leave(function () { admin.selectPage(index); });
@@ -180,6 +180,7 @@ Item {
                     visible: admin.page === 4
                     Layout.fillWidth: true
                     CategoryEditor {
+                        id: categoryEditor
                         desktop: admin.desktop
                         Layout.fillWidth: true
                         visible: !!admin.desktop.state.canOrganize

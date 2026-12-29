@@ -761,6 +761,22 @@ async fn display_order_and_private_activity() -> Result<()> {
     assert!(!peer.typing_allowed(&public));
     assert!(!peer.shares_typing(&public));
     assert!(peer.shares_availability());
+    owner
+        .change_role_policy(&request(
+            2,
+            RoleChange::SetChannelOverride {
+                channel_id: public.clone(),
+                role_id: cords_protocol::roles::DEFAULT_ROLE.into(),
+                rule: cords_protocol::roles::Override {
+                    allow: [].into(),
+                    deny: [].into(),
+                },
+            },
+        ))
+        .await?;
+    peer.synchronize().await?;
+    assert!(peer.typing_allowed(&public));
+    assert!(!peer.shares_typing(&public));
     left.clear();
     right.clear();
     peer.maintain_activity(&mut right, &public);

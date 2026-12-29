@@ -15,6 +15,7 @@ class Controller : public QObject {
     Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap liveActivity READ liveActivity NOTIFY liveActivityChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(SpeakerSession *speakers READ speakers CONSTANT)
     Q_PROPERTY(Rows *accounts READ accounts CONSTANT)
     Q_PROPERTY(Rows *servers READ servers CONSTANT)
     Q_PROPERTY(Rows *navigation READ navigation CONSTANT)
@@ -34,6 +35,7 @@ public:
     Q_INVOKABLE void shareActivity(QString route, bool enabled);
     Q_INVOKABLE void typingInput(QString route, bool active);
     bool busy() const { return m_busy; }
+    SpeakerSession *speakers() { return &m_speakers; }
     Rows *accounts() { return &m_accounts; } Rows *servers() { return &m_servers; }
     Rows *navigation() { return &m_navigation; }
     Rows *channels() { return &m_channels; } Rows *messages() { return &m_messages; }
@@ -180,6 +182,7 @@ private:
     void apply(const cords::Snapshot &snapshot);
     void hideWhileLocking();
     rust::Box<cords::Desktop> m_desktop;
+    SpeakerSession m_speakers;
     QTimer m_poll;
     QVariantMap m_state;
     QString m_platformWarning;

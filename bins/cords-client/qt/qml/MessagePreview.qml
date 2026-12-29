@@ -148,11 +148,12 @@ Rectangle {
             }
             CordsButton {
                 text: media.muted ? "Unmute" : "Mute"
-                enabled: media.playing || media.duration > 0
+                enabled: (media.playing || media.duration > 0) && (!media.muted || card.desktop.speakers.available)
+                help: media.muted && !card.desktop.speakers.available ? "Choose an available playback device in Audio settings" : ""
                 Accessible.name: text + " " + card.fileName
                 onClicked: media.toggleMute()
             }
-            Slider {
+            CordsSlider {
                 id: timeline
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
@@ -164,9 +165,6 @@ Rectangle {
                 onMoved: if (!pressed) media.seek(value)
                 onPressedChanged: if (!pressed && enabled) media.seek(position * to)
                 Accessible.name: (media.audioOnly ? "Audio position " : "Video position ") + card.fileName
-                palette.highlight: Theme.accent
-                palette.button: Theme.secondary
-                palette.mid: Theme.controlBorder
             }
             CordsLabel {
                 visible: panel.width > 310

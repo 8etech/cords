@@ -34,7 +34,7 @@ Button {
         radius: Theme.radius
         color: control.primary && control.enabled ? Theme.accent : control.down ? Theme.border : control.selected ? Theme.selected : control.hovered ? Theme.hover : control.quiet ? "transparent" : Theme.elevated
         border.width: control.visualFocus ? 2 : control.destructive || control.errorText || control.succeeded ? 1 : 0
-        border.color: control.visualFocus ? Theme.focus : control.destructive || control.errorText ? Theme.danger : control.succeeded ? Theme.success : Theme.border
+        border.color: control.visualFocus ? (control.primary ? Theme.textOnAccent : Theme.focus) : control.destructive || control.errorText ? Theme.danger : control.succeeded ? Theme.success : Theme.border
         opacity: control.enabled ? 1 : 0.6
     }
     // A local Basic tooltip has an explicit QML dependency. Attached ToolTip

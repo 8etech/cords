@@ -2880,6 +2880,18 @@ impl Client {
             }
             verified.push(self.observe_channel(channel).await?);
         }
+        if let Some(nav) = self.durable.navigation.get_mut(&self.durable.server_id) {
+            let readable: std::collections::BTreeSet<_> = verified
+                .iter()
+                .filter(|ch| {
+                    !ch.locally_archived
+                        && !ch.transition.as_ref().is_some_and(|t| t.value.retired)
+                        && ch.confidentiality_mode == ConfidentialityMode::Public
+                })
+                .map(|ch| ch.channel_id.as_str())
+                .collect();
+            nav.typing.retain(|route| readable.contains(route.as_str()));
+        }
         self.persist(&[], &[]).await?;
         Ok(verified)
     }
@@ -3519,6 +3531,17 @@ impl Client {
         );
         self.observe_role_revision(value.policy_revision, value.active)
             .await?;
+        // An observed denial ends consent. Restoring send rights must
+        // not silently start transmitting future composer activity.
+        if let Some(route) = channel
+            && value.active
+            && !value
+                .permissions
+                .contains(&cords_protocol::roles::Permission::SendMessages)
+            && let Some(nav) = self.durable.navigation.get_mut(&self.durable.server_id)
+        {
+            nav.typing.remove(route);
+        }
         self.durable.role_actions.insert(
             format!("{}/{}", self.durable.server_id, channel.unwrap_or("")),
             value.clone(),

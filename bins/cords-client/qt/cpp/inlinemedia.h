@@ -1,9 +1,46 @@
 #pragma once
 #include <QQuickPaintedItem>
+#include <QAudioDevice>
+#include <QAudioOutput>
+#include <QMediaDevices>
+#include <QPointer>
 #include <QImage>
 #include <QtQml/qqmlregistration.h>
 #include <memory>
 #include "rust/cxx.h"
+
+// Process-local output routing. The controller resets it at the vault
+// boundary. No device identifiers enter the presentation model.
+class SpeakerSession : public QObject {
+    Q_OBJECT
+    QML_ANONYMOUS
+    Q_PROPERTY(QStringList choices READ choices NOTIFY devicesChanged)
+    Q_PROPERTY(int index READ index NOTIFY devicesChanged)
+    Q_PROPERTY(int volume READ volume NOTIFY volumeChanged)
+    Q_PROPERTY(bool available READ available NOTIFY devicesChanged)
+public:
+    Q_INVOKABLE void refresh();
+    Q_INVOKABLE void select(int index);
+    Q_INVOKABLE void setVolume(int value);
+    void reset();
+    void attach(QAudioOutput *output);
+    QStringList choices() const;
+    int index() const;
+    bool available() const { return !selectedDevice().isNull(); }
+    int volume() const { return m_volume; }
+signals:
+    void devicesChanged();
+    void volumeChanged();
+private:
+    QAudioDevice selectedDevice() const;
+    void updateDevice();
+    QPointer<QAudioOutput> m_output;
+    std::unique_ptr<QMediaDevices> m_devices;
+    QList<QAudioDevice> m_choices;
+    QAudioDevice m_default;
+    QByteArray m_selected;
+    int m_volume = 100;
+};
 
 class MoviePlayback;
 class InlineMedia : public QQuickPaintedItem {
@@ -32,6 +69,7 @@ public:
     bool audioOnly() const { return m_audio; }
     int progress() const { return m_progress; }
     void setProgress(int value);
+    void setSpeakers(SpeakerSession *session) { m_speakers = session; }
     bool playing() const;
     bool muted() const;
     qint64 position() const;
@@ -52,6 +90,7 @@ signals:
     void timelineChanged();
     void progressChanged();
 private:
+    QPointer<SpeakerSession> m_speakers;
     QImage m_frame;
     // The decoder's buffer borrows this allocation. Destroy playback first.
     rust::Vec<uint8_t> m_bytes;

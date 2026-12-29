@@ -63,8 +63,17 @@ Item {
             messageSearch.selectAll();
         }
     }
+    Shortcut {
+        sequence: "Alt+C"
+        enabled: !shell.settingsOpen && !finder.visible && !liveSharing.visible && !shell.desktop.busy
+            && !!shell.desktop.state.unlocked && channelList.visible && channelList.count > 0
+        onActivated: channelList.focusRoute()
+    }
     CordsDialog {
         id: liveSharing
+        objectName: "liveActivityDialog"
+        onOpened: shareAvailability.forceActiveFocus(Qt.TabFocusReason)
+        onClosed: if (sharingButton.visible && sharingButton.enabled) sharingButton.forceActiveFocus(Qt.TabFocusReason)
         title: "Live activity"
         width: Math.min(490, shell.width - 32)
         readonly property string scope: shell.draftScope
@@ -78,6 +87,7 @@ Item {
                 font.bold: true
             }
             CordsButton {
+                id: shareAvailability
                 objectName: "shareAvailability"
                 text: shell.desktop.state.shareAvailability ? "Stop sharing availability" : "Share availability"
                 enabled: !shell.desktop.busy
@@ -86,7 +96,7 @@ Item {
             }
             CordsLabel {
                 Layout.fillWidth: true
-                text: "Show and see availability while this server is selected and unlocked. Members can see when you are available. Silence means unknown. No last-seen time is sent."
+                text: "Show and see availability while this server is selected and unlocked. Server members can see when you are available. Signals expire within 60 seconds. Silence means unknown. No last-seen time is sent."
             }
             CordsButton {
                 objectName: "shareTyping"
@@ -537,6 +547,9 @@ Item {
                     CordsField {
                         id: filter
                         placeholderText: "Find a channel"
+                        Accessible.name: "Find a channel"
+                        Accessible.description: "Search all channels, including collapsed categories. Press Down for matches."
+                        Keys.onDownPressed: channelList.focusRow(0, 1)
                         Layout.fillWidth: true
                     }
                     CordsButton {
@@ -568,6 +581,27 @@ Item {
                 }
                 ListView {
                     id: channelList
+                    objectName: "channelNavigation"
+                    Accessible.name: "Channels and categories"
+                    keyNavigationEnabled: false
+                    function focusRow(start, step) {
+                        for (let i = start; i >= 0 && i < count; i += step) {
+                            const entry = model.get(i);
+                            if (filter.text && !(entry.name || "").toLowerCase().includes(filter.text.toLowerCase())) continue;
+                            currentIndex = i;
+                            positionViewAtIndex(i, ListView.Contain);
+                            if (currentItem) currentItem.forceActiveFocus(Qt.TabFocusReason);
+                            return;
+                        }
+                    }
+                    function focusRoute() {
+                        let i = model.indexOf(shell.route);
+                        if (i < 0 && !filter.text) {
+                            const parentGroup = (shell.desktop.state.categories || []).find(g => g.routes.includes(shell.route));
+                            if (parentGroup) i = model.indexOf("group/" + parentGroup.id);
+                        }
+                        focusRow(filter.text ? 0 : Math.max(0, i), 1);
+                    }
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     model: filter.text || !shell.desktop.state.categories ? shell.desktop.channels : shell.desktop.navigation
@@ -576,6 +610,10 @@ Item {
                     spacing: 4
                     delegate: CordsButton {
                         id: channelButton
+                        objectName: row.category ? "categoryHeading" : "channelEntry"
+                        required property int index
+                        Accessible.description: help + ". Alt+C focuses channels. Use arrow keys to navigate."
+                        Accessible.selected: !row.category && row.id === shell.route
                         required property var row
                         width: channelList.width
                         text: row.category ? (row.collapsed ? "▸  " : "▾  ") + row.name : (row.unread ? "● " : "") + (row.favorite ? "★ " : "") + "# " + row.name + (row.retired ? " · archive" : "")
@@ -589,8 +627,10 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             color: Theme.accent
                             font.bold: true
-                            text: channelButton.row.mentions ? "@" + channelButton.row.mentions
-                                : channelButton.row.unread ? String(channelButton.row.unread) : ""
+                            Accessible.ignored: true
+                            function countLabel(value) { return value > 999 ? "999+" : String(value); }
+                            text: (channelButton.row.unread ? countLabel(channelButton.row.unread) : "")
+                                + (channelButton.row.mentions ? "  @" + countLabel(channelButton.row.mentions) : "")
                         }
                         visible: filter.text.length === 0 || row.name.toLowerCase().includes(filter.text.toLowerCase())
                         height: visible ? Theme.rowHeight : 0
@@ -600,7 +640,14 @@ Item {
                         help: row.category ? "Show or hide channels on this device" : row.mode === "public" ? "Public: server can read messages" : "End-to-end encrypted"
                         Keys.onMenuPressed: if (!row.category) channelMenu.popup()
                         Keys.onPressed: event => {
-                            if (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)) {
+                            if (!event.modifiers && [Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End].includes(event.key)) {
+                                const step = event.key === Qt.Key_Up || event.key === Qt.Key_End ? -1 : 1;
+                                channelList.focusRow(event.key === Qt.Key_Home ? 0 : event.key === Qt.Key_End ? channelList.count - 1 : index + step, step);
+                                event.accepted = true;
+                            } else if (!event.modifiers && row.category && (event.key === Qt.Key_Left || event.key === Qt.Key_Right)) {
+                                if (!!row.collapsed !== (event.key === Qt.Key_Left)) channelButton.click();
+                                event.accepted = true;
+                            } else if (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)) {
                                 if (!row.category) channelMenu.popup();
                                 event.accepted = true;
                             }
@@ -620,6 +667,8 @@ Item {
                         }
                         CordsMenu {
                             id: channelMenu
+                            objectName: "channelMenu"
+                            onClosed: if (channelButton.visible && channelButton.enabled) channelButton.forceActiveFocus(Qt.TabFocusReason)
                             CordsMenuItem {
                                 text: "Open channel"
                                 enabled: !shell.desktop.busy
@@ -640,6 +689,7 @@ Item {
                     ScrollBar.vertical: ScrollBar {}
                 }
                 CordsButton {
+                    id: sharingButton
                     objectName: "liveSharing"
                     visible: !!shell.desktop.state.supportsActivity && !!shell.desktop.state.server
                     Layout.fillWidth: true

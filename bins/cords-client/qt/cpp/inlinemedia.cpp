@@ -15,6 +15,71 @@ qsizetype retained = 0;
 constexpr qsizetype budget = 128 * 1024 * 1024;
 }
 
+void SpeakerSession::refresh() {
+    if (!m_devices) {
+        m_devices = std::make_unique<QMediaDevices>();
+        connect(m_devices.get(), &QMediaDevices::audioOutputsChanged, this, &SpeakerSession::refresh);
+    }
+    m_choices = QMediaDevices::audioOutputs();
+    m_default = QMediaDevices::defaultAudioOutput();
+    updateDevice();
+}
+int SpeakerSession::index() const {
+    if (m_selected.isEmpty()) return 0;
+    for (int i = 0; i < m_choices.size(); ++i)
+        if (m_choices[i].id() == m_selected) return i + 1;
+    return -1;
+}
+QStringList SpeakerSession::choices() const {
+    QStringList names{tr("System default")};
+    for (int i = 0; i < m_choices.size(); ++i)
+        names.append(QString::number(i + 1) + ". " + m_choices[i].description());
+    return names;
+}
+QAudioDevice SpeakerSession::selectedDevice() const {
+    const int i = index();
+    return i == 0 ? m_default : m_choices.value(i - 1);
+}
+void SpeakerSession::select(int i) {
+    if (i < 0 || i > m_choices.size()) return;
+    m_selected = i == 0 ? QByteArray{} : m_choices.at(i - 1).id();
+    updateDevice();
+}
+void SpeakerSession::updateDevice() {
+    if (m_output) {
+        const auto next = selectedDevice();
+        if (next.isNull() || next.id() != m_output->device().id()) {
+            m_output->setMuted(true);
+            if (!next.isNull()) m_output->setDevice(next);
+        }
+    }
+    emit devicesChanged();
+}
+void SpeakerSession::setVolume(int value) {
+    value = qBound(0, value, 100);
+    if (value == m_volume) return;
+    m_volume = value;
+    if (m_output) m_output->setVolume(value / 100.0f);
+    emit volumeChanged();
+}
+void SpeakerSession::attach(QAudioOutput *output) {
+    if (m_output) m_output->setMuted(true);
+    output->setMuted(true);
+    m_output = output;
+    output->setVolume(m_volume / 100.0f);
+    refresh();
+}
+void SpeakerSession::reset() {
+    if (m_output) m_output->setMuted(true);
+    m_output.clear();
+    m_devices.reset();
+    m_default = {};
+    m_choices.clear();
+    m_selected.clear();
+    setVolume(100);
+    emit devicesChanged();
+}
+
 class MoviePlayback {
 public:
     QBuffer buffer;
@@ -91,7 +156,8 @@ void InlineMedia::present(QImage image, rust::Vec<uint8_t> bytes, QString title,
     emit changed();
 }
 void InlineMedia::toggleMute() {
-    if (m_playback) m_playback->audio.setMuted(!muted());
+    if (m_playback && (!muted() || !m_speakers || m_speakers->available()))
+        m_playback->audio.setMuted(!muted());
     emit changed();
 }
 void InlineMedia::toggle() {
@@ -112,6 +178,8 @@ void InlineMedia::toggle() {
             reinterpret_cast<const char *>(m_bytes.data()), qsizetype(m_bytes.size())));
         playback->buffer.open(QIODevice::ReadOnly);
         playback->audio.setMuted(true);
+        if (m_speakers) m_speakers->attach(&playback->audio);
+        connect(&playback->audio, &QAudioOutput::mutedChanged, this, &InlineMedia::changed);
         auto &player = playback->player;
         if (!m_audio) player.setVideoSink(&playback->sink);
         player.setAudioOutput(&playback->audio);

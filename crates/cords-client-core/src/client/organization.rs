@@ -48,8 +48,12 @@ impl Client {
             layout.revision >= nav.layout.revision,
             "Channel organization is out of date"
         );
-        nav.collapsed
-            .retain(|id| layout.groups.iter().any(|g| &g.id == id));
+        // A reader cannot distinguish a removed category from a temporarily
+        // empty one. Keep its private preference across filtered listings.
+        if layout.manage || nav.collapsed.len() >= 1_000 {
+            nav.collapsed
+                .retain(|id| layout.groups.iter().any(|g| &g.id == id));
+        }
         nav.layout = layout;
         Ok(())
     }
@@ -83,7 +87,9 @@ impl Client {
     }
     #[must_use]
     pub fn collapsed(&self, id: &str) -> bool {
-        self.navigation().is_some_and(|n| n.collapsed.contains(id))
+        self.navigation().is_some_and(|n| {
+            n.collapsed.contains(id) && n.layout.groups.iter().any(|g| g.id == id)
+        })
     }
     /// # Errors
     /// Requires an existing group and writable vault.

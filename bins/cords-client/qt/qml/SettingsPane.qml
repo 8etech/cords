@@ -91,7 +91,7 @@ Item {
                     Layout.alignment: Qt.AlignRight
                 }
                 Repeater {
-                    model: ["Account", "Appearance", "Notifications", "Privacy", "Password", "Identity"]
+                    model: ["Account", "Appearance", "Audio", "Notifications", "Privacy", "Password", "Identity"]
                     delegate: CordsButton {
                         required property string modelData
                         text: modelData
@@ -227,6 +227,51 @@ Item {
                             text: "Disable avatar animation"
                             checked: !!page.draft.disableAnimations
                             onToggled: page.change("disableAnimations", checked)
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 14
+                        visible: page.section === "Audio"
+                        onVisibleChanged: if (visible) page.desktop.speakers.refresh()
+                        CordsLabel {
+                            text: "Audio output"
+                            font.pixelSize: Theme.headingSize
+                            Layout.fillWidth: true
+                        }
+                        CordsLabel {
+                            text: "Choose where Cords plays audio and video. Changes apply immediately until you lock or switch accounts."
+                            Layout.fillWidth: true
+                        }
+                        CordsComboBox {
+                            objectName: "speakerChoice"
+                            Layout.fillWidth: true
+                            Accessible.name: "Playback device"
+                            model: page.desktop.speakers.choices
+                            currentIndex: page.desktop.speakers.index
+                            displayText: currentIndex < 0 ? "Device disconnected" : currentText
+                            onActivated: i => page.desktop.speakers.select(i)
+                        }
+                        CordsLabel {
+                            Layout.fillWidth: true
+                            text: page.desktop.speakers.available
+                                ? "Playback starts muted. Unmute the player after changing devices."
+                                : "Audio output unavailable. Connect a speaker or headphones and choose an output."
+                            color: page.desktop.speakers.available ? Theme.secondary : Theme.warning
+                        }
+                        CordsLabel {
+                            text: "Playback volume · " + page.desktop.speakers.volume + "%"
+                            Layout.fillWidth: true
+                        }
+                        CordsSlider {
+                            objectName: "speakerVolume"
+                            Layout.fillWidth: true
+                            Accessible.name: "Cords playback volume"
+                            from: 0
+                            to: 100
+                            stepSize: 1
+                            value: page.desktop.speakers.volume
+                            onMoved: page.desktop.speakers.setVolume(Math.round(value))
                         }
                     }
                     ColumnLayout {

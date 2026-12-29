@@ -64,6 +64,8 @@ void Controller::submit(const std::function<void()> &operation) {
 void Controller::apply(const cords::Snapshot &s) {
     if (m_locking && s.unlocked) return;
     if (!s.unlocked) m_locking = false;
+    if (m_state.value("unlocked").toBool() &&
+        (!s.unlocked || m_state.value("account").toString() != qs(s.account))) m_speakers.reset();
     const bool changed = !s.unlocked || m_state["account"].toString() != qs(s.account) ||
         m_state["server"].toString() != qs(s.server) || m_state["route"].toString() != qs(s.route);
     const bool previewsAllowed = cords::previews_allowed(s);
@@ -261,6 +263,7 @@ void Controller::createAccount(QString name, QString password, bool weak) { subm
 void Controller::migrateAccount(QString name, QString old, QString password, bool weak) { submit([&] { m_desktop->migrate_account(rs(name), rs(old), rs(password), weak); }); }
 void Controller::hideWhileLocking() {
     m_locking = true;
+    m_speakers.reset();
     releaseInline(m_inlineTarget);
     m_titles.clear();
     m_busy = true;
@@ -617,6 +620,7 @@ void Controller::pollInline() {
         auto target = m_inlineTarget;
         m_inlineTarget.clear();
         m_inlineUrl.clear();
+        if (target) target->setSpeakers(&m_speakers);
         if (target) target->present(std::move(image), std::move(movie), std::move(title), item.audio_only, qs(item.website_failure));
     }
     if (m_inlineTarget && !m_desktop->inline_active()) {

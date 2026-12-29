@@ -36,6 +36,7 @@ private slots:
         qmlRegisterUncreatableType<Controller>("Cords", 1, 0, "Controller", "Test owned");
         qmlRegisterUncreatableType<Rows>("Cords", 1, 0, "Rows", "Test owned");
         qmlRegisterType<RowFilter>("Cords", 1, 0, "RowFilter");
+        qmlRegisterUncreatableType<SpeakerSession>("Cords", 1, 0, "SpeakerSession", "Controller owned");
         qmlRegisterType<InlineMedia>("Cords", 1, 0, "InlineMedia");
         qmlRegisterType<JxlImage>("Cords", 1, 0, "JxlImage");
         const auto qmlPath = QStringLiteral(CORDS_QML_DIR);
@@ -504,6 +505,14 @@ private slots:
         item->setProperty("showSettings", true);
         auto *settings = item->findChild<QObject *>("accountSettings");
         QVERIFY(settings);
+        settings->setProperty("section", "Audio");
+        auto *volume = settings->findChild<QQuickItem *>("speakerVolume");
+        QTRY_VERIFY(volume && volume->isVisible());
+        volume->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(&window, Qt::Key_Left);
+        QTRY_COMPARE(controller.speakers()->volume(), 99);
+        QVERIFY(!settings->property("dirty").toBool());
+        QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT) + "/audio-narrow.png"));
         settings->setProperty("section", "Privacy");
         QTest::qWait(150);
         QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT) + "/ui-fixture-settings-narrow.png"));
@@ -854,6 +863,38 @@ private slots:
         }
     }
 
+    void speakerSessionFollowsVaultAndNeverUnmutes() {
+        QTemporaryDir state;
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        controller.m_poll.stop();
+        auto *session = controller.speakers();
+        QCOMPARE(session->index(), 0);
+        session->setVolume(30);
+        QAudioOutput output;
+        session->attach(&output);
+        QVERIFY(output.isMuted());
+        QVERIFY(qAbs(output.volume() - 0.30f) < 0.01);
+        session->setVolume(-10);
+        QCOMPARE(output.volume(), 0.0f);
+        session->setVolume(120);
+        QCOMPARE(session->volume(), 100);
+        session->select(session->choices().size());
+        QCOMPARE(session->index(), 0);
+        if (session->choices().size() > 1) {
+            session->select(1);
+            QVERIFY(session->index() > 0 && session->available());
+        }
+        session->setVolume(24);
+        QVERIFY(output.isMuted());
+        controller.hideWhileLocking();
+        QCOMPARE(session->volume(), 100);
+        QCOMPARE(session->choices().size(), 1);
+        QCOMPARE(session->index(), 0);
+        QVERIFY(!session->available());
+        session->setVolume(50);
+        QVERIFY(qAbs(output.volume() - 0.24f) < 0.01);
+        QVERIFY(output.isMuted());
+    }
     void nativeComponentThemesAndSizing() {
         QQmlEngine engine;
         QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/../tests/controls-gallery.qml"));
@@ -1188,14 +1229,48 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["categories"].toList().size() == 1, 30000);
         const auto group = owner.state()["categories"].toList().first().toMap()["id"].toString();
         QVERIFY(!group.isEmpty());
-        owner.organize(owner.state()["categoryRevision"].toULongLong(), "move", group, lobby, {});
+        QTRY_VERIFY(name->property("text").toString().isEmpty());
+        auto *source = shell->findChild<QQuickItem *>("organizedChannel");
+        auto *destination = shell->findChild<QQuickItem *>("categoryDestination");
+        auto *move = shell->findChild<QQuickItem *>("moveToCategory");
+        QVERIFY(source && destination && move);
+        const int lobbyIndex = owner.state()["looseChannels"].toStringList().indexOf(lobby);
+        QVERIFY(lobbyIndex >= 0);
+        QVERIFY(QMetaObject::invokeMethod(source, "activated", Q_ARG(int, lobbyIndex)));
+        QTRY_VERIFY(destination->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(destination, "activated", Q_ARG(int, 1)));
+        QTRY_VERIFY(move->isEnabled());
+        move->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(&window, Qt::Key_Space);
         const auto header = "group/" + group;
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.navigation()->indexOf(header) >= 0,30000);
         QTRY_VERIFY_WITH_TIMEOUT(observer.navigation()->indexOf(header) >= 0,30000);
+        auto *remove = shell->findChild<QQuickItem *>("removeCategory");
+        auto *dialog = shell->findChild<QObject *>("removeCategoryDialog");
+        QVERIFY(remove && dialog);
+        QTRY_VERIFY(remove->isEnabled());
+        remove->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(&window, Qt::Key_Space);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(remove->hasActiveFocus());
+        QVERIFY(shell->property("showAdmin").toBool());
         shell->setProperty("showAdmin", false);
         const auto section = [&] {return owner.navigation()->get(owner.navigation()->indexOf(header));};
         QCOMPARE(section()["mentions"].toInt(),1);
-        owner.collapseCategory(group, true);
+        window.requestActivate();
+        QTRY_VERIFY(window.isActive());
+        QTest::keyClick(&window, Qt::Key_C, Qt::AltModifier);
+        QTRY_VERIFY(window.activeFocusItem() && window.activeFocusItem()->objectName() == "channelEntry");
+        auto *entryMenu = window.activeFocusItem()->findChild<QObject *>("channelMenu");
+        QTest::keyClick(&window, Qt::Key_F10, Qt::ShiftModifier);
+        QTRY_VERIFY(entryMenu && entryMenu->property("opened").toBool());
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QTRY_VERIFY(window.activeFocusItem() && window.activeFocusItem()->objectName() == "channelEntry");
+        QTest::keyClick(&window, Qt::Key_Up);
+        QTRY_VERIFY(window.activeFocusItem() && window.activeFocusItem()->objectName() == "categoryHeading");
+        QTest::keyClick(&window, Qt::Key_Left);
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && section()["collapsed"].toBool(),15000);
         QCOMPARE(section()["unread"].toInt(),3);
         QCOMPARE(owner.navigation()->indexOf(lobby),-1);
@@ -1204,7 +1279,9 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.navigation()->indexOf(lobby)==0,15000);
         owner.favoriteChannel(lobby,false);
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.navigation()->indexOf(lobby)<0,15000);
-        owner.collapseCategory(group,false);
+        QTest::keyClick(&window, Qt::Key_C, Qt::AltModifier);
+        QTRY_VERIFY(window.activeFocusItem() && window.activeFocusItem()->objectName() == "categoryHeading");
+        QTest::keyClick(&window, Qt::Key_Right);
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.navigation()->indexOf(lobby)>=0,15000);
         QVERIFY(!owner.state()["shareAvailability"].toBool() && !owner.state()["shareTyping"].toBool());
         auto *sharing = shell->findChild<QQuickItem *>("liveSharing");
@@ -1218,6 +1295,7 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(typing,"click"));
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["shareTyping"].toBool(),15000);
         QTest::keyClick(&window,Qt::Key_Escape);
+        QTRY_VERIFY(sharing->hasActiveFocus());
         observer.shareActivity({},true);
         QTRY_VERIFY_WITH_TIMEOUT(!observer.busy() && observer.state()["shareAvailability"].toBool(),15000);
         observer.shareActivity(lobby,true);

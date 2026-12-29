@@ -84,10 +84,17 @@ Pane {
                         playing: member.hovered && member.visible && member.y + member.height >= memberList.contentY && member.y <= memberList.contentY + memberList.height
                     }
                     CordsLabel {
-                        text: member.row.name + (member.available ? " · Available" : "")
+                        text: member.row.name
                         Layout.fillWidth: true
                         wrapMode: Text.NoWrap
                         elide: Text.ElideRight
+                    }
+                    CordsLabel {
+                        visible: member.available
+                        text: "Available"
+                        font.pixelSize: Theme.captionSize
+                        color: Theme.success
+                        Accessible.ignored: true
                     }
                 }
                 Connections {
