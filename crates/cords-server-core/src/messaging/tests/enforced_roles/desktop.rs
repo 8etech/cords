@@ -796,5 +796,44 @@ async fn display_order_and_private_activity() -> Result<()> {
             .available
             .contains(&author)
     );
+    right.clear();
+
+    // Losing the last readable child hides the category from this device.
+    // After access returns, keep the local collapse, never the old consent.
+    let group = owner.layout().unwrap().groups[0].id.clone();
+    owner
+        .organize(change(
+            7,
+            Change::Move {
+                route: public.clone(),
+                group: Some(group.clone()),
+                before: None,
+            },
+        ))
+        .await?;
+    peer.synchronize().await?;
+    peer.collapse(group.clone(), true).await?;
+    peer.share_activity(Some(&public), true).await?;
+    for (revision, hidden) in [(3, true), (4, false)] {
+        owner
+            .change_role_policy(&request(
+                revision,
+                RoleChange::SetChannelOverride {
+                    channel_id: public.clone(),
+                    role_id: cords_protocol::roles::DEFAULT_ROLE.into(),
+                    rule: cords_protocol::roles::Override {
+                        allow: [].into(),
+                        deny: hidden.then_some(Permission::ReadMessages).into_iter().collect(),
+                    },
+                },
+            ))
+            .await?;
+        peer.synchronize().await?;
+        assert_eq!(peer.layout().unwrap().groups.is_empty(), hidden);
+        assert_eq!(peer.collapsed(&group), !hidden);
+        assert!(!peer.shares_typing(&public));
+    }
+    assert!(peer.typing_allowed(&public));
+    assert!(!owner.collapsed(&group));
     Ok(())
 }
