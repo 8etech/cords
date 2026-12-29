@@ -5332,7 +5332,10 @@ mod tests {
             .min_tls_version(reqwest::tls::Version::TLS_1_3)
             .timeout(std::time::Duration::from_secs(8))
             .build()?;
-        let error = anyhow::Error::from(client.get(url).send().await.unwrap_err());
+        let Err(refusal) = client.get(url).send().await else {
+            anyhow::bail!("unexpected response from closed loopback port");
+        };
+        let error = anyhow::Error::from(refusal);
         assert_eq!(
             sync_failure(&error),
             "Connection refused. Check that the server is running."
