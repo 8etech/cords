@@ -1266,6 +1266,8 @@ private slots:
         auto *entryMenu = window.activeFocusItem()->findChild<QObject *>("channelMenu");
         QTest::keyClick(&window, Qt::Key_F10, Qt::ShiftModifier);
         QTRY_VERIFY(entryMenu && entryMenu->property("opened").toBool());
+        QTRY_COMPARE(entryMenu->property("currentIndex").toInt(), 0);
+        QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT) + "/channel-keyboard-menu.png"));
         QTest::keyClick(&window, Qt::Key_Escape);
         QTRY_VERIFY(window.activeFocusItem() && window.activeFocusItem()->objectName() == "channelEntry");
         QTest::keyClick(&window, Qt::Key_Up);

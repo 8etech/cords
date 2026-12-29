@@ -87,9 +87,8 @@ impl Client {
     }
     #[must_use]
     pub fn collapsed(&self, id: &str) -> bool {
-        self.navigation().is_some_and(|n| {
-            n.collapsed.contains(id) && n.layout.groups.iter().any(|g| g.id == id)
-        })
+        self.navigation()
+            .is_some_and(|n| n.collapsed.contains(id) && n.layout.groups.iter().any(|g| g.id == id))
     }
     /// # Errors
     /// Requires an existing group and writable vault.

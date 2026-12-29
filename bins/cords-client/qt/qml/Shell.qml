@@ -19,6 +19,10 @@ Item {
     property string editingScope: ""
     property bool restoringDraft: false
     property int matchingMessages: 0
+    function activityLabel(unread, mentions) {
+        if (!unread) return "";
+        return ", " + unread + " unread" + (mentions ? ", " + mentions + (mentions === 1 ? " mention" : " mentions") : "");
+    }
     function updateMessageMatches() {
         const query = messageSearch.text.toLowerCase();
         if (!query) {
@@ -329,7 +333,7 @@ Item {
                         height: Theme.serverIconSize
                         padding: 0
                         text: (row.name || row.origin.replace("https://", "")).slice(0, 2).toUpperCase()
-                        Accessible.name: (row.name || row.origin) + (row.unread ? ", " + row.unreadCount + " unread, " + row.mentions + " mentions" : "")
+                        Accessible.name: (row.name || row.origin) + shell.activityLabel(row.unreadCount, row.mentions)
                         primary: row.selected
                         contentItem: Item {
                             CordsAvatar {
@@ -380,6 +384,7 @@ Item {
                             anchors.bottom: parent.bottom
                             CordsLabel {
                                 id: serverMentions
+                                Accessible.ignored: true
                                 anchors.centerIn: parent
                                 text: serverButton.row.mentions ? "@" + Math.min(serverButton.row.mentions, 99) : ""
                                 color: Theme.textOnAccent
@@ -619,7 +624,7 @@ Item {
                         text: row.category ? (row.collapsed ? "▸  " : "▾  ") + row.name : (row.unread ? "● " : "") + (row.favorite ? "★ " : "") + "# " + row.name + (row.retired ? " · archive" : "")
                         font.bold: !!row.category || !!row.unread
                         rightPadding: row.unread ? activityBadge.width + 16 : 8
-                        Accessible.name: (row.category ? (row.collapsed ? "Expand " : "Collapse ") : "") + row.name + (row.favorite ? ", favorite" : "") + (row.unread ? ", " + row.unread + " unread, " + row.mentions + " mentions" : "")
+                        Accessible.name: (row.category ? (row.collapsed ? "Expand " : "Collapse ") : "") + row.name + (row.favorite ? ", favorite" : "") + shell.activityLabel(row.unread, row.mentions)
                         CordsLabel {
                             id: activityBadge
                             anchors.right: parent.right
@@ -638,7 +643,16 @@ Item {
                         selected: row.id === shell.route
                         enabled: !shell.desktop.busy
                         help: row.category ? "Show or hide channels on this device" : row.mode === "public" ? "Public: server can read messages" : "End-to-end encrypted"
-                        Keys.onMenuPressed: if (!row.category) channelMenu.popup()
+                        // A persistent tooltip over the previous row hides
+                        // the destination of Up. Keep help in the accessible
+                        // description and anchor keyboard menus at this row.
+                        keyboardTooltip: false
+                        function openKeyboardMenu() {
+                            if (row.category) return;
+                            channelMenu.popup(channelButton, channelButton.width - 8, 0);
+                            channelMenu.currentIndex = 0;
+                        }
+                        Keys.onMenuPressed: openKeyboardMenu()
                         Keys.onPressed: event => {
                             if (!event.modifiers && [Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End].includes(event.key)) {
                                 const step = event.key === Qt.Key_Up || event.key === Qt.Key_End ? -1 : 1;
@@ -648,7 +662,7 @@ Item {
                                 if (!!row.collapsed !== (event.key === Qt.Key_Left)) channelButton.click();
                                 event.accepted = true;
                             } else if (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)) {
-                                if (!row.category) channelMenu.popup();
+                                openKeyboardMenu();
                                 event.accepted = true;
                             }
                         }

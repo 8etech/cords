@@ -8,6 +8,7 @@ Button {
     property bool selected: false
     property bool destructive: false
     property string help: ""
+    property bool keyboardTooltip: true
     property bool busy: false
     property string errorText: ""
     property bool succeeded: false
@@ -41,7 +42,8 @@ Button {
     // dynamically imports the generic Controls module outside deployment scans.
     ToolTip {
         objectName: "buttonHelp"
-        visible: (control.hovered || control.visualFocus) && text.length > 0
+        visible: (control.hovered || (control.keyboardTooltip && control.visualFocus)) && text.length > 0
+        timeout: 4000
         text: control.errorText || control.help
         delay: 500
         palette.toolTipBase: Theme.elevated
