@@ -61,6 +61,35 @@ pub struct JoinIdentity {
     imported_pem: Option<Vec<u8>>,
 }
 
+const DISCOVERY_NETWORK_ERROR: &str = "Could not reach the server over verified HTTPS";
+
+/// Explain socket failures without hiding outer access, verification or recovery errors.
+#[must_use]
+pub fn sync_failure(error: &anyhow::Error) -> String {
+    use std::io::ErrorKind;
+    // Inspect only the outer error. Traversing the whole chain for a
+    // connection failure would also match failed certificate recovery.
+    let direct = error
+        .chain()
+        .next()
+        .and_then(|cause| cause.downcast_ref::<reqwest::Error>())
+        .is_some_and(reqwest::Error::is_connect);
+    if (direct || error.to_string() == DISCOVERY_NETWORK_ERROR)
+        && let Some(cause) = error.root_cause().downcast_ref::<std::io::Error>()
+    {
+        match cause.kind() {
+            ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {
+                return "Server unreachable. Check your network and reconnect.".into();
+            }
+            ErrorKind::ConnectionRefused => {
+                return "Connection refused. Check that the server is running.".into();
+            }
+            _ => {}
+        }
+    }
+    format!("{error:#}")
+}
+
 fn transport_connect_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -1728,7 +1757,7 @@ impl Client {
             .get(origin.join("/.well-known/cords/server")?)
             .send()
             .await
-            .context("Could not reach the server over verified HTTPS")?;
+            .context(DISCOVERY_NETWORK_ERROR)?;
         let peer = response
             .extensions()
             .get::<reqwest::tls::TlsInfo>()
@@ -5276,6 +5305,43 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreachable_discovery_preserves_certificate_and_other_failures() {
+        use std::io::ErrorKind;
+        let discovery = DISCOVERY_NETWORK_ERROR;
+        let error = anyhow::Error::from(std::io::Error::from(ErrorKind::NetworkUnreachable))
+            .context(discovery);
+        assert!(sync_failure(&error).contains("Check your network"));
+        let recovery = error.context("The HTTPS key changed or could not be verified");
+        assert_eq!(sync_failure(&recovery), format!("{recovery:#}"));
+        let certificate = anyhow::anyhow!("invalid peer certificate").context(discovery);
+        assert_eq!(sync_failure(&certificate), format!("{certificate:#}"));
+    }
+
+    #[tokio::test]
+    async fn direct_sync_refusal_omits_url_and_preserves_access_context() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!(
+            "https://{}/api/v1/role-policy/actions",
+            listener.local_addr()?
+        );
+        drop(listener);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
+            .timeout(std::time::Duration::from_secs(8))
+            .build()?;
+        let error = anyhow::Error::from(client.get(url).send().await.unwrap_err());
+        assert_eq!(
+            sync_failure(&error),
+            "Connection refused. Check that the server is running."
+        );
+        let denied = error.context("Channel access denied");
+        assert_eq!(sync_failure(&denied), format!("{denied:#}"));
+        Ok(())
+    }
+
     fn migrations() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite")
     }

@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use cords_client_core::notifications::{self, Approved, Classifier};
 use cords_client_core::{
     accounts::{AccountRegistry, AccountSummary, assess_password},
-    client::{Client, JoinIdentity},
+    client::{Client, JoinIdentity, sync_failure},
     deployment::{
         ConnectionTest, DeploymentSession, HostInventory, HostKeyReview, Method, Options, Plan,
         SshAuthentication, SshEndpoint,
@@ -3922,26 +3922,6 @@ mod navigation_tests {
     }
 }
 
-fn sync_failure(error: &anyhow::Error) -> String {
-    use std::io::ErrorKind;
-    // Only abbreviate a discovery transport failure with a known socket cause.
-    // In particular preserve any outer certificate recovery or trust context.
-    if error.to_string() == "Could not reach the server over verified HTTPS"
-        && let Some(cause) = error.root_cause().downcast_ref::<std::io::Error>()
-    {
-        match cause.kind() {
-            ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {
-                return "Server unreachable. Check your network and reconnect.".into();
-            }
-            ErrorKind::ConnectionRefused => {
-                return "Connection refused. Check that the server is running.".into();
-            }
-            _ => {}
-        }
-    }
-    format!("{error:#}")
-}
-
 fn admission_notice(state: &str) -> &'static str {
     match state {
         "pending" => {
@@ -3987,19 +3967,6 @@ mod transfer_tests {
 #[cfg(test)]
 mod admission_presentation_tests {
     use super::*;
-
-    #[test]
-    fn unreachable_discovery_preserves_certificate_and_other_failures() {
-        use std::io::ErrorKind;
-        let discovery = "Could not reach the server over verified HTTPS";
-        let error = anyhow::Error::from(std::io::Error::from(ErrorKind::NetworkUnreachable))
-            .context(discovery);
-        assert!(sync_failure(&error).contains("Check your network"));
-        let recovery = error.context("The HTTPS key changed or could not be verified");
-        assert_eq!(sync_failure(&recovery), format!("{recovery:#}"));
-        let certificate = anyhow::anyhow!("invalid peer certificate").context(discovery);
-        assert_eq!(sync_failure(&certificate), format!("{certificate:#}"));
-    }
 
     #[test]
     fn background_approval_replaces_the_pending_notice_only() {
