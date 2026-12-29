@@ -336,8 +336,8 @@ Track decisions here before treating optional features as mandatory:
 | v0.3 | Planned | TBD |
 | v0.4 | Planned | TBD |
 | v0.5 | Planned | TBD |
-| v0.6 | Planned | TBD |
-| v0.7 | Planned | TBD |
+| v0.6 | In progress | [Navigation, live activity and remaining acceptance gates](docs/reports/v06-desktop-and-audio.md) |
+| v0.7 | Local audio output only | [Voice dependencies and implementation limits](docs/adr/0023-ephemeral-mls-and-audio-boundaries.md) |
 | v0.8 | Planned | TBD |
 | v0.9 | Planned | TBD |
 | v1.0 | Planned | TBD |
