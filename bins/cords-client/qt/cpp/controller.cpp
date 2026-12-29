@@ -187,6 +187,18 @@ void Controller::apply(const cords::Snapshot &s) {
     m_state.insert("categories", categories);
     m_state.insert("looseChannels", strings(s.loose));
     m_state.insert("categoryRevision", QVariant::fromValue(s.category_revision));
+    QVariantList threads;
+    for (const auto &thread : s.direct_threads) {
+        QVariantList posts;
+        for (const auto &post : thread.posts)
+            posts.append(QVariantMap{{"mine", post.mine}, {"body", qs(post.body)}, {"timestamp", QVariant::fromValue(post.timestamp)}});
+        threads.append(QVariantMap{{"id", qs(thread.id)}, {"peer", qs(thread.peer)}, {"server", qs(thread.server)},
+            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close},
+            {"draft", qs(thread.draft)}, {"posts", posts}});
+    }
+    m_state.insert("supportsDirect", s.supports_direct);
+    m_state.insert("directFocus", qs(s.direct_focus));
+    m_state.insert("directThreads", threads);
     m_state.insert("supportsActivity", s.supports_activity);
     m_state.insert("shareAvailability", s.presence);
     m_state.insert("shareTyping", s.typing);
@@ -538,6 +550,9 @@ void Controller::pollActivity() {
         if (m_state.value("shareTyping").toBool()) next.insert("typing", strings(live.typing));
     }
     if (m_liveActivity != next) { m_liveActivity = next; emit liveActivityChanged(); }
+}
+void Controller::directAction(QString key, QString action, QString text) {
+    submit([&] { m_desktop->direct_action(rs(key), rs(action), rs(text)); });
 }
 void Controller::shareActivity(QString route, bool enabled) {
     submit([&] { m_desktop->share_activity(rs(route), enabled); });

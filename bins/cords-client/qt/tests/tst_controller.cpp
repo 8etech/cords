@@ -908,10 +908,18 @@ private slots:
             session->select(1);
             QVERIFY(session->index() > 0 && session->available());
         }
+        // The detached synthetic sink has no media source.
+        output.setMuted(false);
+        session->silence(true);
+        QVERIFY(output.isMuted() && session->silenced());
+        session->silence(false);
+        QVERIFY(output.isMuted());
+        session->silence(true);
         session->setVolume(24);
         QVERIFY(output.isMuted());
         controller.hideWhileLocking();
         QCOMPARE(session->volume(), 100);
+        QVERIFY(!session->silenced());
         QCOMPARE(session->choices().size(), 1);
         QCOMPARE(session->index(), 0);
         QVERIFY(!session->available());
@@ -1195,6 +1203,78 @@ private slots:
         owner.lockAccount();
         admin.lockAccount();
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && !admin.busy(), 30000);
+    }
+
+    void liveDirectPair() {
+        const auto root = qEnvironmentVariable("CORDS_QT_ADMIN_FIXTURE");
+        if (!qEnvironmentVariableIsSet("CORDS_TEST_DIRECT") || root.isEmpty() || QGuiApplication::platformName() != "offscreen")
+            QSKIP("Requires a fresh disposable activity fixture");
+        QFile file(root + "/ready.json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto ready = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(ready["fixture"].toString(), QString("desktop-admin-v1"));
+        Controller owner(root + "/owner", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state().isEmpty(), 10000);
+        owner.unlockAccount(ready["owner"].toString(), "Local admin desktop fixture 84136!");
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["supportsDirect"].toBool() && owner.state()["connected"].toBool(), 30000);
+        Controller peer(root + "/admin", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+        QTRY_VERIFY_WITH_TIMEOUT(!peer.state().isEmpty(), 10000);
+        peer.unlockAccount(ready["admin"].toString(), "Local admin desktop fixture 84136!");
+        QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && peer.state()["connected"].toBool(), 30000);
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QStringLiteral(CORDS_QML_DIR) + "/Shell.qml"));
+        QQuickWindow window;
+        QScopedPointer<QObject> shell(component.createWithInitialProperties({{"desktop", QVariant::fromValue(&owner)}}));
+        QVERIFY2(shell, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(shell.data());
+        QVERIFY(item);
+        window.resize(1220, 800);
+        item->setParentItem(window.contentItem());
+        item->setSize(window.size());
+        window.show();
+        emit owner.stateChanged();
+        auto *dialog = shell->findChild<QObject *>("directInbox");
+        auto *request = shell->findChild<QQuickItem *>("directRequest");
+        auto *accept = shell->findChild<QQuickItem *>("directAccept");
+        auto *refresh = shell->findChild<QQuickItem *>("refreshDirect");
+        auto *composer = shell->findChild<QQuickItem *>("directComposer");
+        QVERIFY(dialog && request && accept && refresh && composer);
+        QVERIFY(QMetaObject::invokeMethod(dialog, "launch", Q_ARG(QVariant, ready["admin"].toVariant())));
+        QTRY_VERIFY(request->isVisible() && request->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(request, "click"));
+        const auto first = [](const Controller &c) {
+            return c.state().value("directThreads").toList().value(0).toMap();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["phase"] == "Waiting", 30000);
+        const QString id = first(owner)["id"].toString();
+        peer.directAction("", "refresh", "");
+        QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["phase"] == "Incoming", 30000);
+        peer.directAction(id, "read", "");
+        QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && peer.state()["directFocus"] == id, 15000);
+        peer.directAction(id, "accept", "");
+        QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["phase"] == "Joining", 30000);
+        QVERIFY(QMetaObject::invokeMethod(refresh, "click"));
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["phase"] == "Establish", 30000);
+        QVERIFY(accept->isVisible() && accept->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(accept, "click"));
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["phase"] == "Ready", 30000);
+        QVERIFY(composer->isVisible());
+        composer->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(&window, Qt::Key_T);
+        QTest::keyClick(&window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["posts"].toList().size()==1, 30000);
+        peer.directAction("", "refresh", "");
+        QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["unread"].toInt()==1, 30000);
+        QCOMPARE(first(peer)["posts"].toList().value(0).toMap()["body"].toString(), QString("t"));
+        peer.directAction(id, "send", "Confirmed");
+        QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["posts"].toList().size()==2, 30000);
+        QVERIFY(QMetaObject::invokeMethod(refresh, "click"));
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["posts"].toList().size()==2, 30000);
+        QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT) + "/direct-reply.png"));
+        owner.lockAccount();
+        peer.lockAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool() && !peer.state()["unlocked"].toBool(), 15000);
+        QVERIFY(owner.state()["directThreads"].toList().isEmpty());
     }
 
     void liveOrganizationAndSharing() {
@@ -1584,10 +1664,15 @@ private slots:
             QPointer<InlineMedia> wave = active[0]->audioOnly() ? active[0] : active[1];
             image = active[0]->audioOnly() ? active[1] : active[0];
             QVERIFY(wave && wave->audioOnly() && wave->muted() && !wave->playing());
+            owner.speakers()->silence(true);
             QVERIFY(image && image->hasFrame());
             auto *audioButton = wave->parentItem()->findChild<QObject *>("inlinePlayback");
             QVERIFY(audioButton && QMetaObject::invokeMethod(audioButton, "click"));
             QTRY_VERIFY_WITH_TIMEOUT(wave && wave->playing() && wave->duration() > 0, 10000);
+            wave->toggleMute();
+            QVERIFY(wave->muted());
+            owner.speakers()->silence(false);
+            QVERIFY(wave->muted());
             QVERIFY(QMetaObject::invokeMethod(audioButton, "click"));
             QTRY_VERIFY(!wave->playing());
             QPointer<QQuickItem> large;

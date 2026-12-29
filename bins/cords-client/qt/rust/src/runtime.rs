@@ -72,6 +72,10 @@ pub(super) enum Command {
     SearchPage(String, bool),
     OpenHit(String, u32),
     OpenSaved(String, String),
+    DirectRefresh,
+    DirectRequest(String),
+    DirectHide,
+    Direct(String, cords_client_core::client::direct::Operation),
     ShareActivity(String, bool),
     Organize(cords_protocol::organization::Edit),
     Collapse(String, bool),
@@ -362,6 +366,9 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         loose: Vec::new(),
         category_revision: 0,
         can_organize: false,
+        supports_direct: false,
+        direct_focus: String::new(),
+        direct_threads: Vec::new(),
         supports_activity: false,
         presence: false,
         typing: false,
@@ -1865,6 +1872,23 @@ impl Worker {
                     .mark_read(&self.view.account, &self.view.server, &route, &target)
                     .await?;
             }
+            Command::DirectRefresh => client.refresh_direct().await?,
+            Command::DirectHide => self.view.direct_focus.clear(),
+            Command::DirectRequest(account) => {
+                self.view.direct_focus = client.request_direct(&account).await?;
+            }
+            Command::Direct(key, op) => {
+                use cords_client_core::client::direct::Operation;
+                if matches!(op, Operation::Read) {
+                    self.view.direct_focus.clone_from(&key);
+                } else {
+                    ensure!(self.view.direct_focus == key, "Open the conversation first");
+                }
+                if let Operation::Send(ref text) = op {
+                    client.direct(&key, Operation::Draft(text.clone())).await?;
+                }
+                client.direct(&key, op).await?;
+            }
             Command::ShareActivity(route, enabled) => {
                 ensure!(
                     route.is_empty() || route == self.view.route,
@@ -2730,6 +2754,8 @@ impl Worker {
     }
 
     fn reset_server_views(&mut self) {
+        self.view.direct_focus.clear();
+        self.view.direct_threads.clear();
         self.clear_search();
         self.history_scope = (String::new(), String::new(), String::new());
         self.jump_focus = None;
@@ -3484,6 +3510,40 @@ impl Worker {
         }
         self.view.supports_attachments = client.supports_attachments();
         self.view.supports_interactions = client.supports_interactions();
+        self.view.supports_direct = client.supports_direct();
+        self.view.direct_threads = client
+            .conversations()
+            .into_iter()
+            .map(|thread| {
+                let selected = thread.id == self.view.direct_focus;
+                ffi::DirectThread {
+                    id: thread.id.into(),
+                    peer: thread.account.into(),
+                    server: thread.server.into(),
+                    phase: format!("{:?}", thread.phase),
+                    unread: u32::try_from(thread.unread).unwrap_or_default(),
+                    pending_close: thread.pending_close,
+                    draft: if selected {
+                        thread.draft.into()
+                    } else {
+                        String::new()
+                    },
+                    posts: if selected {
+                        thread
+                            .messages
+                            .iter()
+                            .map(|m| ffi::DirectPost {
+                                mine: m.sender_account_id == self.view.account,
+                                body: m.body.clone(),
+                                timestamp: m.client_timestamp,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                }
+            })
+            .collect();
         self.view.supports_activity = client.supports_activity();
         self.view.presence = client.shares_availability();
         self.view.typing_allowed = client.typing_allowed(&self.view.route);

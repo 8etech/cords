@@ -173,6 +173,9 @@ impl ServerIdentity {
         retained_actions: bool,
     ) -> Result<SignedServerMetadataV1, IdentityError> {
         let mut features = server_features();
+        if cfg!(any(test, feature = "direct-pilot")) {
+            features.push(cords_protocol::direct::FEATURE.into());
+        }
         if retained_actions || message_actions {
             features.push(cords_protocol::interactions::REQUIRED_READER.into());
         }

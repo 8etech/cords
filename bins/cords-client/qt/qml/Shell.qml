@@ -490,6 +490,15 @@ Item {
                 anchors.margins: 12
                 spacing: 10
                 CordsButton {
+                    objectName: "directNavigation"
+                    readonly property int unread: (shell.desktop.state.directThreads || []).reduce((sum, row) => sum + row.unread, 0)
+                    Layout.fillWidth: true
+                    visible: !!shell.desktop.state.supportsDirect || !!shell.desktop.state.directThreads?.length
+                    text: "Direct messages" + (unread ? " · " + unread : "")
+                    help: "Open direct conversations and check for requests"
+                    onClicked: inbox.launch("")
+                }
+                CordsButton {
                     id: serverHeader
                     text: (shell.desktop.state.serverProfile || {}).name || (shell.desktop.state.origin ? shell.desktop.state.origin.replace("https://", "") : "Choose a server")
                     quiet: true
@@ -2806,8 +2815,13 @@ Item {
         errorText: shell.desktop.state.error || ""
         onClaimRequested: code => shell.desktop.claimOwnership(code)
     }
+    DirectInbox {
+        id: inbox
+        desktop: shell.desktop
+    }
     AccountCard {
         id: accountCard
+        onDirectRequested: account => inbox.launch(account)
         desktop: shell.desktop
         onRestoreMemberFocus: account => {
             if (shell.wide && shell.showMembers)

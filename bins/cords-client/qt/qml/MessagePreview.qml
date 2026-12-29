@@ -149,8 +149,9 @@ Rectangle {
             }
             CordsButton {
                 text: media.muted ? "Unmute" : "Mute"
-                enabled: (media.playing || media.duration > 0) && (!media.muted || card.desktop.speakers.available)
-                help: media.muted && !card.desktop.speakers.available ? "Choose an available playback device in Audio settings" : ""
+                enabled: (media.playing || media.duration > 0) && (!media.muted || (card.desktop.speakers.available && !card.desktop.speakers.silenced))
+                help: card.desktop.speakers.silenced ? "Playback is muted in Audio settings"
+                    : media.muted && !card.desktop.speakers.available ? "Choose an available playback device in Audio settings" : ""
                 Accessible.name: text + " " + card.fileName
                 onClicked: media.toggleMute()
             }

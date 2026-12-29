@@ -147,6 +147,23 @@ pub mod ffi {
         revision: u64,
         committer_available: bool,
     }
+    #[derive(Clone, PartialEq, Eq)]
+    struct DirectPost {
+        mine: bool,
+        body: String,
+        timestamp: u64,
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    struct DirectThread {
+        id: String,
+        peer: String,
+        server: String,
+        phase: String,
+        unread: u32,
+        pending_close: bool,
+        draft: String,
+        posts: Vec<DirectPost>,
+    }
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct MemberRow {
         id: String,
@@ -430,6 +447,9 @@ pub mod ffi {
         supports_interactions: bool,
         category_revision: u64,
         can_organize: bool,
+        supports_direct: bool,
+        direct_focus: String,
+        direct_threads: Vec<DirectThread>,
         supports_activity: bool,
         presence: bool,
         typing: bool,
@@ -599,6 +619,7 @@ pub mod ffi {
             files: bool,
         ) -> Result<()>;
         fn search_page(self: &Desktop, token: String, more: bool) -> Result<()>;
+        fn direct_action(self: &Desktop, key: String, action: String, text: String) -> Result<()>;
         fn share_activity(self: &Desktop, route: String, enabled: bool) -> Result<()>;
         fn typing_input(self: &Desktop, route: String, active: bool);
         fn activity_view(
@@ -1415,6 +1436,31 @@ impl Desktop {
     }
     /// # Errors
     /// Refuses stale or unavailable worker submissions.
+    pub fn direct_action(&self, key: String, action: String, text: String) -> Result<()> {
+        use cords_client_core::client::direct::Operation;
+        anyhow::ensure!(
+            key.len() <= 128 && text.len() <= 4096,
+            "Direct message exceeds size limit"
+        );
+        let op = match action.as_str() {
+            "refresh" => return self.submit(Command::DirectRefresh),
+            "request" => return self.submit(Command::DirectRequest(key)),
+            "hide" => return self.submit(Command::DirectHide),
+            "read" => Operation::Read,
+            "accept" => Operation::Accept,
+            "establish" => Operation::Establish,
+            "send" => Operation::Send(text),
+            "draft" => Operation::Draft(text),
+            "close" => Operation::Close,
+            "retry" => Operation::Retry,
+            "block" => Operation::Block,
+            "unblock" => Operation::Unblock,
+            _ => anyhow::bail!("Unknown direct action"),
+        };
+        self.submit(Command::Direct(key, op))
+    }
+    /// # Errors
+    /// Refuses stale or unavailable worker submissions.
     pub fn share_activity(&self, route: String, enabled: bool) -> Result<()> {
         self.submit(Command::ShareActivity(route, enabled))
     }
@@ -1964,5 +2010,17 @@ impl Drop for Desktop {
 impl std::fmt::Debug for ffi::SearchHit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SearchHit [private]")
+    }
+}
+
+impl std::fmt::Debug for ffi::DirectThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Direct thread [private]")
+    }
+}
+
+impl std::fmt::Debug for ffi::DirectPost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Direct post [private]")
     }
 }

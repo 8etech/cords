@@ -5,6 +5,9 @@ use cords_client_core::accounts::AccountRegistry;
 use cords_protocol::roles::ADMIN_ROLE;
 use std::path::PathBuf;
 
+#[path = "direct.rs"]
+mod direct;
+
 #[path = "website.rs"]
 mod website;
 

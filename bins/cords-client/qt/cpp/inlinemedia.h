@@ -17,11 +17,14 @@ class SpeakerSession : public QObject {
     Q_PROPERTY(QStringList choices READ choices NOTIFY devicesChanged)
     Q_PROPERTY(int index READ index NOTIFY devicesChanged)
     Q_PROPERTY(int volume READ volume NOTIFY volumeChanged)
+    Q_PROPERTY(bool silenced READ silenced NOTIFY silencedChanged)
     Q_PROPERTY(bool available READ available NOTIFY devicesChanged)
 public:
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void select(int index);
     Q_INVOKABLE void setVolume(int value);
+    Q_INVOKABLE void silence(bool enabled);
+    bool silenced() const { return m_silenced; }
     void reset();
     void attach(QAudioOutput *output);
     QStringList choices() const;
@@ -31,6 +34,7 @@ public:
 signals:
     void devicesChanged();
     void volumeChanged();
+    void silencedChanged();
 private:
     QAudioDevice selectedDevice() const;
     void updateDevice();
@@ -40,6 +44,7 @@ private:
     QAudioDevice m_default;
     QByteArray m_selected;
     int m_volume = 100;
+    bool m_silenced = false;
 };
 
 class MoviePlayback;

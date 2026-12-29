@@ -51,6 +51,19 @@ pub enum Processed {
 }
 
 impl ConversationCrypto {
+    /// Check public Welcome framing for one recipient. Only joining and
+    /// validating the resulting roster establishes who is in the group.
+    /// # Errors
+    /// Rejects a different suite, malformed frame or recipient count.
+    pub fn single_welcome(bytes: &[u8]) -> Result<(), CryptoError> {
+        let message = checked(MlsMessageIn::tls_deserialize_exact(bytes))?;
+        match message.extract() {
+            MlsMessageBodyIn::Welcome(w) if w.ciphersuite() == SUITE && w.secrets().len() == 1 => {
+                Ok(())
+            }
+            _ => Err(CryptoError),
+        }
+    }
     /// Inspect public MLS framing without decrypting or claiming authenticity.
     /// Recipients still authenticate the sender and ciphertext through MLS.
     /// # Errors
@@ -341,6 +354,9 @@ mod tests {
         a.create("channel")?;
         let commit = a.add("channel", &package)?;
         a.merge_pending("channel")?;
+        ConversationCrypto::single_welcome(&commit.welcome)?;
+        assert!(ConversationCrypto::single_welcome(&commit.commit).is_err());
+        assert!(ConversationCrypto::single_welcome(b"plain").is_err());
         b.join("channel", &commit.welcome)?;
         let bytes = a.encrypt("channel", b"hello")?;
         assert_eq!(ConversationCrypto::application_epoch("channel", &bytes)?, 1);

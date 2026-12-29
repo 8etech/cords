@@ -696,7 +696,12 @@ async fn remember<T: Serialize, R: Serialize>(
 }
 
 pub fn router(service: Service) -> Router {
-    Router::new()
+    let routes = Router::new();
+    #[cfg(any(test, feature = "direct-pilot"))]
+    let routes = routes
+        .route("/api/v1/direct", get(direct::index).post(direct::append))
+        .route("/api/v1/direct/{id}", get(direct::read));
+    routes
         .route("/api/v1/join/request", post(join_challenge))
         .route("/api/v1/auth/challenge", post(auth_challenge))
         .route("/api/v1/ownership", get(ownership_state))
@@ -2818,6 +2823,8 @@ async fn socket_notice(
 mod activity;
 mod attachments;
 mod departure;
+#[cfg(any(test, feature = "direct-pilot"))]
+mod direct;
 mod directory;
 mod lifecycle;
 mod organization;

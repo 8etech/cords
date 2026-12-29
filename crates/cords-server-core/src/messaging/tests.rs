@@ -620,6 +620,35 @@ async fn https_fixture_der_with_chunk_fault(
     address: &str,
     interrupt_chunk_ack: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<TestHttps> {
+    traced_fixture(
+        service,
+        certificate,
+        key,
+        address,
+        interrupt_chunk_ack,
+        None,
+        false,
+    )
+    .await
+}
+
+// Count requests without retaining queries, paths, headers or bodies.
+#[derive(Default)]
+struct DirectProbe {
+    requests: std::sync::atomic::AtomicUsize,
+    layout: std::sync::atomic::AtomicUsize,
+    drop_ack: std::sync::atomic::AtomicBool,
+}
+
+async fn traced_fixture(
+    service: &Service,
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+    address: &str,
+    interrupt_chunk_ack: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    probe: Option<Arc<DirectProbe>>,
+    flat: bool,
+) -> Result<TestHttps> {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
         server::conn::auto::Builder,
@@ -638,17 +667,58 @@ async fn https_fixture_der_with_chunk_fault(
     let listener = tokio::net::TcpListener::bind(address).await?;
     let origin = format!("https://localhost:{}", listener.local_addr()?.port());
     let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+    let mut metadata = service.0.identity.signed_metadata_with_capabilities(
+        "TLS acceptance",
+        "moderator_approval",
+        service.0.attachment_blobs.is_some(),
+        true,
+    )?;
+    if flat {
+        use ed25519_dalek::Signer as _;
+        metadata
+            .metadata
+            .features
+            .retain(|f| f != cords_protocol::organization::FEATURE);
+        metadata.signature = encode(
+            service
+                .0
+                .identity
+                .signing_key
+                .sign(&metadata.metadata.signing_bytes()?)
+                .to_bytes(),
+        );
+    }
     let mut app = crate::router(
-        crate::AppState::new(service.0.identity.signed_metadata_with_capabilities(
-            "TLS acceptance",
-            "moderator_approval",
-            service.0.attachment_blobs.is_some(),
-            true,
-        )?)
-        .with_identity(service.0.identity.clone())
-        .with_store(service.0.store.clone()),
+        crate::AppState::new(metadata)
+            .with_identity(service.0.identity.clone())
+            .with_store(service.0.store.clone()),
     )
     .merge(router(service.clone()));
+    if let Some(probe) = probe {
+        app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let probe = probe.clone();
+                async move {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    probe.requests.fetch_add(1, SeqCst);
+                    if req.uri().path() == "/api/v1/layout" {
+                        probe.layout.fetch_add(1, SeqCst);
+                    }
+                    let submit = req.method() == axum::http::Method::POST
+                        && req.uri().path() == "/api/v1/direct";
+                    let response = next.run(req).await;
+                    if submit
+                        && response.status().is_success()
+                        && probe.drop_ack.swap(false, SeqCst)
+                    {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        response
+                    }
+                }
+            },
+        ));
+    }
     if let Some(interrupt_chunk_ack) = interrupt_chunk_ack {
         app = app.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {

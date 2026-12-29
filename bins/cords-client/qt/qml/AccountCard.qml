@@ -77,6 +77,7 @@ Popup {
         return result.sort((a, b) => (b.priority || 0) - (a.priority || 0) || a.id.localeCompare(b.id));
     }
     signal fullProfileRequested(string account)
+    signal directRequested(string account)
     objectName: "accountCard"
     parent: Overlay.overlay
     width: Math.min(336, parent ? parent.width - 24 : 336)
@@ -292,6 +293,17 @@ Popup {
                 visible: !!text
                 color: Theme.warning
                 Layout.fillWidth: true
+            }
+            CordsButton {
+                objectName: "directFromCard"
+                visible: !!card.desktop.state.supportsDirect && card.loaded && card.account !== card.desktop.state.account
+                text: "Direct message…"
+                Layout.fillWidth: true
+                onClicked: {
+                    const peer = card.account;
+                    card.close();
+                    card.directRequested(peer);
+                }
             }
             CordsButton {
                 objectName: "accountCardDetails"

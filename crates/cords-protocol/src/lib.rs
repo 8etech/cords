@@ -1,6 +1,7 @@
 //! Public Cords protocol v1 types and deterministic encodings.
 
 pub mod attachments;
+pub mod direct;
 pub mod directory;
 pub mod interactions;
 pub mod messaging;

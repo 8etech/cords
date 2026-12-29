@@ -1,6 +1,7 @@
 //! Native client orchestration shared by the CLI and desktop frontends.
 pub mod activity;
 mod attachment_transfer;
+pub mod direct;
 pub use attachment_transfer::PreparedAttachmentDownload;
 mod composer_drafts;
 pub mod interactions;
@@ -100,6 +101,8 @@ fn transport_connect_error(error: &anyhow::Error) -> bool {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Durable {
+    #[serde(default)]
+    direct: direct::Mailbox,
     #[serde(default)]
     navigation: BTreeMap<String, organization::Navigation>,
     #[serde(default)]
@@ -672,6 +675,14 @@ impl Client {
             let plain =
                 protection::open(&key, format!("{installation}/state/v1").as_bytes(), &bytes)?;
             let durable: Durable = serde_json::from_slice(&plain)?;
+            let requires_direct: bool =
+                sqlx::query_scalar("SELECT direct_reader FROM client_state WHERE singleton=1")
+                    .fetch_one(store.pool())
+                    .await?;
+            ensure!(
+                !requires_direct || !durable.direct.threads.is_empty(),
+                "Direct-message state missing. Restore the matching vault before continuing."
+            );
             let identity =
                 Identity::import_secret(&Zeroizing::new(decode(&durable.identity)?), now()?)?;
             let crypto = ConversationCrypto::restore(&Zeroizing::new(decode(&durable.crypto)?))?;
@@ -1239,6 +1250,13 @@ impl Client {
         )?;
         let mut tx = self.store.pool().begin().await?;
         sqlx::query("INSERT INTO client_state(singleton,sealed) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET sealed=excluded.sealed").bind(sealed).execute(&mut *tx).await?;
+        if !self.durable.direct.threads.is_empty() {
+            sqlx::query(
+                "UPDATE client_state SET direct_reader=1 WHERE singleton=1 AND direct_reader=0",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
         for (route, sequence, message) in messages {
             let context = format!(
                 "{}/cache/{}/{route}/{}/v2",

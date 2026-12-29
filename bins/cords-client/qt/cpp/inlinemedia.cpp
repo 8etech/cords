@@ -62,6 +62,13 @@ void SpeakerSession::setVolume(int value) {
     if (m_output) m_output->setVolume(value / 100.0f);
     emit volumeChanged();
 }
+void SpeakerSession::silence(bool enabled) {
+    if (enabled && m_output) m_output->setMuted(true);
+    if (enabled == m_silenced) return;
+    // Releasing the session mute never resumes audible media on its own.
+    m_silenced = enabled;
+    emit silencedChanged();
+}
 void SpeakerSession::attach(QAudioOutput *output) {
     if (m_output) m_output->setMuted(true);
     output->setMuted(true);
@@ -76,6 +83,7 @@ void SpeakerSession::reset() {
     m_default = {};
     m_choices.clear();
     m_selected.clear();
+    silence(false);
     setVolume(100);
     emit devicesChanged();
 }
@@ -156,7 +164,7 @@ void InlineMedia::present(QImage image, rust::Vec<uint8_t> bytes, QString title,
     emit changed();
 }
 void InlineMedia::toggleMute() {
-    if (m_playback && (!muted() || !m_speakers || m_speakers->available()))
+    if (m_playback && (!muted() || !m_speakers || (m_speakers->available() && !m_speakers->silenced())))
         m_playback->audio.setMuted(!muted());
     emit changed();
 }

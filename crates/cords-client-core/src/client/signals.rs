@@ -138,7 +138,7 @@ impl Link {
 impl Client {
     #[must_use]
     pub fn supports_activity(&self) -> bool {
-        self.feature(FEATURE) && self.role_policy_enforced()
+        self.feature(FEATURE) && self.role_policy_enforced() && !self.direct_privacy_hold()
     }
     #[must_use]
     pub fn shares_availability(&self) -> bool {

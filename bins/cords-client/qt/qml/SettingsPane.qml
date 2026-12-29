@@ -259,6 +259,13 @@ Item {
                                 : "Audio output unavailable. Connect a speaker or headphones and choose an output."
                             color: page.desktop.speakers.available ? Theme.secondary : Theme.warning
                         }
+                        CordsCheck {
+                            objectName: "mutePlayback"
+                            Layout.fillWidth: true
+                            text: "Mute Cords playback until I turn this off or lock"
+                            checked: page.desktop.speakers.silenced
+                            onToggled: page.desktop.speakers.silence(checked)
+                        }
                         CordsLabel {
                             text: "Playback volume · " + page.desktop.speakers.volume + "%"
                             Layout.fillWidth: true

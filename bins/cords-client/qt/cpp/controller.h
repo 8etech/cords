@@ -32,6 +32,7 @@ public:
     Controller(QString statePath, QString migrations, QString ca, QObject *parent = nullptr);
     QVariantMap state() const { return m_state; }
     QVariantMap liveActivity() const { return m_liveActivity; }
+    Q_INVOKABLE void directAction(QString key, QString action, QString text);
     Q_INVOKABLE void shareActivity(QString route, bool enabled);
     Q_INVOKABLE void typingInput(QString route, bool active);
     bool busy() const { return m_busy; }
