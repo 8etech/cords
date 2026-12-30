@@ -47,6 +47,38 @@ private:
     bool m_silenced = false;
 };
 
+// A selection is not permission to capture. Only a native audio producer
+// can start a stream, and stale buffers from a previous selection are refused.
+class InputSession : public QObject {
+    Q_OBJECT
+    QML_ANONYMOUS
+    Q_PROPERTY(QStringList choices READ choices NOTIFY changed)
+    Q_PROPERTY(int index READ index NOTIFY changed)
+    Q_PROPERTY(int gain READ gain NOTIFY changed)
+public:
+    Q_INVOKABLE void discover();
+    Q_INVOKABLE void select(int index);
+    Q_INVOKABLE void setGain(int value);
+    QStringList choices() const;
+    int index() const;
+    int gain() const { return m_gain; }
+    void reset();
+    quint64 begin(const QByteArray &device);
+    void stop();
+    bool process(quint64 stream, QList<qint16> &mono) const;
+signals:
+    void changed();
+private:
+    friend class ControllerTest;
+    void replace(const QList<QPair<QByteArray, QString>> &devices);
+    std::unique_ptr<QMediaDevices> m_devices;
+    QList<QPair<QByteArray, QString>> m_inputs;
+    QByteArray m_selected;
+    quint64 m_generation = 0;
+    bool m_active = false;
+    int m_gain = 100;
+};
+
 class MoviePlayback;
 class InlineMedia : public QQuickPaintedItem {
     Q_OBJECT

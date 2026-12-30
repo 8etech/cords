@@ -4,6 +4,10 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and authenticated TLS"]
 async fn direct_pair_tls() -> Result<()> {
+    Box::pin(run_pair_tls()).await
+}
+
+async fn run_pair_tls() -> Result<()> {
     use cords_client_core::client::direct::{Operation, Phase};
     let (service, directory, code) = fixture_with_state(false).await?;
     activate_candidate(&service).await?;
@@ -171,6 +175,55 @@ async fn direct_pair_tls() -> Result<()> {
     assert!(owner.layout().is_some());
     owner.refresh_direct().await?;
     assert_eq!(owner.conversations()[0].id, key);
+    owner.select_server(&away).await?;
+    peer.select_server(&away).await?;
+    owner.direct(&key, Operation::Draft("saved".into())).await?;
+    second_probe.drop_ack.store(true, SeqCst);
+    assert!(owner.direct(&key, Operation::Move).await.is_err());
+    owner.shutdown().await;
+    let mut owner = owner_registry.unlock(&sender, password).await?;
+    assert_eq!(owner.conversations()[0].phase, Phase::Pending);
+    owner.direct(&key, Operation::Retry).await?;
+    assert_eq!(owner.conversations()[0].phase, Phase::Moving);
+    assert!(
+        owner
+            .direct(&key, Operation::Send("early".into()))
+            .await
+            .is_err()
+    );
+    // A replacement cannot force a move by returning a competing route.
+    assert!(peer.refresh_direct().await.is_err());
+    assert_eq!(peer.conversations()[0].server, home);
+    peer.direct(&key, Operation::Move).await?;
+    owner.refresh_direct().await?;
+    assert_eq!(owner.conversations()[0].draft, "saved");
+    assert_eq!(owner.conversations()[0].phase, Phase::Ready);
+    assert_eq!(peer.conversations()[0].phase, Phase::Ready);
+    owner.direct(&key, Operation::Send("saved".into())).await?;
+    peer.refresh_direct().await?;
+    peer.refresh_direct().await?;
+    assert_eq!(peer.conversations()[0].messages.len(), 4);
+    assert_eq!(peer.conversations()[0].messages[3].body, "saved");
+    peer.direct(&key, Operation::Read).await?;
+    let records: String = sqlx::query_scalar("SELECT frames FROM direct_pairs WHERE id=$1")
+        .bind(&key)
+        .fetch_one(other.0.store.pool())
+        .await?;
+    assert!(!records.contains(secret) && !records.contains(&home));
+    assert_eq!(
+        serde_json::from_str::<Vec<cords_protocol::direct::Record>>(&records)?.len(),
+        3
+    );
+    owner.select_server(&home).await?;
+    owner.refresh_direct().await?;
+    assert!(owner.direct(&key, Operation::Move).await.is_err());
+    assert!(
+        owner
+            .direct(&key, Operation::Send("stale".into()))
+            .await
+            .is_err()
+    );
+    owner.select_server(&away).await?;
     peer.direct(&key, Operation::Block).await?;
     peer.shutdown().await;
     let mut peer = peer_registry.unlock(&target, password).await?;
@@ -186,10 +239,11 @@ async fn direct_pair_tls() -> Result<()> {
     assert_eq!(owner.conversations()[0].phase, Phase::Closed);
     peer.direct(&key, Operation::Unblock).await?;
     assert_eq!(peer.conversations()[0].phase, Phase::Closed);
-    assert_eq!(peer.conversations()[0].messages.len(), 3);
+    assert_eq!(peer.conversations()[0].messages.len(), 4);
     assert_eq!(peer.conversations()[0].unread, 0);
     assert!(peer.request_direct(&sender).await.is_err());
     peer.shutdown().await;
+    owner.select_server(&home).await?;
     owner.shutdown().await;
 
     // Real desktop worker and two authenticated origins. Muting affects alerts
@@ -339,5 +393,460 @@ async fn direct_pair_device_exclusion() -> Result<()> {
     assert!(get(headers(&owner)?).await.is_err());
     assert!(get(headers(&member)?).await.is_err());
     assert!(send(headers(&owner)?, packet).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and authenticated TLS"]
+async fn direct_crossed_requests_and_live_delivery() -> Result<()> {
+    use cords_client_core::client::direct::{Operation, Phase};
+    let (service, directory, code) = fixture_with_state(false).await?;
+    activate_candidate(&service).await?;
+    assert!(service.0.store.require_action_readers(true).await?);
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let probe = Arc::new(DirectProbe::default());
+    let tls = traced_fixture(
+        &service,
+        certificate.cert.der().to_vec(),
+        certificate.signing_key.serialize_der(),
+        "127.0.0.1:0",
+        None,
+        Some(probe.clone()),
+        false,
+    )
+    .await?;
+    let ca = directory.path().join("ca.pem");
+    std::fs::write(&ca, certificate.cert.pem())?;
+    let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+    let owner_registry =
+        AccountRegistry::open(&directory.path().join("a"), &migrations, Some(&ca)).await?;
+    let peer_registry =
+        AccountRegistry::open(&directory.path().join("b"), &migrations, Some(&ca)).await?;
+    let password = "Synthetic message events only 8744!";
+    let mut owner = owner_registry.create("Author", password, false).await?;
+    let mut peer = peer_registry.create("Reader", password, false).await?;
+    owner.trust(&tls.origin).await?;
+    owner.claim_ownership(&code).await?;
+    peer.trust(&tls.origin).await?;
+    peer.authenticate().await?;
+
+    use cords_client_core::client::Notification;
+    let mut outside =
+        AccountRegistry::open(&directory.path().join("outside"), &migrations, Some(&ca))
+            .await?
+            .create("Outside", password, false)
+            .await?;
+    outside.trust(&tls.origin).await?;
+    outside.authenticate().await?;
+    owner.synchronize().await?;
+    peer.synchronize().await?;
+    outside.synchronize().await?;
+    anyhow::ensure!(
+        owner.supports_direct() && peer.supports_direct(),
+        "Missing direct capabilities"
+    );
+    let server = owner.status().server_id;
+    let sender = owner.status().account_id;
+    let target = peer.status().account_id;
+    let (a, b) = tokio::join!(owner.request_direct(&target), peer.request_direct(&sender));
+    let key = a?;
+    assert_eq!(key, b?);
+    let (from, to) = if owner.conversations()[0].phase == Phase::Waiting {
+        (&mut owner, &mut peer)
+    } else {
+        (&mut peer, &mut owner)
+    };
+    assert_eq!(to.conversations()[0].phase, Phase::Incoming);
+    assert!(
+        from.direct(&key, Operation::Send("early".into()))
+            .await
+            .is_err()
+    );
+    let (guard, mut unrelated) = outside.notifications().await?;
+    let (a, mut left) = from.notifications().await?;
+    let (b, mut right) = to.notifications().await?;
+    to.direct(&key, Operation::Accept).await?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), left.recv()).await?,
+        Some(Notification::Advanced)
+    ));
+    from.synchronize_server(&server).await?;
+    assert_eq!(from.conversations()[0].phase, Phase::Establish);
+    from.direct(&key, Operation::Establish).await?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), right.recv()).await?,
+        Some(Notification::Advanced)
+    ));
+    to.synchronize_server(&server).await?;
+    assert_eq!(to.conversations()[0].phase, Phase::Ready);
+    to.direct(&key, Operation::Send("live".into())).await?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), left.recv()).await?,
+        Some(Notification::Advanced)
+    ));
+    from.synchronize_server(&server).await?;
+    from.synchronize_server(&server).await?;
+    assert_eq!(from.conversations()[0].unread, 1);
+    assert_eq!(from.conversations()[0].messages[0].body, "live");
+    use cords_protocol::interactions::Action as Event;
+    from.direct(&key, Operation::Draft("untouched composer".into()))
+        .await?;
+    to.direct(&key, Operation::Draft("other draft".into()))
+        .await?;
+    let target = from.conversations()[0].messages[0].message_id.clone();
+    assert!(
+        from.direct(
+            &key,
+            Operation::Interact(Event::Edit {
+                target: target.clone(),
+                text: "wrong".into()
+            })
+        )
+        .await
+        .is_err()
+    );
+    from.direct(
+        &key,
+        Operation::Interact(Event::Post {
+            text: "reply".into(),
+            reply: Some(target.clone()),
+            mention: None,
+        }),
+    )
+    .await?;
+    from.direct(
+        &key,
+        Operation::Interact(Event::Reaction {
+            target: target.clone(),
+            emoji: "👍".into(),
+            active: true,
+        }),
+    )
+    .await?;
+    to.direct(
+        &key,
+        Operation::Interact(Event::Edit {
+            target,
+            text: "edited".into(),
+        }),
+    )
+    .await?;
+    from.refresh_direct().await?;
+    let rows = from.conversations()[0].posts(&from.status().account_id);
+    assert_eq!(from.conversations()[0].draft, "untouched composer");
+    assert_eq!(to.conversations()[0].draft, "other draft");
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].edited);
+    assert_eq!(rows[0].message.body, "edited");
+    assert_eq!(rows[0].reactions, vec![("👍".to_string(), 1, true)]);
+    assert_eq!(rows[1].reply, "edited");
+    assert_eq!(from.conversations()[0].unread, 1);
+    while right.try_recv().is_ok() {}
+    from.direct(&key, Operation::Block).await?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), right.recv()).await?,
+        Some(Notification::Advanced)
+    ));
+    to.synchronize_server(&server).await?;
+    assert_eq!(to.conversations()[0].phase, Phase::Closed);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), unrelated.recv())
+            .await
+            .is_err()
+    );
+    a.abort();
+    b.abort();
+    guard.abort();
+    Ok(())
+}
+
+// Real account and device signatures, courier admission and OpenMLS. Commits
+// below are delivered by the test, without enabling a sibling HTTP endpoint.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn direct_device_epochs() -> Result<()> {
+    use cords_client_core::client::direct::roster::Roster;
+    use cords_crypto::conversation::Processed;
+    use cords_protocol::{
+        direct::{Endpoint, Scope},
+        messaging::DeviceRevocation,
+    };
+    fn sibling(
+        parent: &Identity,
+        generation: u64,
+        previous: String,
+    ) -> Result<(Contact, ConversationCrypto, ed25519_dalek::SigningKey)> {
+        let key = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let mut cert = parent.authorization.value.clone();
+        cert.device_id = id();
+        cert.generation = generation;
+        cert.previous_record_hash = Some(previous);
+        cert.device_public_key = encode(key.verifying_key().to_bytes());
+        let crypto = ConversationCrypto::new(cert.device_id.clone())?;
+        let authorization = parent.sign_root(cert)?;
+        let mls_binding = cords_identity::sign(
+            &key,
+            cords_protocol::messaging::MlsBinding {
+                version: 1,
+                account_id: authorization.value.account_id.clone(),
+                device_id: authorization.value.device_id.clone(),
+                authorization_hash: hash(canonical(&authorization)?),
+                mls_public_key: encode(crypto.public_key()),
+            },
+        )?;
+        Ok((
+            Contact {
+                authorization,
+                mls_binding,
+                user_card: None,
+            },
+            crypto,
+            key,
+        ))
+    }
+    let (s, _dir, code) = fixture_with_state(false).await?;
+    activate_candidate(&s).await?;
+    let alice = Identity::generate(now()?)?;
+    let bob = Identity::generate(now()?)?;
+    let a = ConversationCrypto::new(alice.authorization.value.device_id.clone())?;
+    let b = ConversationCrypto::new(bob.authorization.value.device_id.clone())?;
+    let ca = alice.contact(&a.public_key())?;
+    let cb = bob.contact(&b.public_key())?;
+    let _owner = claim_ownership(
+        State(s.clone()),
+        Json(ownership_request(&s, &alice, ca.clone(), &code).await?),
+    )
+    .await?;
+    let _peer = join(&s, &bob, cb.clone()).await?;
+    let scope = Scope {
+        id: id(),
+        server: s.0.identity.server_id(),
+        first: Endpoint::from_contact(&ca)?,
+        second: Endpoint::from_contact(&cb)?,
+    };
+    let group = scope.group();
+    let g = &group;
+    let roster = Roster::pair(&scope, &[ca, cb], now()?)?;
+    a.create(g)?;
+    let initial = a.add(g, &b.key_package()?)?;
+    b.join(g, &initial.welcome)?;
+    a.merge_pending(g)?;
+    roster.verify(&a, now()?)?;
+    let early = a.encrypt(g, b"before siblings")?;
+    let _ = b.process(g, &early)?;
+
+    let (left, l, lk) = sibling(&alice, 2, hash(canonical(&alice.authorization)?))?;
+    let (right, r, rk) = sibling(&bob, 2, hash(canonical(&bob.authorization)?))?;
+    let (ls, rs) = tokio::join!(
+        sibling_session(&s, &left, &lk),
+        sibling_session(&s, &right, &rk)
+    );
+    // Session validation is deliberately permit-limited. Retry only the
+    // definitive busy response with a new challenge once the winner finished.
+    let _left = match ls {
+        Err(e)
+            if e.downcast_ref::<ApiError>()
+                .is_some_and(|e| e.1 == "CORDS_PROFILE_BUSY") =>
+        {
+            sibling_session(&s, &left, &lk).await?
+        }
+        result => result?,
+    };
+    let right_session = match rs {
+        Err(e)
+            if e.downcast_ref::<ApiError>()
+                .is_some_and(|e| e.1 == "CORDS_PROFILE_BUSY") =>
+        {
+            sibling_session(&s, &right, &rk).await?
+        }
+        result => result?,
+    };
+    let lp = l.key_package()?;
+    let rp = r.key_package()?;
+    assert!(roster.adding(&left, &rp, now()?).is_err());
+    let mut substituted = left.clone();
+    substituted.authorization.value.generation += 1;
+    assert!(roster.adding(&substituted, &lp, now()?).is_err());
+    let first = roster.adding(&left, &lp, now()?)?;
+    let competing = roster.adding(&right, &rp, now()?)?;
+    let add = a.add(g, &lp)?;
+    let stale = b.add(g, &rp)?;
+    // Model a definitive loss of the simultaneous reservation. Retry with
+    // a fresh package after accepting the other sibling's commit.
+    b.discard_rejected_commit(g)?;
+    a.merge_pending(g)?;
+    assert!(matches!(b.process(g, &add.commit)?, Processed::Commit));
+    assert!(competing.verify(&b, now()?).is_err());
+    assert!(a.process(g, &stale.commit).is_err());
+    l.join(g, &add.welcome)?;
+    assert!(l.process(g, &early).is_err());
+    first.verify(&l, now()?)?;
+    let offline = l.snapshot()?;
+    drop(l);
+    let rp = r.key_package()?;
+    let both = first.adding(&right, &rp, now()?)?;
+    let add = b.add(g, &rp)?;
+    b.merge_pending(g)?;
+    a.process(g, &add.commit)?;
+    r.join(g, &add.welcome)?;
+    let l = ConversationCrypto::restore(&offline)?;
+    l.process(g, &add.commit)?;
+    for c in [&a, &b, &l, &r] {
+        both.verify(c, now()?)?;
+    }
+    let left_post = l.encrypt(g, b"from left")?;
+    let right_post = r.encrypt(g, b"from right")?;
+    for c in [&a, &b] {
+        assert!(
+            matches!(c.process(g,&right_post)?,Processed::Application{device_id,plaintext}
+            if device_id==right.authorization.value.device_id && plaintext.as_slice()==b"from right")
+        );
+        assert!(
+            matches!(c.process(g,&left_post)?,Processed::Application{device_id,plaintext}
+            if device_id==left.authorization.value.device_id && plaintext.as_slice()==b"from left")
+        );
+    }
+    l.process(g, &right_post)?;
+    r.process(g, &left_post)?;
+    let revoked = bob.sign_root(DeviceRevocation {
+        version: 1,
+        account_id: right.authorization.value.account_id.clone(),
+        revoked_device_id: right.authorization.value.device_id.clone(),
+        generation: 3,
+        issued_at: now()?,
+        previous_state_hash: hash(canonical(&right.authorization)?),
+    })?;
+    assert!(
+        both.removing(&alice.sign_root(revoked.value.clone())?, now()?)
+            .is_err()
+    );
+    let excluded = both.removing(&revoked, now()?)?;
+    let _ = lifecycle::revoke(
+        State(s.clone()),
+        Json(cords_protocol::messaging::RevocationRequest {
+            record: revoked.clone(),
+            idempotency_key: id(),
+        }),
+    )
+    .await?;
+    assert!(
+        s.authenticate_token(&right_session.token, "channel.read")
+            .await
+            .is_err()
+    );
+    let remove = b.remove(g, &right.authorization.value.device_id)?;
+    b.merge_pending(g)?;
+    a.process(g, &remove)?;
+    l.process(g, &remove)?;
+    for c in [&a, &b, &l] {
+        excluded.verify(c, now()?)?;
+    }
+    assert!(excluded.adding(&right, &rp, now()?).is_err());
+    let after = b.encrypt(g, b"after removal")?;
+    assert!(r.process(g, &after).is_err());
+    a.process(g, &after)?;
+    l.process(g, &after)?;
+    let (fresh, f, fk) = sibling(&bob, 4, hash(canonical(&revoked)?))?;
+    let _fresh = sibling_session(&s, &fresh, &fk).await?;
+    let fp = f.key_package()?;
+    let final_roster = excluded.adding(&fresh, &fp, now()?)?;
+    let last = b.add(g, &fp)?;
+    b.merge_pending(g)?;
+    a.process(g, &last.commit)?;
+    l.process(g, &last.commit)?;
+    f.join(g, &last.welcome)?;
+    assert!(f.process(g, &after).is_err());
+    for c in [&a, &b, &l, &f] {
+        final_roster.verify(c, now()?)?;
+    }
+    let future = a.encrypt(g, b"future")?;
+    assert!(r.process(g, &future).is_err());
+    assert!(
+        matches!(f.process(g,&future)?,Processed::Application{plaintext,..} if plaintext.as_slice()==b"future")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn direct_request_budget_and_revocation() -> Result<()> {
+    use crate::messaging::direct::{append, heads, read};
+    use cords_protocol::direct::{Action, Endpoint, Frame, Scope};
+    let (s, _dir, code) = fixture_with_state(false).await?;
+    activate_candidate(&s).await?;
+    let (owner_id, owner_contact) = identity()?;
+    let owner = claim_ownership(
+        State(s.clone()),
+        Json(ownership_request(&s, &owner_id, owner_contact.clone(), &code).await?),
+    )
+    .await?
+    .0;
+    let mut members = Vec::new();
+    for _ in 0..5 {
+        let (user, contact) = identity()?;
+        let member = join(&s, &user, contact.clone()).await?;
+        let scope = Scope {
+            id: id(),
+            server: s.0.identity.server_id(),
+            first: Endpoint::from_contact(&contact)?,
+            second: Endpoint::from_contact(&owner_contact)?,
+        };
+        let request = user.sign_device(Frame {
+            sender: scope.first.device.clone(),
+            scope,
+            previous: String::new(),
+            action: Action::Request,
+        })?;
+        members.push((user, member, request));
+    }
+    let submit = |h, r| append(State(s.clone()), h, Json(r));
+    for (_, member, r) in &members[..4] {
+        let _ = submit(headers(member)?, r.clone()).await?;
+    }
+    let (_, fifth, request) = &members[4];
+    assert!(submit(headers(fifth)?, request.clone()).await.is_err());
+    assert_eq!(heads(State(s.clone()), headers(&owner)?).await?.0.len(), 4);
+    // Decline is always possible and frees one unanswered-request slot.
+    let first = &members[0].2;
+    let decline = owner_id.sign_device(Frame {
+        scope: first.value.scope.clone(),
+        sender: first.value.scope.second.device.clone(),
+        previous: hash(canonical(first)?),
+        action: Action::Close,
+    })?;
+    let _ = submit(headers(&owner)?, decline).await?;
+    let _ = submit(headers(fifth)?, request.clone()).await?;
+    let id5 = request.value.scope.id.clone();
+    let _ = lifecycle::revoke(
+        State(s.clone()),
+        Json(cords_protocol::messaging::RevocationRequest {
+            record: members[4].0.revoke(now()?)?,
+            idempotency_key: id(),
+        }),
+    )
+    .await?;
+    assert!(submit(headers(fifth)?, request.clone()).await.is_err());
+    assert!(
+        read(State(s.clone()), headers(&owner)?, axum::extract::Path(id5))
+            .await
+            .is_err()
+    );
+    remove_default_permission(&s, &owner, Permission::ViewServer).await?;
+    assert!(
+        heads(State(s.clone()), headers(&members[1].1)?)
+            .await
+            .is_err()
+    );
+    assert!(
+        heads(State(s.clone()), headers(&owner)?)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert!(
+        submit(headers(&members[1].1)?, members[1].2.clone())
+            .await
+            .is_err()
+    );
     Ok(())
 }

@@ -5,6 +5,9 @@ use crate::messaging::{
 };
 use serde::{Deserialize, Serialize};
 pub const FEATURE: &str = "dm-pair-pilot-v1";
+pub const ACTIONS: &str = "dm-pair-actions-v1";
+pub const CUTOVER: &str = "dm-pair-cutover-v1";
+pub const HEADS: &str = "dm-pair-heads-v1";
 pub const ROUTES: usize = 16;
 pub const MESSAGES: usize = 64;
 pub const TEXT: usize = 4096;
@@ -74,6 +77,8 @@ impl Scope {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Request,
+    RequestActions,
+    Cutover(String),
     Accept(String),
     Welcome(String),
     Message(Box<EventUpload>),
@@ -119,17 +124,23 @@ pub fn predecessor(
         return Err(InvalidObject);
     }
     let first = sender == scope.first.device;
-    let prior=match action{
-        Action::Request if first && frames.is_empty()=>return Ok(String::new()),
-        Action::Accept(data) if !first && frames.len()==1 && bounded(data)=>frames.last(),
-        Action::Welcome(data) if first && frames.len()==2 && bounded(data)=>frames.last(),
-        Action::Close=>frames.first(),
-        Action::Message(e) if (3..MESSAGES+3).contains(&frames.len()) && e.protocol_version==1 &&
+    let moving = frames
+        .first()
+        .is_some_and(|r| matches!(r.value.action, Action::Cutover(_)));
+    let start = if moving { 2 } else { 3 };
+    let prior = match action {
+        Action::Request | Action::RequestActions if first && frames.is_empty() => return Ok(String::new()),
+        Action::Cutover(data) if bounded(data) && (frames.is_empty()
+            || (moving && frames.len()==1 && frames[0].value.sender!=sender)) => return Ok(String::new()),
+        Action::Accept(data) if !moving && !first && frames.len()==1 && bounded(data) => frames.last(),
+        Action::Welcome(data) if !moving && first && frames.len()==2 && bounded(data) => frames.last(),
+        Action::Close => frames.first(),
+        Action::Message(e) if (start..MESSAGES+start).contains(&frames.len()) && e.protocol_version==1 &&
             e.route_kind=="dm" && e.route_id==scope.id && e.sender_device_id==sender &&
             e.content_encoding=="mls.application" && e.public_message.is_none() && e.attachment_references.is_empty() &&
             uuid(&e.event_id) && uuid(&e.idempotency_key) && bounded(&e.ciphertext) &&
             !frames.iter().any(|r|matches!(&r.value.action,Action::Message(old) if old.event_id==e.event_id || old.idempotency_key==e.idempotency_key)) =>
-            frames[3..].iter().rev().find(|r|r.value.sender==sender).or_else(||frames.get(2)),
+            frames[start..].iter().rev().find(|r|r.value.sender==sender).or_else(||frames.get(start-1)),
         _=>None
     };
     Ok(hash(canonical(prior.ok_or(InvalidObject)?)?))
@@ -162,6 +173,46 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_action_request_vector() -> Result<(), Box<dyn std::error::Error>> {
+        let j: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-vectors/direct-actions-v1.json"))?;
+        let mut r: Record = serde_json::from_value(j["frame"].clone())?;
+        let key = j["public"].as_str().ok_or(InvalidObject)?;
+        assert_eq!(
+            hex::encode(crate::messaging::signing_bytes(&r.value)?),
+            j["hex"]
+        );
+        r.verify(key)?;
+        r.value.action = Action::Request;
+        assert!(r.verify(key).is_err());
+        Ok(())
+    }
+    #[test]
+    fn independent_cutover_vector() -> Result<(), Box<dyn std::error::Error>> {
+        let j: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-vectors/direct-cutover-v1.json"))?;
+        let r: Record = serde_json::from_value(j["frame"].clone())?;
+        r.verify(j["public"].as_str().ok_or(InvalidObject)?)?;
+        assert_eq!(
+            hex::encode(crate::messaging::signing_bytes(&r.value)?),
+            j["hex"]
+        );
+        let f = &r.value;
+        let prior = std::slice::from_ref(&r);
+        assert!(predecessor(&f.scope, prior, &f.sender, &f.action).is_err());
+        assert!(predecessor(&f.scope, prior, &f.scope.second.device, &f.action).is_ok());
+        assert!(
+            predecessor(
+                &f.scope,
+                prior,
+                &f.scope.second.device,
+                &Action::Accept("AA".into())
+            )
+            .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn independent_request_vector() -> Result<(), Box<dyn std::error::Error>> {
         let j: serde_json::Value =

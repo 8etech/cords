@@ -12,15 +12,22 @@ pub(super) struct Timeline {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Changes {
-    edit: Option<(u64, String)>,
+pub(super) struct Changes {
+    pub(super) edit: Option<(u64, String)>,
     deleted: bool,
     pin: Option<(u64, bool)>,
-    reactions: BTreeMap<String, BTreeMap<String, (u64, bool)>>,
+    pub(super) reactions: BTreeMap<String, BTreeMap<String, (u64, bool)>>,
 }
 
 impl Changes {
-    fn apply(&mut self, sequence: u64, actor: &str, author: &str, action: &Action, id: &str) {
+    pub(super) fn apply(
+        &mut self,
+        sequence: u64,
+        actor: &str,
+        author: &str,
+        action: &Action,
+        id: &str,
+    ) {
         if self.deleted {
             return;
         }

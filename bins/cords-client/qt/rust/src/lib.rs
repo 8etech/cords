@@ -149,6 +149,11 @@ pub mod ffi {
     }
     #[derive(Clone, PartialEq, Eq)]
     struct DirectPost {
+        id: String,
+        edited: bool,
+        reply: String,
+        reactions: String,
+        liked: bool,
         mine: bool,
         body: String,
         timestamp: u64,
@@ -161,6 +166,8 @@ pub mod ffi {
         phase: String,
         unread: u32,
         pending_close: bool,
+        can_move: bool,
+        actions: bool,
         draft: String,
         posts: Vec<DirectPost>,
     }
@@ -448,6 +455,7 @@ pub mod ffi {
         category_revision: u64,
         can_organize: bool,
         supports_direct: bool,
+        direct_incomplete: bool,
         direct_focus: String,
         direct_threads: Vec<DirectThread>,
         supports_activity: bool,
@@ -1448,6 +1456,11 @@ impl Desktop {
             "hide" => return self.submit(Command::DirectHide),
             "read" => Operation::Read,
             "accept" => Operation::Accept,
+            "move" => Operation::Move,
+            "interact" => Operation::Interact(
+                serde_json::from_str(&text)
+                    .map_err(|_| anyhow::anyhow!("Invalid direct action"))?,
+            ),
             "establish" => Operation::Establish,
             "send" => Operation::Send(text),
             "draft" => Operation::Draft(text),

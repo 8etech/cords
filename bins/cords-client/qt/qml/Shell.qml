@@ -494,8 +494,10 @@ Item {
                     readonly property int unread: (shell.desktop.state.directThreads || []).reduce((sum, row) => sum + row.unread, 0)
                     Layout.fillWidth: true
                     visible: !!shell.desktop.state.supportsDirect || !!shell.desktop.state.directThreads?.length
-                    text: "Direct messages" + (unread ? " · " + unread : "")
-                    help: "Open direct conversations and check for requests"
+                    readonly property bool needsReview: (shell.desktop.state.directThreads || []).some(row => ["Incoming", "Establish", "Pending"].includes(row.phase))
+                    text: "Direct messages" + (unread ? " · " + unread : "") + (needsReview ? " •" : "")
+                    Accessible.name: "Direct messages, " + unread + " unread" + (needsReview ? ", review needed" : "")
+                    help: needsReview ? "Review requests, secure setup or pending delivery" : "Open direct conversations"
                     onClicked: inbox.launch("")
                 }
                 CordsButton {

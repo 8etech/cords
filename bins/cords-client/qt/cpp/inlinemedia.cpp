@@ -1,6 +1,7 @@
 #include "inlinemedia.h"
 #include <QAudioOutput>
 #include <QBuffer>
+#include <algorithm>
 #include <QMediaPlayer>
 #include <QPainter>
 #include <QPointer>
@@ -86,6 +87,71 @@ void SpeakerSession::reset() {
     silence(false);
     setVolume(100);
     emit devicesChanged();
+}
+
+void InputSession::discover() {
+    if (!m_devices) {
+        m_devices = std::make_unique<QMediaDevices>();
+        connect(m_devices.get(), &QMediaDevices::audioInputsChanged, this, &InputSession::discover);
+    }
+    QList<QPair<QByteArray, QString>> inputs;
+    for (const auto &device : QMediaDevices::audioInputs())
+        if (!device.id().isEmpty()) inputs.append({device.id(), device.description()});
+    replace(inputs);
+}
+void InputSession::replace(const QList<QPair<QByteArray, QString>> &devices) {
+    if (m_inputs == devices) return;
+    stop();
+    m_inputs = devices;
+    if (index() < 0) m_selected.clear();
+    emit changed();
+}
+QStringList InputSession::choices() const {
+    QStringList result{tr("No input selected")};
+    for (const auto &item : m_inputs) result.append(item.second);
+    return result;
+}
+int InputSession::index() const {
+    if (m_selected.isEmpty()) return 0;
+    for (int i = 0; i < m_inputs.size(); ++i)
+        if (m_inputs[i].first == m_selected) return i + 1;
+    return -1;
+}
+void InputSession::select(int i) {
+    if (i < 0 || i > m_inputs.size()) return;
+    stop();
+    m_selected = i ? m_inputs.at(i - 1).first : QByteArray{};
+    emit changed();
+}
+void InputSession::setGain(int value) {
+    m_gain = qBound(0, value, 100);
+    emit changed();
+}
+void InputSession::reset() {
+    stop();
+    m_devices.reset();
+    m_inputs.clear();
+    m_selected.clear();
+    m_gain = 100;
+    emit changed();
+}
+void InputSession::stop() {
+    ++m_generation;
+    m_active = false;
+}
+quint64 InputSession::begin(const QByteArray &device) {
+    stop();
+    if (device.isEmpty() || device != m_selected || index() <= 0) return 0;
+    m_active = true;
+    return m_generation;
+}
+bool InputSession::process(quint64 stream, QList<qint16> &mono) const {
+    if (!m_active || !stream || stream != m_generation || mono.size() > 4800) {
+        std::fill(mono.begin(), mono.end(), 0);
+        return false;
+    }
+    for (auto &sample : mono) sample = qint16(int(sample) * m_gain / 100);
+    return true;
 }
 
 class MoviePlayback {

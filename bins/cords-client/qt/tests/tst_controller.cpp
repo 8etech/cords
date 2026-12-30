@@ -36,6 +36,7 @@ private slots:
         qmlRegisterUncreatableType<Controller>("Cords", 1, 0, "Controller", "Test owned");
         qmlRegisterUncreatableType<Rows>("Cords", 1, 0, "Rows", "Test owned");
         qmlRegisterType<RowFilter>("Cords", 1, 0, "RowFilter");
+        qmlRegisterUncreatableType<InputSession>("Cords", 1, 0, "InputSession", "Controller owned");
         qmlRegisterUncreatableType<SpeakerSession>("Cords", 1, 0, "SpeakerSession", "Controller owned");
         qmlRegisterType<InlineMedia>("Cords", 1, 0, "InlineMedia");
         qmlRegisterType<JxlImage>("Cords", 1, 0, "JxlImage");
@@ -887,6 +888,39 @@ private slots:
         }
     }
 
+    void syntheticInputRequiresSelectionAndStopsOnDisconnect() {
+        QTemporaryDir state;
+        Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
+        controller.m_poll.stop();
+        auto *input = controller.inputs();
+        input->replace({{"one","First"}, {"two","Second"}});
+        QCOMPARE(input->begin("one"), 0ULL);
+        input->select(1);
+        QCOMPARE(input->begin("two"), 0ULL);
+        const auto first = input->begin("one");
+        QList<qint16> samples = {-32000, 32000};
+        input->setGain(50);
+        QVERIFY(input->process(first, samples));
+        QCOMPARE(samples[0], -16000);
+        QCOMPARE(samples[1], 16000);
+        input->replace({{"two","Second"}});
+        QCOMPARE(input->index(), 0);
+        QVERIFY(!input->process(first, samples));
+        QCOMPARE(samples[1], 0);
+        input->select(1);
+        const auto second = input->begin("two");
+        QVERIFY(second && first != second);
+        QVERIFY(!input->process(first, samples));
+        input->setGain(0);
+        samples[0] = 100;
+        QVERIFY(input->process(second, samples));
+        QCOMPARE(samples[0], 0);
+        controller.hideWhileLocking();
+        QVERIFY(!input->process(second, samples));
+        QCOMPARE(input->gain(), 100);
+        QCOMPARE(input->index(), 0);
+        QCOMPARE(input->choices().size(), 1);
+    }
     void speakerSessionFollowsVaultAndNeverUnmutes() {
         QTemporaryDir state;
         Controller controller(state.path(), QStringLiteral(CORDS_TEST_MIGRATIONS), {});
@@ -1247,13 +1281,11 @@ private slots:
         };
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["phase"] == "Waiting", 30000);
         const QString id = first(owner)["id"].toString();
-        peer.directAction("", "refresh", "");
         QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["phase"] == "Incoming", 30000);
         peer.directAction(id, "read", "");
         QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && peer.state()["directFocus"] == id, 15000);
         peer.directAction(id, "accept", "");
         QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["phase"] == "Joining", 30000);
-        QVERIFY(QMetaObject::invokeMethod(refresh, "click"));
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["phase"] == "Establish", 30000);
         QVERIFY(accept->isVisible() && accept->isEnabled());
         QVERIFY(QMetaObject::invokeMethod(accept, "click"));
@@ -1263,14 +1295,34 @@ private slots:
         QTest::keyClick(&window, Qt::Key_T);
         QTest::keyClick(&window, Qt::Key_Return);
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["posts"].toList().size()==1, 30000);
-        peer.directAction("", "refresh", "");
         QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["unread"].toInt()==1, 30000);
         QCOMPARE(first(peer)["posts"].toList().value(0).toMap()["body"].toString(), QString("t"));
         peer.directAction(id, "send", "Confirmed");
         QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["posts"].toList().size()==2, 30000);
-        QVERIFY(QMetaObject::invokeMethod(refresh, "click"));
         QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && first(owner)["posts"].toList().size()==2, 30000);
         QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT) + "/direct-reply.png"));
+        auto *find = shell->findChild<QQuickItem *>("findDirect");
+        auto *history = shell->findChild<QQuickItem *>("directHistory");
+        QVERIFY(find && history && find->isVisible());
+        find->setProperty("text", "CONFIRM");
+        QTRY_COMPARE(history->property("count").toInt(), 1);
+        find->setProperty("text", "unmatched");
+        QTRY_COMPARE(history->property("count").toInt(), 0);
+        find->setProperty("text", "");
+        QTRY_COMPARE(history->property("count").toInt(), 2);
+        QVERIFY(first(owner)["actions"].toBool());
+        auto *content = history->property("contentItem").value<QQuickItem *>();
+        QVERIFY(content);
+        const auto findReaction = [&] {
+            for (auto *child : content->childItems()) {
+                if (auto *like = child->findChild<QQuickItem *>("likePeerDirect"); like && like->isVisible()) return like;
+            }
+            return static_cast<QQuickItem *>(nullptr);
+        };
+        QTRY_VERIFY(findReaction());
+        QVERIFY(QMetaObject::invokeMethod(findReaction(), "click"));
+        QTRY_VERIFY_WITH_TIMEOUT(first(peer)["posts"].toList().value(1).toMap()["reactions"].toString().contains("1"), 30000);
+        QCOMPARE(first(peer)["posts"].toList().size(), 2);
         owner.lockAccount();
         peer.lockAccount();
         QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool() && !peer.state()["unlocked"].toBool(), 15000);

@@ -65,7 +65,7 @@ void Controller::apply(const cords::Snapshot &s) {
     if (m_locking && s.unlocked) return;
     if (!s.unlocked) m_locking = false;
     if (m_state.value("unlocked").toBool() &&
-        (!s.unlocked || m_state.value("account").toString() != qs(s.account))) m_speakers.reset();
+        (!s.unlocked || m_state.value("account").toString() != qs(s.account))) { m_speakers.reset(); m_inputs.reset(); }
     const bool changed = !s.unlocked || m_state["account"].toString() != qs(s.account) ||
         m_state["server"].toString() != qs(s.server) || m_state["route"].toString() != qs(s.route);
     const bool previewsAllowed = cords::previews_allowed(s);
@@ -191,12 +191,14 @@ void Controller::apply(const cords::Snapshot &s) {
     for (const auto &thread : s.direct_threads) {
         QVariantList posts;
         for (const auto &post : thread.posts)
-            posts.append(QVariantMap{{"mine", post.mine}, {"body", qs(post.body)}, {"timestamp", QVariant::fromValue(post.timestamp)}});
+            posts.append(QVariantMap{{"id", qs(post.id)}, {"reply", qs(post.reply)}, {"edited", post.edited},
+                {"reactions", qs(post.reactions)}, {"liked", post.liked}, {"mine", post.mine}, {"body", qs(post.body)}, {"timestamp", QVariant::fromValue(post.timestamp)}});
         threads.append(QVariantMap{{"id", qs(thread.id)}, {"peer", qs(thread.peer)}, {"server", qs(thread.server)},
-            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close},
+            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close}, {"canMove", thread.can_move}, {"actions", thread.actions},
             {"draft", qs(thread.draft)}, {"posts", posts}});
     }
     m_state.insert("supportsDirect", s.supports_direct);
+    m_state.insert("directIncomplete", s.direct_incomplete);
     m_state.insert("directFocus", qs(s.direct_focus));
     m_state.insert("directThreads", threads);
     m_state.insert("supportsActivity", s.supports_activity);
@@ -276,6 +278,7 @@ void Controller::migrateAccount(QString name, QString old, QString password, boo
 void Controller::hideWhileLocking() {
     m_locking = true;
     m_speakers.reset();
+    m_inputs.reset();
     releaseInline(m_inlineTarget);
     m_titles.clear();
     m_busy = true;

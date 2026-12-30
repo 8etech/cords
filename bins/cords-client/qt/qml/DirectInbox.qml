@@ -34,6 +34,7 @@ CordsDialog {
         Incoming: "Message request · No text or files exchanged",
         Waiting: "Waiting for acceptance",
         Establish: "Accepted · Finish secure setup",
+        Moving: "Waiting for matching approval on this server · Sending paused",
         Joining: "Waiting for sender to finish secure setup",
         Ready: "Encrypted · One device each",
         Closed: "Closed · Read only",
@@ -54,6 +55,7 @@ CordsDialog {
     function choose(key) {
         if (editing || desktop.busy) return;
         target = "";
+        findText.clear();
         selection = key;
         composer.clear();
         submit("read");
@@ -75,7 +77,9 @@ CordsDialog {
     }
     onScopeChanged: if (visible) close()
     onAboutToHide: {
+        amend.close();
         confirm.close();
+        findText.clear();
         save();
         if (desktop.state.unlocked) submit("hide");
         selection = "";
@@ -87,7 +91,9 @@ CordsDialog {
     onOpened: refresh.forceActiveFocus(Qt.TabFocusReason)
     onPhaseChanged: {
         if (phase === "Blocked" || phase === "Closed") {
+            amend.close();
             editing = false;
+            findText.clear();
             composer.clear();
         }
     }
@@ -95,6 +101,12 @@ CordsDialog {
         target: inbox.desktop
         function onStateChanged() {
             if (!inbox.visible || inbox.desktop.busy) return;
+            if (inbox.selection && !inbox.thread) {
+                inbox.editing = false;
+                composer.clear();
+                findText.clear();
+                inbox.selection = "";
+            }
             if (inbox.target && !inbox.selection) {
                 const found = inbox.threads.find(row => row.peer === inbox.target);
                 if (found) {
@@ -135,8 +147,9 @@ CordsDialog {
         }
         CordsLabel {
             Layout.fillWidth: true
-            text: "Pilot · Refresh to check for messages. The mutual server sees participants, timing and size. Compare account fingerprints separately."
-            color: Theme.secondary
+            text: inbox.desktop.state.directIncomplete ? "Some conversations could not be verified. Check shared membership and refresh."
+                : "Pilot · Your mutual server sees participants, timing and size. Compare account fingerprints separately."
+            color: inbox.desktop.state.directIncomplete ? Theme.warning : Theme.secondary
         }
         CordsLabel {
             Layout.fillWidth: true
@@ -166,9 +179,31 @@ CordsDialog {
         CordsLabel {
             Layout.fillWidth: true
             text: inbox.target ? "Send a request without sharing a message. Only the recipient can accept."
-                : !inbox.thread ? "Start from a member’s profile or refresh to check for requests."
-                : inbox.summary + (inbox.reachable ? "" : " · Select the original server and reconnect for delivery.")
+                : !inbox.thread ? "Choose a conversation or start one from a member’s profile."
+                : inbox.summary + (inbox.reachable ? "" : " · Reconnect to this courier for delivery.")
             Accessible.role: Accessible.StaticText
+        }
+        RowLayout {
+            visible: inbox.loaded && inbox.thread.posts.length > 0
+            CordsField {
+                id: findText
+                objectName: "findDirect"
+                Layout.fillWidth: true
+                maximumLength: 128
+                placeholderText: "Find in this conversation on this device"
+                Accessible.name: placeholderText
+                Keys.onEscapePressed: clear()
+            }
+            CordsLabel {
+                visible: !!findText.text
+                text: timeline.count + (timeline.count === 1 ? " result" : " results")
+            }
+            CordsButton {
+                text: "Mark as read"
+                visible: !!inbox.thread?.unread
+                enabled: !inbox.desktop.busy
+                onClicked: inbox.submit("read")
+            }
         }
         ListView {
             id: timeline
@@ -177,9 +212,14 @@ CordsDialog {
             Layout.fillWidth: true
             clip: true
             spacing: 10
-            model: inbox.loaded ? inbox.thread.posts : []
+            model: {
+                if (!inbox.loaded) return [];
+                const needle = findText.text.toLowerCase().trim();
+                return needle ? inbox.thread.posts.filter(post => post.body.toLowerCase().includes(needle)) : inbox.thread.posts;
+            }
             ScrollBar.vertical: ScrollBar {}
             delegate: Column {
+                id: post
                 required property var modelData
                 width: timeline.width - 14
                 CordsLabel {
@@ -187,9 +227,51 @@ CordsDialog {
                     width: parent.width
                     color: Theme.secondary
                 }
-                CordsLabel { width: parent.width; text: parent.modelData.body }
+                CordsLabel {
+                    width: parent.width
+                    visible: !!post.modelData.reply
+                    text: "↳ " + post.modelData.reply
+                    maximumLineCount: 1
+                    elide: Text.ElideRight
+                    color: Theme.secondary
+                }
+                CordsLabel { width: parent.width; text: post.modelData.body }
+                CordsLabel {
+                    width: parent.width
+                    visible: text.length > 0
+                    text: (post.modelData.edited ? "Edited  " : "") + post.modelData.reactions
+                    color: Theme.secondary
+                }
+                Row {
+                    spacing: 4
+                    visible: inbox.thread?.actions === true && inbox.phase === "Ready"
+                    enabled: inbox.reachable && !inbox.desktop.busy
+                    CordsButton {
+                        text: "Reply"
+                        onClicked: amend.start(post.modelData, false)
+                    }
+                    CordsButton {
+                        text: post.modelData.liked ? "Remove 👍" : "👍"
+                        Accessible.name: post.modelData.liked ? "Remove thumbs up" : "React with thumbs up"
+                        objectName: post.modelData.mine ? "likeOwnDirect" : "likePeerDirect"
+                        onClicked: inbox.desktop.directAction(inbox.selection, "interact", JSON.stringify({
+                            type: "reaction.set", target: post.modelData.id, emoji: "👍", active: !post.modelData.liked
+                        }))
+                    }
+                    CordsButton {
+                        visible: post.modelData.mine
+                        text: "Edit"
+                        onClicked: amend.start(post.modelData, true)
+                    }
+                }
             }
-            onCountChanged: if (count) positionViewAtEnd()
+            property bool follow: true
+            onMovementEnded: follow = atYEnd
+            onCountChanged: if (count && follow) positionViewAtEnd()
+            Connections {
+                target: inbox
+                function onSelectionChanged() { timeline.follow = true; }
+            }
         }
         RowLayout {
             visible: inbox.loaded && inbox.phase === "Ready"
@@ -231,15 +313,16 @@ CordsDialog {
                 onClicked: inbox.submit(inbox.phase === "Incoming" ? "accept" : inbox.phase === "Establish" ? "establish" : "retry")
             }
             CordsButton {
+                text: "Move to selected server…"
+                visible: inbox.loaded && !!inbox.thread?.canMove
+                enabled: inbox.online && !inbox.editing
+                onClicked: confirm.ask("move")
+            }
+            CordsButton {
                 visible: inbox.loaded && !["Closed", "Blocked", "Pending"].includes(inbox.phase)
                 enabled: inbox.reachable
                 text: inbox.phase === "Incoming" ? "Decline" : "End conversation"
                 onClicked: confirm.ask("close")
-            }
-            CordsButton {
-                text: "Mark as read"
-                visible: inbox.loaded && !!inbox.thread?.unread
-                onClicked: inbox.submit("read")
             }
             CordsButton {
                 objectName: "directBlock"
@@ -251,6 +334,58 @@ CordsDialog {
         }
     }
     CordsDialog {
+        id: amend
+        property string message: ""
+        property string conversation: ""
+        property bool editMode: false
+        title: editMode ? "Edit your message" : "Reply"
+        function start(post, editingMessage) {
+            conversation = inbox.selection;
+            message = post.id;
+            editMode = editingMessage;
+            replacement.text = editMode ? post.body : "";
+            open();
+        }
+        onOpened: replacement.forceActiveFocus(Qt.TabFocusReason)
+        onClosed: {
+            replacement.clear();
+            message = "";
+            conversation = "";
+        }
+        ColumnLayout {
+            width: parent.width
+            CordsField {
+                id: replacement
+                Layout.fillWidth: true
+                Accessible.name: amend.title
+                maximumLength: 4096
+                onAccepted: if (applyEdit.enabled) applyEdit.click()
+            }
+            CordsLabel {
+                Layout.fillWidth: true
+                text: "This uses a separate field. Your conversation draft stays in place."
+                color: Theme.secondary
+            }
+            RowLayout {
+                CordsButton { text: "Cancel"; onClicked: amend.close() }
+                CordsButton {
+                    id: applyEdit
+                    primary: true
+                    text: amend.editMode ? "Save edit" : "Send reply"
+                    enabled: inbox.loaded && inbox.reachable && inbox.phase === "Ready"
+                         && amend.conversation === inbox.selection && !inbox.desktop.busy && !!replacement.text.trim()
+                    onClicked: {
+                        const data = amend.editMode
+                            ? {type: "message.edit", target: amend.message, text: replacement.text}
+                            : {type: "message.create", reply: amend.message, mention: null, text: replacement.text};
+                        inbox.desktop.directAction(inbox.selection, "interact", JSON.stringify(data));
+                        amend.close();
+                    }
+                }
+            }
+        }
+    }
+    CordsDialog {
         id: confirm
         property string operation: ""
         property string key: ""
@@ -259,13 +394,14 @@ CordsDialog {
             key = inbox.selection;
             open();
         }
-        title: operation === "block" ? "Block this account?" : operation === "unblock" ? "Unblock this account?" : "End this conversation?"
+        title: operation === "move" ? "Approve new courier?" : operation === "block" ? "Block this account?" : operation === "unblock" ? "Unblock this account?" : "End this conversation?"
         onOpened: cancel.forceActiveFocus(Qt.TabFocusReason)
         ColumnLayout {
             width: parent.width
             CordsLabel {
                 Layout.fillWidth: true
-                text: confirm.operation === "block" ? "Hide direct history on this installation, discard the draft and stop direct delivery. All live sharing pauses while anyone is blocked. Previously delivered copies remain."
+                text: confirm.operation === "move" ? "Move from " + inbox.courier + " to " + inbox.desktop.state.origin + "? Both people must choose the same server with matching history. Sending stops immediately and may stay paused permanently if approvals differ. You cannot move back. Your earlier messages stay on this device."
+                    : confirm.operation === "block" ? "Hide direct history on this installation, discard the draft and stop direct delivery. All live sharing pauses while anyone is blocked. Previously delivered copies remain."
                     : confirm.operation === "unblock" ? "Show retained history. The conversation stays closed. Previously enabled activity sharing may resume."
                     : "This permanently closes the pilot conversation. Previously delivered copies remain."
             }

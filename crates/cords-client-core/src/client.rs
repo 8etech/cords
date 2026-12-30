@@ -680,7 +680,8 @@ impl Client {
                     .fetch_one(store.pool())
                     .await?;
             ensure!(
-                !requires_direct || !durable.direct.threads.is_empty(),
+                (!requires_direct || !durable.direct.threads.is_empty())
+                    && durable.direct.providers_intact(),
                 "Direct-message state missing. Restore the matching vault before continuing."
             );
             let identity =
@@ -4914,6 +4915,25 @@ impl Client {
         }
         Ok(result)
     }
+    async fn reconcile_live(&mut self) -> Result<SyncResult> {
+        let result = self.synchronize().await?;
+        if self.supports_direct() && self.feature(cords_protocol::direct::HEADS) {
+            let background = self.background_foreground.is_some();
+            let server = self.durable.server_id.clone();
+            let incomplete = self.sync_inbox(true).await.is_err();
+            // Reload on a failed persist can end a temporary server scope.
+            ensure!(
+                background == self.background_foreground.is_some(),
+                "Direct sync scope changed"
+            );
+            if incomplete {
+                self.durable.direct.incomplete.insert(server);
+            } else {
+                self.durable.direct.incomplete.remove(&server);
+            }
+        }
+        Ok(result)
+    }
     /// Synchronize one tracked server without changing the foreground selection.
     /// Work is bounded so an unavailable server cannot indefinitely starve peers.
     /// Every durable write retains the original selection, including crash recovery.
@@ -4927,7 +4947,7 @@ impl Client {
             "server synchronization scope is already active"
         );
         if self.durable.server_id == server_id {
-            let result = tokio::time::timeout(Duration::from_secs(30), self.synchronize())
+            let result = tokio::time::timeout(Duration::from_secs(30), self.reconcile_live())
                 .await
                 .context("Server synchronization exceeded 30 seconds")
                 .and_then(std::convert::identity);
@@ -4947,7 +4967,7 @@ impl Client {
         let foreground = self.active_snapshot()?;
         self.activate_snapshot(target)?;
         self.background_foreground = Some(Box::new(foreground));
-        let outcome = tokio::time::timeout(Duration::from_secs(30), self.synchronize())
+        let outcome = tokio::time::timeout(Duration::from_secs(30), self.reconcile_live())
             .await
             .context("Server synchronization exceeded 30 seconds")
             .and_then(std::convert::identity);

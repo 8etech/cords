@@ -700,6 +700,7 @@ pub fn router(service: Service) -> Router {
     #[cfg(any(test, feature = "direct-pilot"))]
     let routes = routes
         .route("/api/v1/direct", get(direct::index).post(direct::append))
+        .route("/api/v1/direct/heads", get(direct::heads))
         .route("/api/v1/direct/{id}", get(direct::read));
     routes
         .route("/api/v1/join/request", post(join_challenge))

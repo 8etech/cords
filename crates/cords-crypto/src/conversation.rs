@@ -88,6 +88,18 @@ impl ConversationCrypto {
             device_id,
         })
     }
+    /// Fresh storage under the same certified MLS signer. No existing
+    /// KeyPackages, group secrets or ratchets are transferred.
+    /// # Errors
+    /// Fails if the library cannot serialize the device credential.
+    pub fn isolated_provider(&self) -> Result<Self, CryptoError> {
+        let bytes = Zeroizing::new(checked(serde_json::to_vec(&self.signer))?);
+        Ok(Self {
+            provider: OpenMlsRustCrypto::default(),
+            signer: checked(serde_json::from_slice(&bytes))?,
+            device_id: self.device_id.clone(),
+        })
+    }
     pub fn public_key(&self) -> Vec<u8> {
         self.signer.to_public_vec()
     }
@@ -343,6 +355,21 @@ impl ConversationCrypto {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolated_provider_keeps_the_signer_without_copying_groups() -> Result<(), CryptoError> {
+        let channel = ConversationCrypto::new("one".into())?;
+        channel.create("channel")?;
+        let direct = channel.isolated_provider()?;
+        assert_eq!(direct.public_key(), channel.public_key());
+        assert!(direct.epoch("channel").is_err());
+        direct.create("dm/example")?;
+        assert!(channel.epoch("dm/example").is_err());
+        let restored = ConversationCrypto::restore(&direct.snapshot()?)?;
+        assert_eq!(restored.epoch("dm/example")?, 0);
+        assert!(restored.epoch("channel").is_err());
+        Ok(())
+    }
+
     #[test]
     fn independent_persistent_members_exchange() -> Result<(), CryptoError> {
         let a = ConversationCrypto::new("a".into())?;

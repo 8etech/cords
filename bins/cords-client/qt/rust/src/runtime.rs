@@ -367,6 +367,7 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         category_revision: 0,
         can_organize: false,
         supports_direct: false,
+        direct_incomplete: false,
         direct_focus: String::new(),
         direct_threads: Vec::new(),
         supports_activity: false,
@@ -3511,6 +3512,7 @@ impl Worker {
         self.view.supports_attachments = client.supports_attachments();
         self.view.supports_interactions = client.supports_interactions();
         self.view.supports_direct = client.supports_direct();
+        self.view.direct_incomplete = client.direct_incomplete();
         self.view.direct_threads = client
             .conversations()
             .into_iter()
@@ -3523,6 +3525,8 @@ impl Worker {
                     phase: format!("{:?}", thread.phase),
                     unread: u32::try_from(thread.unread).unwrap_or_default(),
                     pending_close: thread.pending_close,
+                    can_move: thread.can_move,
+                    actions: thread.actions,
                     draft: if selected {
                         thread.draft.into()
                     } else {
@@ -3530,12 +3534,25 @@ impl Worker {
                     },
                     posts: if selected {
                         thread
-                            .messages
-                            .iter()
-                            .map(|m| ffi::DirectPost {
-                                mine: m.sender_account_id == self.view.account,
-                                body: m.body.clone(),
-                                timestamp: m.client_timestamp,
+                            .posts(&self.view.account)
+                            .into_iter()
+                            .map(|row| ffi::DirectPost {
+                                id: row.message.message_id,
+                                edited: row.edited,
+                                reply: row.reply,
+                                liked: row
+                                    .reactions
+                                    .iter()
+                                    .any(|(emoji, _, mine)| emoji == "👍" && *mine),
+                                reactions: row
+                                    .reactions
+                                    .into_iter()
+                                    .map(|(emoji, count, _)| format!("{emoji} {count}"))
+                                    .collect::<Vec<_>>()
+                                    .join("  "),
+                                mine: row.message.sender_account_id == self.view.account,
+                                body: row.message.body,
+                                timestamp: row.message.client_timestamp,
                             })
                             .collect()
                     } else {

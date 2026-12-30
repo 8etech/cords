@@ -79,9 +79,16 @@ pub(super) async fn index(
     State(s): State<Service>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Scope>>> {
+    let Json(rows) = heads(State(s), headers).await?;
+    Ok(Json(rows.into_iter().map(|(scope, _)| scope).collect()))
+}
+pub(super) async fn heads(
+    State(s): State<Service>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<(Scope, i32)>>> {
     let (mut tx, actor) = session(&s, &headers, s.0.store.pool(), false).await?;
-    let raw: Vec<String> = sqlx::query_scalar(
-        "SELECT scope FROM direct_pairs WHERE a=$1 OR b=$1 ORDER BY id LIMIT 17",
+    let raw: Vec<(String,i32)> = sqlx::query_as(
+        "SELECT scope,json_array_length(frames::json) FROM direct_pairs WHERE a=$1 OR b=$1 ORDER BY id LIMIT 17",
     )
     .bind(&actor.account_id)
     .fetch_all(&mut *tx)
@@ -90,10 +97,10 @@ pub(super) async fn index(
         return Err(conflict());
     }
     let mut scopes = Vec::new();
-    for item in raw {
+    for (item, count) in raw {
         let scope: Scope = parse(&item)?;
         match pair(&s, &mut tx, &actor, &scope).await {
-            Ok(_) => scopes.push(scope),
+            Ok(_) => scopes.push((scope, count)),
             Err(ApiError(StatusCode::FORBIDDEN, _)) => {}
             Err(error) => return Err(error),
         }
@@ -138,6 +145,11 @@ pub(super) async fn append(
     let signer = &contacts[usize::from(scope.second.device == actor.device_id)];
     record.verify(&signer.authorization.value.device_public_key)?;
     match &v.action {
+        Action::Cutover(data) => {
+            if ConversationCrypto::application_epoch(&scope.group(), &decode(data)?)? != 1 {
+                return Err(denied());
+            }
+        }
         Action::Welcome(w) => ConversationCrypto::single_welcome(&decode(w)?)?,
         Action::Message(e) => {
             if e.sender_member_id != actor.member_id
@@ -170,16 +182,19 @@ pub(super) async fn append(
         }
         parse(row.try_get("frames")?)?
     } else {
-        if !matches!(v.action, Action::Request) {
+        if !matches!(
+            v.action,
+            Action::Request | Action::RequestActions | Action::Cutover(_)
+        ) {
             return Err(denied());
         }
         for user in accounts {
-            let total: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM direct_pairs WHERE a=$1 OR b=$1")
+            let (total, waiting): (i64,i64) =
+                sqlx::query_as("SELECT count(*),count(*) FILTER(WHERE json_array_length(frames::json)=1) FROM direct_pairs WHERE a=$1 OR b=$1")
                     .bind(user)
                     .fetch_one(&mut *tx)
                     .await?;
-            if usize::try_from(total).map_err(|_| bad())? >= ROUTES {
+            if waiting >= 4 || usize::try_from(total).map_err(|_| bad())? >= ROUTES {
                 return Err(conflict());
             }
         }
@@ -200,6 +215,7 @@ pub(super) async fn append(
             &decode(&signer.mls_binding.value.mls_public_key)?,
         )?;
     }
+    let recipient = scope.peer(&v.sender).ok_or_else(denied)?.device.clone();
     let id = scope.id.clone();
     let encoded = json(scope)?;
     let a = accounts[0].clone();
@@ -212,5 +228,10 @@ pub(super) async fn append(
         return Err(conflict());
     }
     tx.commit().await?;
+    // Reuse the empty, device-scoped invalidation. Replays return above without
+    // causing additional websocket traffic. Reconnect always reconciles.
+    let _ =
+        s.0.notifications
+            .send(Notice::DeviceAccessChanged(recipient));
     Ok(Json(digest))
 }

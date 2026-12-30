@@ -22,3 +22,4 @@ ADRs record changes or selections that affect Cords trust boundaries, cryptograp
 - [0022. Shared navigation and bounded live signals](0022-navigation-and-live-signals.md)
 - [0023. Encrypted activity review and local audio output](0023-ephemeral-mls-and-audio-boundaries.md)
 - [0024. Mutual courier direct pair pilot](0024-direct-pair-pilot.md)
+- [0025. Direct synchronization and consent](0025-direct-synchronization.md)

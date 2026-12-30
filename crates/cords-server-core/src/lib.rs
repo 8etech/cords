@@ -175,6 +175,9 @@ impl ServerIdentity {
         let mut features = server_features();
         if cfg!(any(test, feature = "direct-pilot")) {
             features.push(cords_protocol::direct::FEATURE.into());
+            features.push(cords_protocol::direct::HEADS.into());
+            features.push(cords_protocol::direct::CUTOVER.into());
+            features.push(cords_protocol::direct::ACTIONS.into());
         }
         if retained_actions || message_actions {
             features.push(cords_protocol::interactions::REQUIRED_READER.into());

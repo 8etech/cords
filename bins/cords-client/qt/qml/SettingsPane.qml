@@ -280,6 +280,41 @@ Item {
                             value: page.desktop.speakers.volume
                             onMoved: page.desktop.speakers.setVolume(Math.round(value))
                         }
+                        CordsLabel {
+                            text: "Microphone"
+                            font.pixelSize: Theme.headingSize
+                            Layout.fillWidth: true
+                        }
+                        CordsLabel {
+                            text: "Select an input for this session. Selection does not start recording. Calls are unavailable."
+                            Layout.fillWidth: true
+                        }
+                        RowLayout {
+                            CordsButton {
+                                text: "List inputs"
+                                onClicked: page.desktop.inputs.discover()
+                            }
+                            CordsComboBox {
+                                Layout.fillWidth: true
+                                Accessible.name: "Microphone"
+                                model: page.desktop.inputs.choices
+                                currentIndex: page.desktop.inputs.index
+                                onActivated: i => page.desktop.inputs.select(i)
+                            }
+                        }
+                        CordsLabel {
+                            text: "Input level · " + page.desktop.inputs.gain + "%"
+                            Layout.fillWidth: true
+                        }
+                        CordsSlider {
+                            Layout.fillWidth: true
+                            Accessible.name: "Cords input level"
+                            from: 0
+                            to: 100
+                            stepSize: 1
+                            value: page.desktop.inputs.gain
+                            onMoved: page.desktop.inputs.setGain(Math.round(value))
+                        }
                     }
                     ColumnLayout {
                         Layout.fillWidth: true
