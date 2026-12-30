@@ -64,6 +64,19 @@ impl ConversationCrypto {
             _ => Err(CryptoError),
         }
     }
+    /// # Errors
+    /// Reject a wrong group, epoch or content type before accepting a staged change.
+    pub fn check_commit(route: &str, epoch: u64, bytes: &[u8]) -> Result<(), CryptoError> {
+        let message = checked(MlsMessageIn::tls_deserialize_exact(bytes))?;
+        let wire = checked(message.try_into_protocol_message())?;
+        if wire.content_type() != ContentType::Commit
+            || wire.group_id().as_slice() != route.as_bytes()
+            || wire.epoch().as_u64() != epoch
+        {
+            return Err(CryptoError);
+        }
+        Ok(())
+    }
     /// Inspect public MLS framing without decrypting or claiming authenticity.
     /// Recipients still authenticate the sender and ciphertext through MLS.
     /// # Errors
@@ -316,6 +329,16 @@ impl ConversationCrypto {
     /// # Errors
     /// Returns an error if MLS rejects the operation or the stored group state is invalid.
     pub fn process(&self, route: &str, bytes: &[u8]) -> Result<Processed, CryptoError> {
+        self.process_from(route, bytes, None)
+    }
+    /// # Errors
+    /// Additionally match the authenticated MLS sender to a signed delivery envelope.
+    pub fn process_from(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+    ) -> Result<Processed, CryptoError> {
         let incoming = checked(MlsMessageIn::tls_deserialize_exact(bytes))?;
         let protocol = checked(incoming.try_into_protocol_message())?;
         let mut group = self.group(route)?;
@@ -323,6 +346,9 @@ impl ConversationCrypto {
         let device_id = checked(String::from_utf8(
             processed.credential().serialized_content().to_vec(),
         ))?;
+        if expected.is_some_and(|id| id != device_id) {
+            return Err(CryptoError);
+        }
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(message) => Ok(Processed::Application {
                 device_id,

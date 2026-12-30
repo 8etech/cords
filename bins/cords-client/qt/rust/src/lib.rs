@@ -5,10 +5,10 @@
 
 mod avatar;
 mod download_publication;
+mod inline;
 mod live;
 mod media;
 mod preview;
-mod inline;
 use inline::previews_allowed;
 mod runtime;
 mod startup;
@@ -148,6 +148,14 @@ pub mod ffi {
         committer_available: bool,
     }
     #[derive(Clone, PartialEq, Eq)]
+    struct DirectFile {
+        id: String,
+        server: String,
+        media: String,
+        name: String,
+        size: u64,
+    }
+    #[derive(Clone, PartialEq, Eq)]
     struct DirectPost {
         id: String,
         edited: bool,
@@ -157,6 +165,7 @@ pub mod ffi {
         mine: bool,
         body: String,
         timestamp: u64,
+        files: Vec<DirectFile>,
     }
     #[derive(Clone, PartialEq, Eq)]
     struct DirectThread {
@@ -167,6 +176,11 @@ pub mod ffi {
         unread: u32,
         pending_close: bool,
         can_move: bool,
+        endpoints: Vec<String>,
+        amendment: String,
+        can_link: bool,
+        files: bool,
+        moves: u32,
         actions: bool,
         draft: String,
         posts: Vec<DirectPost>,
@@ -457,6 +471,11 @@ pub mod ffi {
         supports_direct: bool,
         direct_incomplete: bool,
         direct_focus: String,
+        direct_drafts: Vec<AttachmentRow>,
+        device_pilot: bool,
+        root_present: bool,
+        link_public: String,
+        link_result: String,
         direct_threads: Vec<DirectThread>,
         supports_activity: bool,
         presence: bool,
@@ -508,6 +527,13 @@ pub mod ffi {
         fn mute_server(self: &Desktop, muted: bool) -> Result<()>;
         fn mute_route(self: &Desktop, route: String, muted: bool) -> Result<()>;
         fn refresh(self: &Desktop) -> Result<()>;
+        fn link_account(
+            self: &Desktop,
+            name: String,
+            password: String,
+            account: String,
+            certificate: String,
+        ) -> Result<()>;
         fn create_account(
             self: &Desktop,
             name: String,
@@ -552,7 +578,8 @@ pub mod ffi {
         fn close_deployment_preflight(self: &Desktop) -> Result<()>;
         fn resume_deployment(self: &Desktop, id: String, password: String) -> Result<()>;
         fn dismiss_deployment(self: &Desktop, id: String) -> Result<()>;
-        fn save_deployment_proxy_address(self: &Desktop, id: String, address: String) -> Result<()>;
+        fn save_deployment_proxy_address(self: &Desktop, id: String, address: String)
+        -> Result<()>;
         fn prepare_deployment(
             self: &Desktop,
             name: String,
@@ -561,11 +588,7 @@ pub mod ffi {
             native: bool,
             transport: DeploymentTransport,
         ) -> Result<()>;
-        fn apply_deployment(
-            self: &Desktop,
-            confirmation: String,
-            password: String,
-        ) -> Result<()>;
+        fn apply_deployment(self: &Desktop, confirmation: String, password: String) -> Result<()>;
         fn cancel_deployment(self: &Desktop);
         fn select_server(self: &Desktop, server: String) -> Result<()>;
         fn authenticate(self: &Desktop) -> Result<()>;
@@ -675,8 +698,21 @@ pub mod ffi {
             objects: Vec<String>,
         ) -> Result<()>;
         fn paste_png(self: &Desktop, channel: String, bytes: &[u8]) -> Result<()>;
-        fn open_attachment(self: &Desktop, channel: String, message: String, object: String) -> Result<()>;
-        fn request_inline(self: &Desktop, ticket: u64, route: String, message: String, object: String, link: String, expanded: bool) -> bool;
+        fn open_attachment(
+            self: &Desktop,
+            channel: String,
+            message: String,
+            object: String,
+        ) -> Result<()>;
+        fn request_inline(
+            self: &Desktop,
+            ticket: u64,
+            route: String,
+            message: String,
+            object: String,
+            link: String,
+            expanded: bool,
+        ) -> bool;
         fn previews_allowed(view: &Snapshot) -> bool;
         fn inline_percent(self: &Desktop) -> u8;
         fn cancel_inline(self: &Desktop);
@@ -824,7 +860,11 @@ fn report_worker_failure(
     transfers.inline.clear();
     // A panic can race the UI poll after a verified preview was published.
     // Clear it even if publishing poisoned the exchange itself.
-    transfers.preview.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    transfers
+        .preview
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     transfers.preview.clear_poison();
     draft_edits.clear_poison();
     let mut view = runtime::empty_snapshot();
@@ -871,7 +911,14 @@ fn worker_failure_replaces_the_unlocked_presentation_and_clears_alerts() {
         panic!("synthetic worker failure");
     }));
     assert!(transfers.preview.is_poisoned());
-    report_worker_failure(&updates, &scope, &alerts, &edits, &transfers, "MLS roster change");
+    report_worker_failure(
+        &updates,
+        &scope,
+        &alerts,
+        &edits,
+        &transfers,
+        "MLS roster change",
+    );
     assert!(transfers.preview.lock().unwrap().is_none());
     let view = updates.into_inner().unwrap().unwrap();
     assert!(!view.unlocked);
@@ -1058,6 +1105,26 @@ impl Desktop {
     }
     /// # Errors
     /// Returns a worker submission or input validation error.
+    pub fn link_account(
+        &self,
+        name: String,
+        password: String,
+        account: String,
+        certificate: String,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            certificate.len() <= 4096 && account.len() == 43,
+            "Check the complete account ID and certificate"
+        );
+        self.submit(Command::Link(
+            name,
+            Zeroizing::new(password),
+            account,
+            certificate,
+        ))
+    }
+    /// # Errors
+    /// Rejects unavailable workers or invalid input.
     pub fn create_account(&self, name: String, password: String, allow_weak: bool) -> Result<()> {
         self.submit(Command::Create(name, Zeroizing::new(password), allow_weak))
     }
@@ -1210,7 +1277,11 @@ impl Desktop {
         transport: ffi::DeploymentTransport,
     ) -> Result<()> {
         use cords_client_core::deployment::{Method, Options};
-        let method = if native { Method::Native } else { Method::Docker };
+        let method = if native {
+            Method::Native
+        } else {
+            Method::Docker
+        };
         let mut options = Options::new(
             transport.backend_port,
             transport.terminating_proxy,
@@ -1218,9 +1289,19 @@ impl Desktop {
             &transport.organization,
         )?;
         options.set_proxy_address(transport.proxy_address, transport.upstream_name.clone());
-        self.submit(Command::PrepareDeployment(method, name, origin, image, options, [
-            transport.certificate_path, transport.key_path, transport.ca_path, transport.upstream_name,
-        ]))
+        self.submit(Command::PrepareDeployment(
+            method,
+            name,
+            origin,
+            image,
+            options,
+            [
+                transport.certificate_path,
+                transport.key_path,
+                transport.ca_path,
+                transport.upstream_name,
+            ],
+        ))
     }
 
     pub fn apply_deployment(&self, confirmation: String, password: String) -> Result<()> {
@@ -1237,7 +1318,11 @@ impl Desktop {
     }
     pub fn resume_deployment(&self, id: String, password: String) -> Result<()> {
         self.deployment_cancel.store(false, Ordering::Release);
-        self.submit(Command::ResumeDeployment(id, Zeroizing::new(password), self.deployment_cancel.clone()))
+        self.submit(Command::ResumeDeployment(
+            id,
+            Zeroizing::new(password),
+            self.deployment_cancel.clone(),
+        ))
     }
 
     pub fn dismiss_deployment(&self, id: String) -> Result<()> {
@@ -1447,16 +1532,30 @@ impl Desktop {
     pub fn direct_action(&self, key: String, action: String, text: String) -> Result<()> {
         use cords_client_core::client::direct::Operation;
         anyhow::ensure!(
-            key.len() <= 128 && text.len() <= 4096,
+            key.len() <= 128 && text.len() <= if action == "include" { 49152 } else { 4096 },
             "Direct message exceeds size limit"
         );
         let op = match action.as_str() {
+            "beginLink" => return self.submit(Command::BeginLink),
+            "certify" | "offer" | "clearLink" => {
+                return self.submit(Command::LinkData(action, text));
+            }
+            "include" => Operation::AddDevice(Box::new(
+                serde_json::from_str(&text)
+                    .map_err(|_| anyhow::anyhow!("Invalid device package"))?,
+            )),
+            "exclude" => Operation::RemoveDevice(text),
             "refresh" => return self.submit(Command::DirectRefresh),
             "request" => return self.submit(Command::DirectRequest(key)),
             "hide" => return self.submit(Command::DirectHide),
             "read" => Operation::Read,
             "accept" => Operation::Accept,
             "move" => Operation::Move,
+            "amend" => Operation::Amend(if text.is_empty() {
+                None
+            } else {
+                Some(serde_json::from_str(&text).context("Invalid draft")?)
+            }),
             "interact" => Operation::Interact(
                 serde_json::from_str(&text)
                     .map_err(|_| anyhow::anyhow!("Invalid direct action"))?,
@@ -1649,6 +1748,7 @@ impl Desktop {
             account,
             server,
             route: channel.clone(),
+            direct_focus: String::new(),
         };
         self.submit_in_scope(
             Command::Send(
@@ -1667,7 +1767,10 @@ impl Desktop {
             bytes.len() <= preview::MAX_BYTES && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
             "Paste a PNG image up to 8 MiB"
         );
-        self.submit(Command::PastePng(channel, zeroize::Zeroizing::new(bytes.to_vec())))
+        self.submit(Command::PastePng(
+            channel,
+            zeroize::Zeroizing::new(bytes.to_vec()),
+        ))
     }
     /// # Errors
     /// Returns a submission error if the account worker cannot accept a request.
@@ -1678,13 +1781,25 @@ impl Desktop {
     /// # Errors
     /// Fails closed if the transfer exchange cannot be read.
     pub fn take_previews(&self) -> Result<Vec<ffi::FilePreview>> {
-        let preview = self.transfers.preview.lock()
-            .map_err(|_| anyhow::anyhow!("Preview exchange failed"))?.take();
-        let scope = self.scope.lock().map_err(|_| anyhow::anyhow!("Preview scope unavailable"))?;
-        Ok(preview.into_iter().filter(|item| {
-            !self.lock.pending() && item.account == scope.account &&
-                item.server == scope.server && item.route == scope.route
-        }).collect())
+        let preview = self
+            .transfers
+            .preview
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Preview exchange failed"))?
+            .take();
+        let scope = self
+            .scope
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Preview scope unavailable"))?;
+        Ok(preview
+            .into_iter()
+            .filter(|item| {
+                !self.lock.pending()
+                    && item.account == scope.account
+                    && item.server == scope.server
+                    && item.route == scope.route
+            })
+            .collect())
     }
     /// # Errors
     /// Returns a submission error if the account worker cannot accept files.
@@ -2032,6 +2147,11 @@ impl std::fmt::Debug for ffi::DirectThread {
     }
 }
 
+impl std::fmt::Debug for ffi::DirectFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Direct file [private]")
+    }
+}
 impl std::fmt::Debug for ffi::DirectPost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Direct post [private]")

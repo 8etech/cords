@@ -11,6 +11,7 @@ Pane {
     property string selectedAccount: ""
     property string selectedLabel: ""
     property bool creating: false
+    property bool linking: false
     property bool migrating: false
     property bool removalSubmitted: false
     padding: 0
@@ -18,6 +19,9 @@ Pane {
         selectedAccount = "";
         selectedLabel = "";
         creating = false;
+        linking = false;
+        linkAccountId.clear();
+        linkCertificate.clear();
         migrating = false;
         password.clear();
         confirmation.clear();
@@ -197,6 +201,43 @@ Pane {
                     horizontalAlignment: Text.AlignHCenter
                     font.pixelSize: Theme.headingSize
                 }
+                CordsButton {
+                    visible: picker.creating && !!picker.desktop.state.devicePilot
+                    text: picker.linking ? "Cancel device link" : "Link this device instead"
+                    enabled: !picker.desktop.busy
+                    onClicked: {
+                        picker.linking = !picker.linking;
+                        linkAccountId.clear();
+                        linkCertificate.clear();
+                        if (picker.linking) picker.desktop.directAction("", "beginLink", "");
+                    }
+                }
+                CordsLabel {
+                    visible: picker.linking
+                    Layout.fillWidth: true
+                    text: "Compare this full key on your root device before approving. Copy back the verified account ID and authorization. Keep this window open."
+                }
+                CordsField {
+                    visible: picker.linking
+                    Accessible.name: "New device public key"
+                    Layout.fillWidth: true
+                    readOnly: true
+                    text: picker.desktop.state.linkPublic || ""
+                }
+                CordsField {
+                    id: linkAccountId
+                    visible: picker.linking
+                    placeholderText: "Verified account ID"
+                    maximumLength: 43
+                    Layout.fillWidth: true
+                }
+                CordsField {
+                    id: linkCertificate
+                    visible: picker.linking
+                    placeholderText: "Device authorization"
+                    maximumLength: 4096
+                    Layout.fillWidth: true
+                }
                 CordsField {
                     id: nickname
                     visible: picker.creating || picker.migrating
@@ -249,15 +290,17 @@ Pane {
                     id: submit
                     objectName: "accountSubmit"
                     visible: password.visible
-                    text: picker.desktop.busy ? "Working…" : picker.migrating ? "Migrate vault" : picker.creating ? "Create account" : "Log in"
+                    text: picker.desktop.busy ? "Working…" : picker.migrating ? "Migrate vault" : picker.linking ? "Link this device" : picker.creating ? "Create account" : "Log in"
                     primary: true
                     Layout.fillWidth: true
-                    enabled: !picker.desktop.busy && ((picker.creating || picker.migrating) ? nickname.text.trim().length > 0 && (allowWeak.checked || Array.from(password.text).length >= 12) && password.text === confirmation.text : picker.selectedAccount.length > 0)
+                    enabled: !picker.desktop.busy && (!picker.linking || (!!picker.desktop.state.linkPublic && linkAccountId.length === 43 && !!linkCertificate.text)) && ((picker.creating || picker.migrating) ? nickname.text.trim().length > 0 && (allowWeak.checked || Array.from(password.text).length >= 12) && password.text === confirmation.text : picker.selectedAccount.length > 0)
                     onClicked: {
                         if (!enabled)
                             return;
                         if (picker.migrating)
                             picker.desktop.migrateAccount(nickname.text, oldPassword.text, password.text, allowWeak.checked);
+                        else if (picker.linking)
+                            picker.desktop.linkAccount(nickname.text, password.text, linkAccountId.text, linkCertificate.text);
                         else if (picker.creating)
                             picker.desktop.createAccount(nickname.text, password.text, allowWeak.checked);
                         else

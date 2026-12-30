@@ -105,7 +105,9 @@ async fn packaged_admin_fixture() -> Result<()> {
         if let Some(audio) = std::env::var_os("CORDS_TEST_INLINE_WAV") {
             let encrypted = owner.create_channel("Media lab").await?;
             peer.publish_key_package().await?;
-            owner.add_member(&encrypted, &peer.status().device_id).await?;
+            owner
+                .add_member(&encrypted, &peer.status().device_id)
+                .await?;
             peer.join_channel(&encrypted).await?;
             let wave = std::fs::read(audio)?;
             anyhow::ensure!(wave.starts_with(b"RIFF") && wave.len() <= 1024 * 1024);
@@ -122,11 +124,19 @@ async fn packaged_admin_fixture() -> Result<()> {
                 ("silence.wav", "audio/wav", &wave[..]),
                 ("large.mp4", "video/mp4", &large[..]),
             ] {
-                uploads.push(peer.upload_attachment(
-                    encrypted.parse()?, u64::try_from(blob.len())?, name.into(), mime.into(), blob,
-                ).await?);
+                uploads.push(
+                    peer.upload_attachment(
+                        encrypted.parse()?,
+                        u64::try_from(blob.len())?,
+                        name.into(),
+                        mime.into(),
+                        blob,
+                    )
+                    .await?,
+                );
             }
-            peer.stage_send_with_attachments(&encrypted, "Encrypted media lab", uploads).await?;
+            peer.stage_send_with_attachments(&encrypted, "Encrypted media lab", uploads)
+                .await?;
             peer.flush().await?;
         }
     }
@@ -263,7 +273,22 @@ async fn packaged_admin_fixture() -> Result<()> {
 
     socket.abort();
     let purpose = std::fs::read_to_string(root.join("stop"))?;
-    if purpose.trim() == "inline" {
+    if purpose.trim() == "direct" {
+        let files: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM attachment_reservations WHERE direct_frame IS NOT NULL",
+        )
+        .fetch_one(pool)
+        .await?;
+        anyhow::ensure!(files == 2, "Expected two direct attachments");
+        let wire: String = sqlx::query_scalar("SELECT frames FROM direct_pairs")
+            .fetch_one(pool)
+            .await?;
+        anyhow::ensure!(
+            !wire.contains("Direct file test")
+                && !wire.contains("note.txt")
+                && !wire.contains("From linked device")
+        );
+    } else if purpose.trim() == "inline" {
         anyhow::ensure!(movie.is_some());
         if std::env::var_os("CORDS_TEST_INLINE_WAV").is_some() {
             let encrypted: String = sqlx::query_scalar("SELECT id FROM channels WHERE name='Media lab' AND confidentiality_mode='encrypted'")
@@ -756,8 +781,7 @@ async fn display_order_and_private_activity() -> Result<()> {
         ))
         .await?;
     eventually!(
-        !left.view(&author, &sid, &public).ready
-            && !right.view(&peer_id, &sid, &public).ready
+        !left.view(&author, &sid, &public).ready && !right.view(&peer_id, &sid, &public).ready
     );
     assert!(left.view(&author, &sid, &public).typing.is_empty());
     peer.synchronize().await?;
@@ -784,7 +808,12 @@ async fn display_order_and_private_activity() -> Result<()> {
     right.clear();
     peer.maintain_activity(&mut right, &public);
     owner.maintain_activity(&mut left, &public);
-    eventually!(right.view(&peer_id, &sid, &public).available.contains(&author));
+    eventually!(
+        right
+            .view(&peer_id, &sid, &public)
+            .available
+            .contains(&author)
+    );
     right.input(&public, true);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(left.view(&author, &sid, &public).ready);

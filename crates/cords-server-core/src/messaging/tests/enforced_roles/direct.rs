@@ -10,6 +10,9 @@ async fn direct_pair_tls() -> Result<()> {
 async fn run_pair_tls() -> Result<()> {
     use cords_client_core::client::direct::{Operation, Phase};
     let (service, directory, code) = fixture_with_state(false).await?;
+    let service = service.with_attachment_blobs(
+        crate::attachment_blobs::LocalAttachmentBlobs::new(directory.path().join("blobs"))?,
+    );
     activate_candidate(&service).await?;
     assert!(service.0.store.require_action_readers(true).await?);
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -103,10 +106,23 @@ async fn run_pair_tls() -> Result<()> {
     assert_eq!(owner.conversations()[0].messages[1].body, "received");
     // Fail AFTER the next accepted write. Retrying must acknowledge the stored
     // signed frame rather than advancing the ratchet or cursor again.
+    let file = owner
+        .stage_attachment(
+            key.parse()?,
+            8,
+            "original.txt".into(),
+            "text/plain".into(),
+            &b"original"[..],
+        )
+        .await?;
+    let descriptor = owner.resume_attachment(file).await?;
     probe.drop_ack.store(true, SeqCst);
     assert!(
         owner
-            .direct(&key, Operation::Send("lost acknowledgement".into()))
+            .direct(
+                &key,
+                Operation::Files("lost acknowledgement".into(), vec![descriptor])
+            )
             .await
             .is_err()
     );
@@ -175,6 +191,21 @@ async fn run_pair_tls() -> Result<()> {
     assert!(owner.layout().is_some());
     owner.refresh_direct().await?;
     assert_eq!(owner.conversations()[0].id, key);
+    let stale = owner
+        .stage_attachment(
+            key.parse()?,
+            4,
+            "draft.txt".into(),
+            "text/plain".into(),
+            &b"hold"[..],
+        )
+        .await?;
+    owner.select_server(&away).await?;
+    assert!(owner.direct(&key, Operation::Move).await.is_err());
+    assert_eq!(owner.conversations()[0].server, home);
+    owner.select_server(&home).await?;
+    owner.cancel_attachment(stale).await?;
+    assert!(owner.attachment_drafts(key.parse()?).await?.is_empty());
     owner.select_server(&away).await?;
     peer.select_server(&away).await?;
     owner.direct(&key, Operation::Draft("saved".into())).await?;
@@ -224,6 +255,55 @@ async fn run_pair_tls() -> Result<()> {
             .is_err()
     );
     owner.select_server(&away).await?;
+    let (third, _third_dir, claim3) = fixture_with_state(false).await?;
+    activate_candidate(&third).await?;
+    let third_tls = traced_fixture(
+        &third,
+        certificate.cert.der().to_vec(),
+        certificate.signing_key.serialize_der(),
+        "127.0.0.1:0",
+        None,
+        None,
+        false,
+    )
+    .await?;
+    owner.trust(&third_tls.origin).await?;
+    owner.claim_ownership(&claim3).await?;
+    peer.trust(&third_tls.origin).await?;
+    peer.authenticate().await?;
+    owner.synchronize().await?;
+    peer.synchronize().await?;
+    peer.direct(&key, Operation::Move).await?;
+    assert_eq!(peer.conversations()[0].phase, Phase::Moving);
+    peer.shutdown().await;
+    let mut peer = peer_registry.unlock(&target, password).await?;
+    assert_eq!(peer.conversations()[0].moves, 2);
+    owner.direct(&key, Operation::Move).await?;
+    peer.refresh_direct().await?;
+    peer.direct(&key, Operation::Send("third courier".into()))
+        .await?;
+    owner.refresh_direct().await?;
+    assert_eq!(owner.conversations()[0].messages.len(), 5);
+    assert_eq!(owner.conversations()[0].id, key);
+    let current = owner.status().server_id;
+    owner.select_server(&away).await?;
+    assert!(owner.direct(&key, Operation::Move).await.is_err());
+    owner.select_server(&current).await?;
+    let previous = peer.conversations()[0].messages[2].message_id.clone();
+    assert!(
+        peer.prepare_attachment_download(&key, &previous, file)
+            .await
+            .is_err()
+    );
+    peer.select_server(&home).await?;
+    let mut original = Vec::new();
+    peer.prepare_attachment_download(&key, &previous, file)
+        .await?
+        .verify(&mut original, |_, _| {})
+        .await?;
+    assert_eq!(original, b"original");
+    assert_eq!(peer.conversations()[0].server, current);
+    peer.select_server(&current).await?;
     peer.direct(&key, Operation::Block).await?;
     peer.shutdown().await;
     let mut peer = peer_registry.unlock(&target, password).await?;
@@ -239,7 +319,7 @@ async fn run_pair_tls() -> Result<()> {
     assert_eq!(owner.conversations()[0].phase, Phase::Closed);
     peer.direct(&key, Operation::Unblock).await?;
     assert_eq!(peer.conversations()[0].phase, Phase::Closed);
-    assert_eq!(peer.conversations()[0].messages.len(), 4);
+    assert_eq!(peer.conversations()[0].messages.len(), 5);
     assert_eq!(peer.conversations()[0].unread, 0);
     assert!(peer.request_direct(&sender).await.is_err());
     peer.shutdown().await;
@@ -401,6 +481,9 @@ async fn direct_pair_device_exclusion() -> Result<()> {
 async fn direct_crossed_requests_and_live_delivery() -> Result<()> {
     use cords_client_core::client::direct::{Operation, Phase};
     let (service, directory, code) = fixture_with_state(false).await?;
+    let service = service.with_attachment_blobs(
+        crate::attachment_blobs::LocalAttachmentBlobs::new(directory.path().join("blobs"))?,
+    );
     activate_candidate(&service).await?;
     assert!(service.0.store.require_action_readers(true).await?);
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -848,5 +931,315 @@ async fn direct_request_budget_and_revocation() -> Result<()> {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires private PostgreSQL and TLS"]
+async fn direct_linked_network() -> Result<()> {
+    Box::pin(run_linked()).await
+}
+async fn run_linked() -> Result<()> {
+    use cords_client_core::client::direct::{Operation, Phase};
+    let (service, directory, code) = fixture_with_state(false).await?;
+    let service = service.with_attachment_blobs(
+        crate::attachment_blobs::LocalAttachmentBlobs::new(directory.path().join("blobs"))?,
+    );
+    activate_candidate(&service).await?;
+    assert!(service.0.store.require_action_readers(true).await?);
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    use std::sync::atomic::Ordering::SeqCst;
+    let probe = Arc::new(DirectProbe::default());
+    let tls = traced_fixture(
+        &service,
+        certificate.cert.der().to_vec(),
+        certificate.signing_key.serialize_der(),
+        "127.0.0.1:0",
+        None,
+        Some(probe.clone()),
+        false,
+    )
+    .await?;
+    let ca = directory.path().join("ca.pem");
+    std::fs::write(&ca, certificate.cert.pem())?;
+    let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+    let owner_registry =
+        AccountRegistry::open(&directory.path().join("a"), &migrations, Some(&ca)).await?;
+    let peer_registry =
+        AccountRegistry::open(&directory.path().join("b"), &migrations, Some(&ca)).await?;
+    let password = "Synthetic message events only 8744!";
+    let mut owner = owner_registry.create("Author", password, false).await?;
+    let mut peer = peer_registry.create("Reader", password, false).await?;
+    owner.trust(&tls.origin).await?;
+    owner.claim_ownership(&code).await?;
+    peer.trust(&tls.origin).await?;
+    peer.authenticate().await?;
+
+    let sender = owner.status().account_id;
+    let target = peer.status().account_id;
+    owner.synchronize().await?;
+    peer.synchronize().await?;
+    assert!(owner.supports_direct() && peer.supports_direct());
+    assert!(owner.request_direct(&sender).await.is_err());
+    let key = owner.request_direct(&target).await?;
+    assert!(
+        owner
+            .direct(&key, Operation::Send("early".into()))
+            .await
+            .is_err()
+    );
+    peer.refresh_direct().await?;
+    assert_eq!(peer.conversations()[0].phase, Phase::Incoming);
+    assert!(peer.conversations()[0].messages.is_empty());
+    peer.direct(&key, Operation::Accept).await?;
+    owner.refresh_direct().await?;
+    owner.direct(&key, Operation::Establish).await?;
+
+    use cords_identity::Enrollment;
+    peer.refresh_direct().await?;
+    owner
+        .direct(&key, Operation::Send("before admission".into()))
+        .await?;
+    let linked_registry =
+        AccountRegistry::open(&directory.path().join("linked"), &migrations, Some(&ca)).await?;
+    let enroll = Enrollment::generate();
+    let cert = peer.certify_device(&enroll.public_key()).await?;
+    let device = cert.value.device_id.clone();
+    assert!(
+        Enrollment::generate()
+            .finish(&target, cert.clone(), now()?)
+            .is_err()
+    );
+    let identity = enroll.finish(&target, cert, now()?)?;
+    assert!(!identity.holds_root() && identity.revoke(now()?).is_err());
+    let mut linked = linked_registry
+        .link_device("Linked", password, identity)
+        .await?;
+    linked.trust(&tls.origin).await?;
+    linked.authenticate().await?;
+    linked.synchronize().await?;
+    assert!(linked.conversations().is_empty());
+    owner
+        .direct(&key, Operation::Send("while awaiting inclusion".into()))
+        .await?;
+    let package = linked.offer_direct_device(&key).await?;
+    // Preserve the other account's competing proposal through an outage.
+    let left = Enrollment::generate();
+    let left_cert = owner.certify_device(&left.public_key()).await?;
+    let mut sibling = AccountRegistry::open(&directory.path().join("left"), &migrations, Some(&ca))
+        .await?
+        .link_device("Left", password, left.finish(&sender, left_cert, now()?)?)
+        .await?;
+    sibling.trust(&tls.origin).await?;
+    sibling.authenticate().await?;
+    sibling.synchronize().await?;
+    let pool = service.0.store.pool();
+    sqlx::raw_sql("CREATE FUNCTION pending_add() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'outage'; END $$;
+        CREATE TRIGGER pending_add BEFORE UPDATE ON direct_pairs FOR EACH ROW EXECUTE FUNCTION pending_add()").execute(pool).await?;
+    assert!(
+        owner
+            .direct(
+                &key,
+                Operation::AddDevice(Box::new(sibling.offer_direct_device(&key).await?))
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(owner.conversations()[0].phase, Phase::Pending);
+    owner.shutdown().await;
+    sqlx::raw_sql("DROP TRIGGER pending_add ON direct_pairs")
+        .execute(pool)
+        .await?;
+    let (guard, mut inbox) = linked.notifications().await?;
+    probe.drop_ack.store(true, SeqCst);
+    assert!(
+        peer.direct(&key, Operation::AddDevice(Box::new(package)))
+            .await
+            .is_err()
+    );
+    assert_eq!(peer.conversations()[0].phase, Phase::Pending);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(4), inbox.recv()).await?,
+        Some(cords_client_core::client::Notification::Advanced)
+    ));
+    drop(guard);
+    peer.shutdown().await;
+    let mut peer = peer_registry.unlock(&target, password).await?;
+    peer.direct(&key, Operation::Retry).await?;
+    let mut owner = owner_registry.unlock(&sender, password).await?;
+    assert!(owner.direct(&key, Operation::Retry).await.is_err());
+    owner.refresh_direct().await?;
+    assert_eq!(owner.conversations()[0].phase, Phase::Ready);
+    owner
+        .direct(
+            &key,
+            Operation::AddDevice(Box::new(sibling.offer_direct_device(&key).await?)),
+        )
+        .await?;
+    sibling.refresh_direct().await?;
+    assert_eq!(sibling.conversations()[0].devices.len(), 4);
+    assert!(sibling.conversations()[0].messages.is_empty());
+    linked.shutdown().await;
+    let mut linked = linked_registry.unlock(&target, password).await?;
+    linked.refresh_direct().await?;
+    assert_eq!(linked.conversations()[0].messages.len(), 0);
+    assert!(
+        linked
+            .certify_device(&Enrollment::generate().public_key())
+            .await
+            .is_err()
+    );
+    let (a, b) = tokio::join!(
+        peer.direct(&key, Operation::Send("anchor".into())),
+        linked.direct(&key, Operation::Send("sibling".into()))
+    );
+    a?;
+    b?;
+    owner.refresh_direct().await?;
+    assert_eq!(owner.conversations()[0].messages.len(), 4);
+    sibling.refresh_direct().await?;
+    assert_eq!(sibling.conversations()[0].messages.len(), 2);
+    linked.refresh_direct().await?;
+    assert_eq!(linked.conversations()[0].messages.len(), 2);
+    peer.direct(&key, Operation::RemoveDevice(device)).await?;
+    assert!(linked.refresh_direct().await.is_err());
+    owner
+        .direct(&key, Operation::Send("after exclusion".into()))
+        .await?;
+    peer.refresh_direct().await?;
+    assert_eq!(peer.conversations()[0].messages.len(), 5);
+    let fresh = Enrollment::generate();
+    let new_cert = peer.certify_device(&fresh.public_key()).await?;
+    let mut replacement =
+        AccountRegistry::open(&directory.path().join("new"), &migrations, Some(&ca))
+            .await?
+            .link_device("New", password, fresh.finish(&target, new_cert, now()?)?)
+            .await?;
+    replacement.trust(&tls.origin).await?;
+    replacement.authenticate().await?;
+    replacement.synchronize().await?;
+    peer.direct(
+        &key,
+        Operation::AddDevice(Box::new(replacement.offer_direct_device(&key).await?)),
+    )
+    .await?;
+    owner
+        .direct(&key, Operation::Send("new epoch".into()))
+        .await?;
+    replacement.refresh_direct().await?;
+    assert_eq!(replacement.conversations()[0].messages.len(), 1);
+    assert_eq!(replacement.conversations()[0].messages[0].body, "new epoch");
+    assert!(
+        linked
+            .direct(&key, Operation::Send("forbidden".into()))
+            .await
+            .is_err()
+    );
+    let route = key.parse()?;
+    let reply = cords_protocol::interactions::Action::Post {
+        text: "retained context".into(),
+        reply: Some(owner.conversations()[0].messages[0].message_id.clone()),
+        mention: None,
+    };
+    owner
+        .direct(&key, Operation::Amend(Some(reply.clone())))
+        .await?;
+    let bytes = vec![0x42; 300_001];
+    let first = owner
+        .stage_attachment(
+            route,
+            bytes.len() as u64,
+            "sealed-sample.bin".into(),
+            "application/octet-stream".into(),
+            bytes.as_slice(),
+        )
+        .await?;
+    let second = owner
+        .stage_attachment(
+            route,
+            5,
+            "next.txt".into(),
+            "text/plain".into(),
+            &b"other"[..],
+        )
+        .await?;
+    owner
+        .direct(&key, Operation::Draft("with files".into()))
+        .await?;
+    owner.shutdown().await;
+    let mut owner = owner_registry.unlock(&sender, password).await?;
+    assert_eq!(owner.conversations()[0].amendment, Some(&reply));
+    assert_eq!(owner.attachment_drafts(route).await?.len(), 2);
+    // Drop the actual transport future at a chunk boundary, as the desktop does.
+    let interrupted = tokio::sync::Notify::new();
+    let upload = owner.prepare_attachment_upload(route, &[first]).await?;
+    tokio::select! {
+        biased;
+        () = interrupted.notified() => {},
+        _ = upload.upload(|_,done,total| if done == 1 && done < total {interrupted.notify_one();}) => panic!("upload ran past cancellation"),
+    }
+    assert_eq!(owner.attachment_drafts(route).await?.len(), 2);
+    let mut progress = 0;
+    assert!(
+        owner
+            .resume_attachment_with_progress(first, |_, _| {
+                progress += 1;
+            })
+            .await
+            .is_ok()
+    );
+    assert!(progress > 0);
+    let files = vec![
+        owner.resume_attachment(first).await?,
+        owner.resume_attachment(second).await?,
+    ];
+    probe.drop_ack.store(true, SeqCst);
+    assert!(
+        owner
+            .direct(&key, Operation::Files("with files".into(), files))
+            .await
+            .is_err()
+    );
+    assert_eq!(owner.conversations()[0].phase, Phase::Pending);
+    assert!(owner.attachment_drafts(route).await?.is_empty());
+    owner.direct(&key, Operation::Retry).await?;
+    assert!(owner.staged_attachment_ids().await?.is_empty());
+    replacement.refresh_direct().await?;
+    let msg = &replacement.conversations()[0].messages[1];
+    assert_eq!(msg.attachments.len(), 2);
+    let mut out = Vec::new();
+    let mid = msg.message_id.clone();
+    let download = replacement
+        .prepare_attachment_download(&key, &mid, first)
+        .await?;
+    let mut partial = Vec::new();
+    tokio::select! {
+        biased;
+        () = interrupted.notified() => {},
+        _ = download.verify(&mut partial, |done,total| if done == 1 && done < total {interrupted.notify_one();}) => panic!("download ran past cancellation"),
+    }
+    assert!(!partial.is_empty() && partial.len() < bytes.len());
+    drop(partial);
+    replacement
+        .prepare_attachment_download(&key, &mid, first)
+        .await?
+        .verify(&mut out, |_, _| {})
+        .await?;
+    assert_eq!(out, bytes);
+    let mut other = Vec::new();
+    replacement
+        .prepare_attachment_download(&key, &mid, second)
+        .await?
+        .verify(&mut other, |_, _| {})
+        .await?;
+    assert_eq!(other, b"other");
+    owner.direct(&key, Operation::Interact(reply)).await?;
+    assert!(owner.conversations()[0].amendment.is_none());
+    let frames: String = sqlx::query_scalar("SELECT frames FROM direct_pairs WHERE id=$1")
+        .bind(&key)
+        .fetch_one(service.0.store.pool())
+        .await?;
+    assert!(!frames.contains("sealed-sample") && !frames.contains("with files"));
+    assert!(!frames.contains("before admission") && !frames.contains("after exclusion"));
     Ok(())
 }

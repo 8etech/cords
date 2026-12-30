@@ -70,7 +70,7 @@ void Controller::apply(const cords::Snapshot &s) {
         m_state["server"].toString() != qs(s.server) || m_state["route"].toString() != qs(s.route);
     const bool previewsAllowed = cords::previews_allowed(s);
     if (changed || !previewsAllowed || !s.preferences.link_previews) m_titles.clear();
-    if (changed || !previewsAllowed || (!s.preferences.link_previews && !m_inlineUrl.isEmpty())) releaseInline(m_inlineTarget);
+    if (changed || (!previewsAllowed && s.direct_focus.empty()) || (!s.preferences.link_previews && !m_inlineUrl.isEmpty())) releaseInline(m_inlineTarget);
     m_accounts.replace(rows(s.accounts, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", qs(r.name)}, {"avatar", qs(r.avatar)}, {"shape", qs(r.shape)}, {"xMilli", r.x_milli}, {"yMilli", r.y_milli}, {"zoomMilli", r.zoom_milli}}; }));
     m_servers.replace(rows(s.servers, [](const auto &r) -> QVariantMap { return {{"id", qs(r.id)}, {"name", r.name.empty() ? qs(r.origin) : qs(r.name)}, {"origin", qs(r.origin)}, {"image", qs(r.image)}, {"shape", qs(r.shape)}, {"state", qs(r.state)}, {"selected", r.selected}, {"archived", r.archived}, {"connected", r.connected}, {"error", qs(r.error)}, {"unread", r.unread}, {"unreadCount", QVariant::fromValue(r.unread_count)}, {"mentions", QVariant::fromValue(r.mentions)}}; }));
     const auto channels = rows(s.channels, [](const auto &r) -> QVariantMap {
@@ -190,17 +190,29 @@ void Controller::apply(const cords::Snapshot &s) {
     QVariantList threads;
     for (const auto &thread : s.direct_threads) {
         QVariantList posts;
-        for (const auto &post : thread.posts)
+        for (const auto &post : thread.posts) {
+            QVariantList files;
+            for (const auto &file : post.files)
+                files.append(QVariantMap{{"name", qs(file.name)}, {"id", qs(file.id)}, {"server",qs(file.server)},{"media",qs(file.media)},{"size",QVariant::fromValue(file.size)}});
             posts.append(QVariantMap{{"id", qs(post.id)}, {"reply", qs(post.reply)}, {"edited", post.edited},
-                {"reactions", qs(post.reactions)}, {"liked", post.liked}, {"mine", post.mine}, {"body", qs(post.body)}, {"timestamp", QVariant::fromValue(post.timestamp)}});
+                {"reactions", qs(post.reactions)}, {"liked", post.liked}, {"mine", post.mine}, {"body", qs(post.body)}, {"timestamp", QVariant::fromValue(post.timestamp)},{"files",files}});
+        }
         threads.append(QVariantMap{{"id", qs(thread.id)}, {"peer", qs(thread.peer)}, {"server", qs(thread.server)},
-            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close}, {"canMove", thread.can_move}, {"actions", thread.actions},
+            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close}, {"canMove", thread.can_move}, {"endpoints", strings(thread.endpoints)}, {"canLink",thread.can_link},{"amendment",qs(thread.amendment)}, {"moves",thread.moves}, {"files",thread.files}, {"actions", thread.actions},
             {"draft", qs(thread.draft)}, {"posts", posts}});
     }
     m_state.insert("supportsDirect", s.supports_direct);
     m_state.insert("directIncomplete", s.direct_incomplete);
     m_state.insert("directFocus", qs(s.direct_focus));
+    m_state.insert("devicePilot",s.device_pilot);
+    m_state.insert("rootPresent",s.root_present);
+    m_state.insert("linkPublic",qs(s.link_public));
+    m_state.insert("linkResult",qs(s.link_result));
     m_state.insert("directThreads", threads);
+    QVariantList directDrafts;
+    for (const auto &file : s.direct_drafts)
+        directDrafts.append(QVariantMap{{"id", qs(file.id)}, {"name",qs(file.name)}});
+    m_state.insert("directDrafts",directDrafts);
     m_state.insert("supportsActivity", s.supports_activity);
     m_state.insert("shareAvailability", s.presence);
     m_state.insert("shareTyping", s.typing);
@@ -273,6 +285,7 @@ TWO(sendMessage, send_message) TWO(addDevice, add_device) TWO(removeDevice, remo
 #undef SIMPLE
 #undef ONE
 #undef TWO
+void Controller::linkAccount(QString name, QString password, QString account, QString certificate) { submit([&] { m_desktop->link_account(rs(name), rs(password), rs(account),rs(certificate)); }); }
 void Controller::createAccount(QString name, QString password, bool weak) { submit([&] { m_desktop->create_account(rs(name), rs(password), weak); }); }
 void Controller::migrateAccount(QString name, QString old, QString password, bool weak) { submit([&] { m_desktop->migrate_account(rs(name), rs(old), rs(password), weak); }); }
 void Controller::hideWhileLocking() {
@@ -507,14 +520,14 @@ QByteArray Controller::clipboardPng(const QImage &source) {
 
 bool Controller::pasteImage(QString channel) {
     if (m_locking || !m_state.value("unlocked").toBool() || channel.isEmpty() ||
-        channel != m_state.value("route").toString()) return false;
+        (channel != m_state.value("route").toString() && channel != m_state.value("directFocus").toString())) return false;
     auto *clipboard = QGuiApplication::clipboard();
     const auto *mime = clipboard->mimeData();
     if (!mime || !mime->hasImage() || mime->hasUrls()) return false;
     submit([&] {
         if (!m_state.value("supportsAttachments").toBool() || !m_state.value("connected").toBool())
             throw std::runtime_error("Connect to a server that supports attachments to paste images");
-        if (m_state.value("attachmentDrafts").toList().size() >= 8)
+        if (m_state.value(channel == m_state.value("directFocus").toString() ? "directDrafts" : "attachmentDrafts").toList().size() >= 8)
             throw std::runtime_error("Choose at most eight attachments");
         const auto png = clipboardPng(clipboard->image());
         m_desktop->paste_png(rs(channel), {reinterpret_cast<const std::uint8_t *>(png.constData()), size_t(png.size())});
@@ -593,8 +606,10 @@ void Controller::openAttachment(QString channel, QString message, QString object
     submit([&] { m_desktop->open_attachment(rs(channel), rs(message), rs(object)); });
 }
 bool Controller::requestInline(InlineMedia *target, QString route, QString message, QString object, QString url, bool expanded) {
-    if (!target || m_locking || !m_state.value("previewsAllowed", true).toBool() || !m_state["unlocked"].toBool() || !m_state["connected"].toBool() ||
-        route != m_state["route"].toString() || m_busy || m_state["transferId"].toULongLong()) return false;
+    const bool direct = !route.isEmpty() && route == m_state.value("directFocus").toString() && !object.isEmpty() && url.isEmpty();
+    if (!target || m_locking || !m_state["unlocked"].toBool() || !m_state["connected"].toBool() ||
+        (!direct && (!m_state.value("previewsAllowed", true).toBool() || route != m_state["route"].toString())) ||
+        m_busy || m_state["transferId"].toULongLong()) return false;
     if (!url.isEmpty()) {
         if (!m_state["preferences"].toMap()["linkPreviews"].toBool()) return false;
         if (m_titles.contains(url) || m_titles.size() >= 32) {

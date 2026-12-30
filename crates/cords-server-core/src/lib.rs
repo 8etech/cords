@@ -155,7 +155,11 @@ impl ServerIdentity {
         message_actions: bool,
     ) -> Result<SignedServerMetadataV1, IdentityError> {
         self.signed_metadata_with_reader_policy(
-            server_name, join_policy, attachments, message_actions, message_actions,
+            server_name,
+            join_policy,
+            attachments,
+            message_actions,
+            message_actions,
         )
     }
 
@@ -178,6 +182,10 @@ impl ServerIdentity {
             features.push(cords_protocol::direct::HEADS.into());
             features.push(cords_protocol::direct::CUTOVER.into());
             features.push(cords_protocol::direct::ACTIONS.into());
+            features.push(cords_protocol::direct::DEVICES.into());
+            if attachments {
+                features.push(cords_protocol::direct::FILES.into());
+            }
         }
         if retained_actions || message_actions {
             features.push(cords_protocol::interactions::REQUIRED_READER.into());

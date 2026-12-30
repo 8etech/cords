@@ -1315,14 +1315,93 @@ private slots:
         QVERIFY(content);
         const auto findReaction = [&] {
             for (auto *child : content->childItems()) {
-                if (auto *like = child->findChild<QQuickItem *>("likePeerDirect"); like && like->isVisible()) return like;
+                if (auto *like = child->findChild<QQuickItem *>("likePeerDirect"); like && like->isVisible() && like->isEnabled() && child->isVisible()) return like;
             }
             return static_cast<QQuickItem *>(nullptr);
         };
-        QTRY_VERIFY(findReaction());
+        QTRY_VERIFY(!owner.busy() && findReaction());
         QVERIFY(QMetaObject::invokeMethod(findReaction(), "click"));
+        QTRY_VERIFY_WITH_TIMEOUT(first(owner)["posts"].toList().value(1).toMap()["reactions"].toString().contains("1"), 15000);
         QTRY_VERIFY_WITH_TIMEOUT(first(peer)["posts"].toList().value(1).toMap()["reactions"].toString().contains("1"), 30000);
         QCOMPARE(first(peer)["posts"].toList().size(), 2);
+        if (owner.state()["devicePilot"].toBool()) {
+            Controller linked(root + "/linked", QStringLiteral(CORDS_TEST_MIGRATIONS), root + "/ca.pem");
+            QTRY_VERIFY_WITH_TIMEOUT(linked.state()["devicePilot"].toBool(), 15000);
+            linked.directAction("", "beginLink", "");
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.busy() && !linked.state()["linkPublic"].toString().isEmpty(), 15000);
+            peer.directAction(id, "certify", linked.state()["linkPublic"].toString());
+            QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && !peer.state()["linkResult"].toString().isEmpty(), 15000);
+            linked.linkAccount("Secondary", "Independent blue marmalade 387!",ready["admin"].toString(), peer.state()["linkResult"].toString());
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.busy() && linked.state()["unlocked"].toBool(), 30000);
+            QVERIFY(!linked.state()["rootPresent"].toBool());
+            linked.trustServer(owner.state()["origin"].toString());
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.busy(), 15000);
+            linked.authenticate();
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.busy(), 15000);
+            linked.synchronize();
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.busy() && linked.state()["supportsDirect"].toBool(),30000);
+            linked.directAction("","offer",id);
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.busy() && !linked.state()["linkResult"].toString().isEmpty(),15000);
+            peer.directAction(id,"include",linked.state()["linkResult"].toString());
+            QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["endpoints"].toStringList().size()==3,30000);
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.busy() && first(linked)["phase"]=="Ready",30000);
+            linked.directAction(id,"read","");
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.busy() && linked.state()["directFocus"]==id,15000);
+            QCOMPARE(first(linked)["posts"].toList().size(),0);
+            linked.directAction(id,"send","From linked device");
+            QTRY_VERIFY_WITH_TIMEOUT(first(owner)["posts"].toList().size()==3,30000);
+            QTemporaryDir files;
+            QVERIFY(files.isValid());
+            QFile note(files.filePath("note.txt"));
+            QVERIFY(note.open(QIODevice::WriteOnly));
+            const QByteArray contents("Synthetic direct file");
+            QCOMPARE(note.write(contents),contents.size());
+            note.close();
+            QImage image(32, 18, QImage::Format_RGBA8888);
+            image.fill(QColor("#239caa"));
+            QGuiApplication::clipboard()->setImage(image);
+            const bool pasted=owner.pasteImage(id);
+            QGuiApplication::clipboard()->clear();
+            QVERIFY(pasted);
+            QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["directDrafts"].toList().size()==1,15000);
+            owner.stageAttachments(id,{QUrl::fromLocalFile(note.fileName())});
+            QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["directDrafts"].toList().size()==2,15000);
+            composer->setProperty("text","Direct file test");
+            composer->forceActiveFocus();
+            QTest::keyClick(&window,Qt::Key_Return);
+            QTRY_VERIFY_WITH_TIMEOUT(first(linked)["posts"].toList().size()==2,30000);
+            const auto post=first(linked)["posts"].toList().last().toMap();
+            const auto attachments=post["files"].toList();
+            QCOMPARE(attachments.size(),2);
+            for (const auto &item:attachments) {
+                const auto data=item.toMap();
+                if (data["name"]!="note.txt") continue;
+                const auto output=files.filePath("verified.txt");
+                linked.saveAttachment(id,post["id"].toString(),data["id"].toString(),QUrl::fromLocalFile(output));
+                QTRY_VERIFY_WITH_TIMEOUT(!linked.busy() && QFile::exists(output),30000);
+                QFile result(output);
+                QVERIFY(result.open(QIODevice::ReadOnly));
+                QCOMPARE(result.readAll(),contents);
+            }
+            QVERIFY(QFile::exists(files.filePath("verified.txt")));
+            // Repeater and Loader children belong to the visual tree.
+            const std::function<bool(QQuickItem *)> embedded = [&](QQuickItem *parent) {
+                if (auto *surface = qobject_cast<InlineMedia *>(parent))
+                    return surface->isVisible() && surface->hasFrame() && !surface->failed();
+                for (auto *child : parent->childItems())
+                    if (embedded(child)) return true;
+                return false;
+            };
+            QVERIFY(QMetaObject::invokeMethod(history,"positionViewAtEnd"));
+            QTest::qWait(2500);
+            QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT)+"/direct-before-check.png"));
+            QTRY_VERIFY_WITH_TIMEOUT(embedded(content),12000);
+            QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT)+"/direct-linked-files.png"));
+            peer.directAction(id,"exclude",linked.state()["device"].toString());
+            QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["endpoints"].toStringList().size()==2,30000);
+            linked.lockAccount();
+            QTRY_VERIFY_WITH_TIMEOUT(!linked.state()["unlocked"].toBool(),15000);
+        }
         owner.lockAccount();
         peer.lockAccount();
         QTRY_VERIFY_WITH_TIMEOUT(!owner.state()["unlocked"].toBool() && !peer.state()["unlocked"].toBool(), 15000);

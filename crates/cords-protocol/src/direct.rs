@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub const FEATURE: &str = "dm-pair-pilot-v1";
 pub const ACTIONS: &str = "dm-pair-actions-v1";
 pub const CUTOVER: &str = "dm-pair-cutover-v1";
+pub const FILES: &str = "dm-pair-files-v1";
+pub const DEVICES: &str = "dm-pair-devices-v1";
 pub const HEADS: &str = "dm-pair-heads-v1";
 pub const ROUTES: usize = 16;
 pub const MESSAGES: usize = 64;
@@ -78,6 +80,17 @@ impl Scope {
 pub enum Action {
     Request,
     RequestActions,
+    RequestDevices,
+    Add {
+        contact: Box<Contact>,
+        package: String,
+        commit: String,
+        welcome: String,
+    },
+    Remove {
+        revocation: Box<Signed<crate::messaging::DeviceRevocation>>,
+        commit: String,
+    },
     Cutover(String),
     Accept(String),
     Welcome(String),
@@ -104,6 +117,38 @@ pub struct Transcript {
     pub frames: Vec<Record>,
 }
 
+/// Additional delivery endpoints. The two anchors are immutable.
+#[must_use]
+pub fn linked(frames: &[Record]) -> std::collections::BTreeMap<&str, &Contact> {
+    let mut map = std::collections::BTreeMap::new();
+    for record in frames {
+        match &record.value.action {
+            Action::Add { contact, .. } => {
+                map.insert(
+                    contact.authorization.value.device_id.as_str(),
+                    contact.as_ref(),
+                );
+            }
+            Action::Remove { revocation, .. } => {
+                map.remove(revocation.value.revoked_device_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    map
+}
+#[must_use]
+pub fn change(action: &Action) -> bool {
+    matches!(action, Action::Add { .. } | Action::Remove { .. })
+}
+#[must_use]
+pub fn devices(frames: &[Record]) -> bool {
+    matches!(
+        frames.first().map(|f| &f.value.action),
+        Some(Action::RequestDevices)
+    )
+}
+
 fn bounded(data: &str) -> bool {
     !data.is_empty() && data.len() <= 32768 && decode(data).is_ok()
 }
@@ -116,7 +161,7 @@ pub fn predecessor(
     action: &Action,
 ) -> Result<String, InvalidObject> {
     if !scope.valid()
-        || scope.peer(sender).is_none()
+        || (scope.peer(sender).is_none() && !linked(frames).contains_key(sender))
         || frames
             .last()
             .is_some_and(|r| matches!(r.value.action, Action::Close))
@@ -128,8 +173,31 @@ pub fn predecessor(
         .first()
         .is_some_and(|r| matches!(r.value.action, Action::Cutover(_)));
     let start = if moving { 2 } else { 3 };
+    let anchor = if first { &scope.first } else { &scope.second };
+    let base = frames
+        .iter()
+        .rposition(|r| change(&r.value.action))
+        .map_or(start, |i| i + 1);
+    if change(action) {
+        if !devices(frames) || sender != anchor.device || !(3..MESSAGES + 3).contains(&frames.len())
+        {
+            return Err(InvalidObject);
+        }
+        let extra = linked(frames);
+        match action {
+            Action::Add{contact,package,commit,welcome} if bounded(package)&&bounded(commit)&&bounded(welcome)
+                && contact.user_card.is_none() && contact.authorization.value.account_id==anchor.account
+                && scope.peer(&contact.authorization.value.device_id).is_none()
+                && !frames.iter().any(|r|matches!(&r.value.action,Action::Add{contact:c,..} if c.authorization.value.device_id==contact.authorization.value.device_id))
+                && extra.values().filter(|c|c.authorization.value.account_id==anchor.account).count()<3=>{},
+            Action::Remove{revocation,commit} if bounded(commit) && revocation.value.account_id==anchor.account &&
+                extra.get(revocation.value.revoked_device_id.as_str()).is_some_and(|c| c.authorization.value.account_id==anchor.account)=>{},
+            _=>return Err(InvalidObject)
+        }
+        return Ok(hash(canonical(&frames)?));
+    }
     let prior = match action {
-        Action::Request | Action::RequestActions if first && frames.is_empty() => return Ok(String::new()),
+        Action::Request | Action::RequestActions | Action::RequestDevices if first && frames.is_empty() => return Ok(String::new()),
         Action::Cutover(data) if bounded(data) && (frames.is_empty()
             || (moving && frames.len()==1 && frames[0].value.sender!=sender)) => return Ok(String::new()),
         Action::Accept(data) if !moving && !first && frames.len()==1 && bounded(data) => frames.last(),
@@ -137,10 +205,11 @@ pub fn predecessor(
         Action::Close => frames.first(),
         Action::Message(e) if (start..MESSAGES+start).contains(&frames.len()) && e.protocol_version==1 &&
             e.route_kind=="dm" && e.route_id==scope.id && e.sender_device_id==sender &&
-            e.content_encoding=="mls.application" && e.public_message.is_none() && e.attachment_references.is_empty() &&
+            e.content_encoding=="mls.application" && e.public_message.is_none() && (e.attachment_references.is_empty() || ((devices(frames)||moving) && e.attachment_references.len()<=8 &&
+              e.attachment_references.iter().enumerate().all(|(i,file)|file.server_id==scope.server && !file.object_id.is_nil() && !e.attachment_references[..i].iter().any(|old|old.object_id==file.object_id)))) &&
             uuid(&e.event_id) && uuid(&e.idempotency_key) && bounded(&e.ciphertext) &&
             !frames.iter().any(|r|matches!(&r.value.action,Action::Message(old) if old.event_id==e.event_id || old.idempotency_key==e.idempotency_key)) =>
-            frames[start..].iter().rev().find(|r|r.value.sender==sender).or_else(||frames.get(start-1)),
+            frames[base..].iter().rev().find(|r|r.value.sender==sender).or_else(||frames.get(base-1)),
         _=>None
     };
     Ok(hash(canonical(prior.ok_or(InvalidObject)?)?))
@@ -164,7 +233,13 @@ impl Transcript {
             {
                 return Err(InvalidObject);
             }
-            let c = &self.contacts[usize::from(v.sender == s.second.device)];
+            let c = if s.peer(&v.sender).is_some() {
+                &self.contacts[usize::from(v.sender == s.second.device)]
+            } else {
+                *linked(&self.frames[..i])
+                    .get(v.sender.as_str())
+                    .ok_or(InvalidObject)?
+            };
             r.verify(&c.authorization.value.device_public_key)?;
         }
         Ok(())
@@ -173,6 +248,28 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_device_request_vector() -> Result<(), Box<dyn std::error::Error>> {
+        let j: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-vectors/direct-devices-v1.json"))?;
+        let r: Record = serde_json::from_value(j["frame"].clone())?;
+        r.verify(j["public"].as_str().ok_or(InvalidObject)?)?;
+        assert_eq!(
+            hex::encode(crate::messaging::signing_bytes(&r.value)?),
+            j["hex"]
+        );
+        let vectors = j["framing_only"].as_array().ok_or(InvalidObject)?;
+        assert_eq!(vectors.len(), 2);
+        for vector in vectors {
+            let frame: Record = serde_json::from_value(vector["frame"].clone())?;
+            frame.verify(j["public"].as_str().ok_or(InvalidObject)?)?;
+            assert_eq!(
+                hex::encode(crate::messaging::signing_bytes(&frame.value)?),
+                vector["hex"]
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn independent_action_request_vector() -> Result<(), Box<dyn std::error::Error>> {
         let j: serde_json::Value =

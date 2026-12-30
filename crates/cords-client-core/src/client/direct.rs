@@ -1,5 +1,7 @@
 //! One explicitly selected mutual courier. No fallback to channel authorization.
 use super::*;
+use cords_protocol::direct as wire;
+pub mod devices;
 use cords_protocol::direct::{
     Action, Endpoint, FEATURE, Frame, ROUTES, Record, Scope, TEXT, Transcript, predecessor,
 };
@@ -10,6 +12,12 @@ use std::collections::BTreeSet;
 pub(super) struct Mailbox {
     pub(super) threads: BTreeMap<String, Thread>,
     blocked: BTreeSet<String>,
+    #[serde(skip)]
+    pub(super) stage_change: Option<(String, String, Message, bool)>,
+    #[serde(default)]
+    issued: Vec<devices::Issued>,
+    #[serde(default)]
+    waiting: BTreeMap<String, devices::Waiting>,
     #[serde(skip)]
     pub(super) incomplete: BTreeSet<String>,
 }
@@ -37,6 +45,8 @@ pub(super) struct Thread {
     terminated: bool,
     read: usize,
     draft: String,
+    #[serde(default)]
+    amendment: Option<Interaction>,
 }
 impl Thread {
     fn new(scope: Scope) -> Self {
@@ -51,6 +61,7 @@ impl Thread {
             terminated: false,
             read: 0,
             draft: String::new(),
+            amendment: None,
         }
     }
     fn provider(&self, active: &ConversationCrypto) -> Result<ConversationCrypto> {
@@ -80,15 +91,33 @@ impl Thread {
         self.prior
             .first()
             .or_else(|| self.frames.first())
-            .is_some_and(|r| matches!(r.value.action, Action::RequestActions))
+            .is_some_and(|r| {
+                matches!(
+                    r.value.action,
+                    Action::RequestActions | Action::RequestDevices
+                )
+            })
     }
     fn ready(&self) -> bool {
         self.frames.len() >= if self.prior.is_empty() { 3 } else { 2 } && !self.closed()
     }
+    fn generation(&self) -> usize {
+        self.prior
+            .iter()
+            .map(|f| &f.value.scope.server)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+    fn unused_courier(&self, id: &str) -> bool {
+        self.generation() < 8
+            && self.scope.server != id
+            && !self.prior.iter().any(|r| r.value.scope.server == id)
+            && !self.frames.iter().any(|r| wire::change(&r.value.action))
+    }
     fn approval(&self) -> Result<Vec<u8>> {
         let old = &self
             .prior
-            .first()
+            .last()
             .context("Missing previous courier")?
             .value
             .scope;
@@ -103,7 +132,7 @@ impl Thread {
         );
         Ok(canonical(&(
             "cords.dm.cutover",
-            1,
+            self.generation(),
             old,
             &self.scope,
             hash(canonical(&self.prior)?),
@@ -145,9 +174,14 @@ pub struct Conversation<'a> {
     pub phase: Phase,
     pub messages: &'a [Message],
     pub draft: &'a str,
+    pub amendment: Option<&'a Interaction>,
     pub pending_close: bool,
     pub can_move: bool,
     pub actions: bool,
+    pub files: bool,
+    pub devices: Vec<(&'a str, &'a str)>,
+    pub moves: usize,
+    pub can_link: bool,
     pub unread: usize,
 }
 fn allowed(action: &Interaction) -> bool {
@@ -270,10 +304,16 @@ impl Conversation<'_> {
 }
 
 pub enum Operation {
+    AddDevice(Box<devices::Offer>),
+    RemoveDevice(String),
     Accept,
     Move,
     Establish,
     Send(String),
+    Files(
+        String,
+        Vec<cords_protocol::attachments::AttachmentDescriptorV1>,
+    ),
     Interact(Interaction),
     Close,
     Retry,
@@ -281,6 +321,7 @@ pub enum Operation {
     Unblock,
     Read,
     Draft(String),
+    Amend(Option<Interaction>),
 }
 
 fn courier_error(error: anyhow::Error) -> anyhow::Error {
@@ -301,10 +342,17 @@ fn courier_error(error: anyhow::Error) -> anyhow::Error {
 pub mod roster;
 
 fn check_roster(t: &Thread, crypto: &ConversationCrypto) -> Result<()> {
-    let contacts = t.original.as_deref().context("Original roster missing")?;
-    let scope = t.prior.first().map_or(&t.scope, |r| &r.value.scope);
-    let time = now()?;
-    roster::Roster::pair(scope, contacts, time)?.verify(crypto, time)
+    t.roster()?.verify(crypto, now()?)
+}
+
+fn correspondent<'a>(scope: &'a Scope, account: &str) -> Result<&'a Endpoint> {
+    if scope.first.account == account {
+        Ok(&scope.second)
+    } else if scope.second.account == account {
+        Ok(&scope.first)
+    } else {
+        bail!("Not a direct participant")
+    }
 }
 
 impl Client {
@@ -335,7 +383,9 @@ impl Client {
             .threads
             .values()
             .filter_map(|t| {
-                let peer = t.peer(me).ok()?;
+                let peer = &correspondent(&t.scope, &self.identity.authorization.value.account_id)
+                    .ok()?
+                    .account;
                 let first = t.scope.first.device == *me;
                 let blocked = self.durable.direct.blocked.contains(peer);
                 let phase = if blocked {
@@ -368,10 +418,44 @@ impl Client {
                     phase,
                     messages: if blocked { &[] } else { &t.messages },
                     draft: if blocked { "" } else { &t.draft },
+                    amendment: if blocked || t.closed() {
+                        None
+                    } else {
+                        t.amendment.as_ref()
+                    },
                     actions: t.actions(),
+                    files: t.scope.server == self.durable.server_id
+                        && (wire::devices(&t.frames) || !t.prior.is_empty())
+                        && self.feature(wire::FILES)
+                        && self.supports_attachments(),
+                    moves: t.generation(),
+                    can_link: phase == Phase::Ready
+                        && wire::devices(&t.frames)
+                        && self.identity.holds_root()
+                        && self.feature(wire::DEVICES),
+                    devices: if blocked || !t.ready() {
+                        Vec::new()
+                    } else {
+                        let mut devices = vec![
+                            (
+                                t.scope.first.account.as_str(),
+                                t.scope.first.device.as_str(),
+                            ),
+                            (
+                                t.scope.second.account.as_str(),
+                                t.scope.second.device.as_str(),
+                            ),
+                        ];
+                        devices.extend(
+                            wire::linked(&t.frames)
+                                .into_iter()
+                                .map(|(d, c)| (c.authorization.value.account_id.as_str(), d)),
+                        );
+                        devices
+                    },
                     can_move: phase == Phase::Ready
                         && t.provider.is_some()
-                        && t.prior.is_empty()
+                        && t.unused_courier(&self.durable.server_id)
                         && self.feature(cords_protocol::direct::CUTOVER)
                         && self.durable.server_id != t.scope.server
                         && self.supports_direct(),
@@ -382,7 +466,10 @@ impl Client {
                         t.messages
                             .iter()
                             .skip(t.read)
-                            .filter(|m| m.sender_device_id != *me && visible_post(m))
+                            .filter(|m| {
+                                m.sender_account_id != self.identity.authorization.value.account_id
+                                    && visible_post(m)
+                            })
                             .count()
                     },
                 })
@@ -395,9 +482,9 @@ impl Client {
         if let Some(old) = self.durable.direct.threads.get(&key) {
             ensure!(
                 old.scope == t.scope
-                    || (old.prior.is_empty()
-                        && !t.prior.is_empty()
-                        && canonical(&t.prior)? == canonical(&old.frames)?
+                    || (old.unused_courier(&t.scope.server)
+                        && canonical(&t.prior)?
+                            == canonical(&[old.prior.as_slice(), old.frames.as_slice()].concat())?
                         && t.approval().is_ok()),
                 "Conflicting direct identity"
             );
@@ -407,11 +494,27 @@ impl Client {
                 "Direct pilot storage full"
             );
         }
+        let pending = |thread: &Thread| {
+            thread
+                .pending
+                .as_ref()
+                .and_then(|(_, body)| body.as_ref())
+                .filter(|m| !m.attachments.is_empty())
+                .cloned()
+        };
+        let before = self.durable.direct.threads.get(&key).and_then(pending);
+        let after = pending(&t);
+        self.durable.direct.stage_change = match (before, after) {
+            (Some(m), None) => Some((t.scope.server.clone(), key.clone(), m, true)),
+            (None, Some(m)) => Some((t.scope.server.clone(), key.clone(), m, false)),
+            _ => None,
+        };
         self.durable.direct.threads.insert(key, t);
         if let Err(e) = self.persist(&[], &[]).await {
             self.reload().await?;
             return Err(e);
         }
+        self.durable.direct.stage_change = None;
         Ok(())
     }
     async fn stage_direct(
@@ -494,7 +597,9 @@ impl Client {
             second: Endpoint::from_contact(&other)?,
         };
         let key = scope.id.clone();
-        let request = if self.feature(cords_protocol::direct::ACTIONS) {
+        let request = if self.feature(wire::DEVICES) {
+            Action::RequestDevices
+        } else if self.feature(cords_protocol::direct::ACTIONS) {
             Action::RequestActions
         } else {
             Action::Request
@@ -542,7 +647,6 @@ impl Client {
             scopes.into_iter().map(|s| (s, 0)).collect()
         };
         ensure!(list.len() <= ROUTES, "Direct inbox too large");
-        let me = self.identity.authorization.value.device_id.clone();
         let mut missing = self.durable.direct.threads.values().any(|t| {
             self.durable.server_id == t.scope.server
                 && !t.closed()
@@ -550,7 +654,7 @@ impl Client {
                 && !list.iter().any(|(s, _)| s == &t.scope)
         });
         for (scope, count) in list {
-            let peer = scope.peer(&me).context("Unexpected inbox participant")?;
+            let peer = correspondent(&scope, &self.identity.authorization.value.account_id)?;
             if self.durable.direct.blocked.contains(&peer.account) {
                 continue;
             }
@@ -559,7 +663,7 @@ impl Client {
                 .direct
                 .threads
                 .get(&scope.id)
-                .is_some_and(|t| t.prior.first().is_some_and(|r| r.value.scope == scope))
+                .is_some_and(|t| t.prior.iter().any(|r| r.value.scope == scope))
             {
                 continue;
             }
@@ -591,7 +695,9 @@ impl Client {
             "Direct courier changed"
         );
         let me = self.identity.authorization.value.device_id.clone();
-        let peer = scope.peer(&me).context("Not a direct participant")?;
+        let peer = correspondent(&scope, &self.identity.authorization.value.account_id)?;
+        let joining =
+            scope.peer(&me).is_none() && !self.durable.direct.threads.contains_key(&scope.id);
         ensure!(
             !self.durable.direct.blocked.contains(&peer.account),
             "Contact blocked"
@@ -605,7 +711,10 @@ impl Client {
             local.clone()
         } else {
             for other in self.durable.direct.threads.values() {
-                if other.peer(&me)? == peer.account {
+                if correspondent(&other.scope, &self.identity.authorization.value.account_id)?
+                    .account
+                    == peer.account
+                {
                     ensure!(
                         other.scope.server == scope.server
                             && other.scope.first == scope.second
@@ -613,18 +722,29 @@ impl Client {
                             && other.frames.is_empty()
                             && !other.closed()
                             && other.messages.is_empty()
-                            && matches!(&other.pending, Some((r,None)) if matches!(r.value.action, Action::Request | Action::RequestActions)),
+                            && matches!(&other.pending, Some((r,None)) if matches!(r.value.action, Action::Request | Action::RequestActions | Action::RequestDevices)),
                         "Unexpected competing direct route"
                     );
                     crossed = Some(other.scope.id.clone());
                 }
             }
             ensure!(
-                scope.second.device == me
+                (scope.second.device == me || joining)
                     && (crossed.is_some() || self.durable.direct.threads.len() < ROUTES),
                 "Unexpected direct route"
             );
-            Thread::new(scope.clone())
+            let mut thread = Thread::new(scope.clone());
+            if joining {
+                let waiting = self
+                    .durable
+                    .direct
+                    .waiting
+                    .get(&scope.id)
+                    .context("No linked invitation")?;
+                ensure!(waiting.server == scope.server, "Wrong invitation courier");
+                thread.provider = Some(waiting.snapshot.clone());
+            }
+            thread
         };
         let transcript: Transcript = self
             .get(&format!("/api/v1/direct/{}", scope.id))
@@ -638,11 +758,27 @@ impl Client {
                     Endpoint::from_contact(c)? == Endpoint::from_contact(&self.self_contact()?)?,
                     "Direct device changed"
                 );
-            } else {
+            } else if c.authorization.value.account_id
+                != self.identity.authorization.value.account_id
+                && t.original.is_none()
+            {
                 self.observe_contact(c)?;
             }
         }
         transcript.verify()?;
+        ensure!(
+            !wire::devices(&transcript.frames) || self.feature(wire::DEVICES),
+            "Courier lacks linked delivery"
+        );
+        if scope.peer(&me).is_none() {
+            let registered = Endpoint::from_contact(&self.self_contact()?)?;
+            ensure!(
+                wire::linked(&transcript.frames)
+                    .get(me.as_str())
+                    .is_some_and(|c| Endpoint::from_contact(c).ok() == Some(registered.clone())),
+                "Device is no longer enrolled"
+            );
+        }
         ensure!(
             matches!(transcript.frames[0].value.action, Action::Cutover(_)) == !t.prior.is_empty(),
             "Missing mutual courier authorization"
@@ -678,8 +814,74 @@ impl Client {
             );
         }
         let mut verified = false;
-        for r in &transcript.frames[n..] {
+        let mut roster = t.roster()?;
+        let mut pre_join = joining;
+        for (index, r) in transcript.frames.iter().enumerate().skip(n) {
             let v = &r.value;
+            if v.sender != me
+                && t.pending
+                    .as_ref()
+                    .is_some_and(|(r, _)| wire::change(&r.value.action))
+            {
+                // The accepted prefix now differs. A commit over the old prefix can never apply.
+                candidate.discard_rejected_commit(&group)?;
+                t.pending = None;
+            }
+            if wire::change(&v.action) {
+                roster = devices::advance(roster, &v.action)?;
+                if pre_join {
+                    if let Action::Add {
+                        contact,
+                        package,
+                        welcome,
+                        ..
+                    } = &v.action
+                        && contact.authorization.value.device_id == me
+                    {
+                        ensure!(
+                            self.durable
+                                .direct
+                                .waiting
+                                .get(&scope.id)
+                                .is_some_and(|o| &o.package == package),
+                            "Unexpected enrollment"
+                        );
+                        let bytes = decode(welcome)?;
+                        ConversationCrypto::single_welcome(&bytes)?;
+                        candidate.join(&group, &bytes)?;
+                        pre_join = false;
+                    } else {
+                        continue;
+                    }
+                } else if v.sender == me {
+                    let (local, _) = t.pending.take().context("Unknown local change")?;
+                    ensure!(
+                        canonical(&local)? == canonical(r)?,
+                        "Conflicting local change"
+                    );
+                    candidate.merge_pending(&group)?;
+                } else {
+                    let commit = match &v.action {
+                        Action::Add { commit, .. } | Action::Remove { commit, .. } => {
+                            decode(commit)?
+                        }
+                        _ => bail!("Unknown commit"),
+                    };
+                    ensure!(
+                        matches!(
+                            candidate.process_from(&group, &commit, Some(&v.sender))?,
+                            Processed::Commit
+                        ),
+                        "Expected direct commit"
+                    );
+                }
+                roster.verify(&candidate, now()?)?;
+                verified = true;
+                continue;
+            }
+            if pre_join {
+                continue;
+            }
             if let Action::Message(event) = &v.action {
                 ensure!(
                     !t.messages.iter().any(|m| m.message_id == event.event_id),
@@ -697,6 +899,9 @@ impl Client {
                     check_roster(&t, &candidate)?;
                 }
                 if let Some(message) = body {
+                    if t.amendment.is_some() && message.action() == t.amendment {
+                        t.amendment = None;
+                    }
                     if message.event_kind == "message.create" && t.draft == message.body {
                         t.draft.clear();
                     }
@@ -704,7 +909,8 @@ impl Client {
                 }
             } else {
                 match &v.action {
-                    Action::Request | Action::RequestActions => {}
+                    Action::Add { .. } | Action::Remove { .. } => bail!("Unexpected change"),
+                    Action::Request | Action::RequestActions | Action::RequestDevices => {}
                     Action::Cutover(data) => {
                         check_roster(&t, &candidate)?;
                         let wire = decode(data)?;
@@ -746,7 +952,8 @@ impl Client {
                         }
                         let ciphertext = decode(&e.ciphertext)?;
                         ensure!(
-                            ConversationCrypto::application_epoch(&group, &ciphertext)? == 1,
+                            ConversationCrypto::application_epoch(&group, &ciphertext)?
+                                == candidate.epoch(&group)?,
                             "Wrong direct epoch"
                         );
                         let Processed::Application {
@@ -758,17 +965,35 @@ impl Client {
                         };
                         let m: Message = serde_json::from_slice(&plaintext)?;
                         ensure!(
-                            device_id == peer.device
+                            device_id == v.sender
                                 && m.sender_device_id == device_id
-                                && m.sender_account_id == peer.account
+                                && m.sender_account_id
+                                    == if scope.peer(&device_id).is_some() {
+                                        if scope.first.device == device_id {
+                                            &scope.first.account
+                                        } else {
+                                            &scope.second.account
+                                        }
+                                    } else {
+                                        &wire::linked(&transcript.frames[..index])
+                                            .get(device_id.as_str())
+                                            .context("Unknown device")?
+                                            .authorization
+                                            .value
+                                            .account_id
+                                    }
+                                    .as_str()
                                 && m.schema_version == 1
                                 && (m.event_kind == "message.create"
                                     || (t.actions() && m.action().is_some_and(|a| allowed(&a))))
                                 && m.message_id == e.event_id
                                 && m.client_timestamp == e.client_created_at
-                                && m.attachments.is_empty()
+                                && m.matches_attachments(&e.attachment_references)
+                                && (m.attachments.is_empty()
+                                    || (self.feature(wire::FILES)
+                                        && m.event_kind == "message.create"))
                                 && m.body.len() <= TEXT
-                                && !m.body.trim().is_empty(),
+                                && (!m.body.trim().is_empty() || !m.attachments.is_empty()),
                             "Invalid direct message"
                         );
                         t.messages.push(m);
@@ -780,8 +1005,12 @@ impl Client {
         if let Some(key) = crossed {
             self.durable.direct.threads.remove(&key);
         }
+        ensure!(!pre_join, "Missing device Welcome");
         t.frames = transcript.frames;
         t.save_provider(candidate, &mut self.crypto)?;
+        if joining {
+            self.durable.direct.waiting.remove(&scope.id);
+        }
         self.save_direct(t).await
     }
 
@@ -800,7 +1029,7 @@ impl Client {
             .context("Unknown direct conversation")?
             .clone();
         let me = self.identity.authorization.value.clone();
-        let peer = t.peer(&me.device_id)?.to_owned();
+        let peer = correspondent(&t.scope, &me.account_id)?.account.clone();
         if matches!(op, Operation::Read)
             && (t.terminated || self.durable.direct.blocked.contains(&peer))
         {
@@ -822,7 +1051,10 @@ impl Client {
                 ensure!(
                     matches!(
                         request.value.action,
-                        Action::Request | Action::RequestActions | Action::Cutover(_)
+                        Action::Request
+                            | Action::RequestActions
+                            | Action::RequestDevices
+                            | Action::Cutover(_)
                     ),
                     "Invalid pending request"
                 );
@@ -830,6 +1062,7 @@ impl Client {
             }
             t.pending = None;
             t.draft.clear();
+            t.amendment = None;
             if !t.frames.is_empty()
                 && !t
                     .frames
@@ -864,6 +1097,30 @@ impl Client {
             return self.save_direct(t).await;
         }
         ensure!(!t.closed(), "Direct conversation closed");
+        if let Operation::Amend(action) = op {
+            ensure!(t.ready() && t.actions(), "Conversation unavailable");
+            if let Some(a) = &action {
+                ensure!(
+                    a.valid()
+                        && allowed(a)
+                        && matches!(a, Interaction::Edit { .. } | Interaction::Post { .. })
+                        && serde_json::to_vec(a)?.len() <= TEXT,
+                    "Invalid amendment"
+                );
+                let item = t
+                    .messages
+                    .iter()
+                    .find(|m| visible_post(m) && Some(m.message_id.as_str()) == a.target())
+                    .context("Missing original message")?;
+                ensure!(
+                    !matches!(a, Interaction::Edit { .. })
+                        || item.sender_account_id == me.account_id,
+                    "Only the author may edit"
+                );
+            }
+            t.amendment = action;
+            return self.save_direct(t).await;
+        }
         if let Operation::Draft(text) = op {
             ensure!(
                 text.len() <= TEXT && t.ready(),
@@ -876,12 +1133,24 @@ impl Client {
             ensure!(
                 self.supports_direct()
                     && self.feature(cords_protocol::direct::CUTOVER)
-                    && t.prior.is_empty()
+                    && t.unused_courier(&self.durable.server_id)
                     && t.pending.is_none()
                     && t.ready()
                     && t.scope.server != self.durable.server_id,
                 "Cannot move this conversation"
             );
+            let drafts: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM attachment_staging WHERE server_id=?1 AND owned=0",
+            )
+            .bind(&t.scope.server)
+            .fetch_one(self.store.pool())
+            .await?;
+            if drafts > 0 {
+                ensure!(
+                    !self.has_staged_route(&t.scope.server, key).await?,
+                    "Send or remove your attachment draft before moving"
+                );
+            }
             let contacts = self.members().await?;
             ensure!(
                 t.provider.is_some(),
@@ -908,7 +1177,7 @@ impl Client {
             }
             // No earlier messages go to the replacement. Keep both the accepted
             // prefix and the exact new encrypted control through a lost ack.
-            t.prior = std::mem::take(&mut t.frames);
+            t.prior.append(&mut t.frames);
             t.scope.server.clone_from(&self.durable.server_id);
             let control = t.approval()?;
             let candidate = t.provider(&self.crypto)?;
@@ -939,6 +1208,9 @@ impl Client {
         ensure!(!t.closed(), "Direct conversation closed");
         let group = t.scope.group();
         let (action, body) = match op {
+            Operation::AddDevice(_) | Operation::RemoveDevice(_) => {
+                (self.device_change(&mut t, op).await?, None)
+            }
             Operation::Accept if t.frames.len() == 1 && t.scope.second.device == me.device_id => {
                 ensure!(t.prior.is_empty(), "Conversation already established");
                 let candidate = self.crypto.isolated_provider()?;
@@ -971,9 +1243,22 @@ impl Client {
                 t.provider = Some(encode(candidate.snapshot()?.as_slice()));
                 (Action::Welcome(encode(welcome)), None)
             }
-            Operation::Send(_) | Operation::Interact(_) if t.ready() => {
+            Operation::Send(_) | Operation::Files(..) | Operation::Interact(_) if t.ready() => {
+                let mut attachments = Vec::new();
                 let (body, kind) = match op {
                     Operation::Send(body) => (body, "message.create"),
+                    Operation::Files(body, files) => {
+                        ensure!(
+                            self.feature(wire::FILES)
+                                && self.supports_attachments()
+                                && (wire::devices(&t.frames) || !t.prior.is_empty())
+                                && (1..=8).contains(&files.len())
+                                && files.iter().all(|f| f.server_id == t.scope.server),
+                            "File courier unavailable"
+                        );
+                        attachments = files;
+                        (body, "message.create")
+                    }
                     Operation::Interact(action) => {
                         ensure!(
                             t.actions() && action.valid() && allowed(&action),
@@ -1000,7 +1285,7 @@ impl Client {
                         .filter(|r| matches!(r.value.action, Action::Message(_)))
                         .count()
                         < cords_protocol::direct::MESSAGES
-                        && !body.trim().is_empty()
+                        && (!body.trim().is_empty() || !attachments.is_empty())
                         && body.len() <= TEXT,
                     "Direct message limit reached or invalid text"
                 );
@@ -1012,7 +1297,7 @@ impl Client {
                     client_timestamp: now()?,
                     event_kind: kind.into(),
                     body,
-                    attachments: Vec::new(),
+                    attachments,
                 };
                 let member = self
                     .durable
@@ -1039,7 +1324,14 @@ impl Client {
                     content_encoding: "mls.application".into(),
                     ciphertext,
                     idempotency_key: id(),
-                    attachment_references: Vec::new(),
+                    attachment_references: m
+                        .attachments
+                        .iter()
+                        .map(|d| cords_protocol::attachments::AttachmentReferenceV1 {
+                            object_id: d.object_id,
+                            server_id: d.server_id.clone(),
+                        })
+                        .collect(),
                     public_message: None,
                 };
                 (Action::Message(Box::new(upload)), Some(m))

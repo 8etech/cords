@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 pub const STATEMENT_CLOCK_SKEW_SECONDS: u64 = 5;
 
 pub struct Identity {
-    root: SigningKey,
+    root: Option<SigningKey>,
     device: SigningKey,
     pub authorization: Signed<DeviceAuthorization>,
 }
@@ -28,7 +28,7 @@ impl std::fmt::Debug for Identity {
 }
 #[derive(Serialize, Deserialize)]
 struct StoredIdentity {
-    root: [u8; 32],
+    root: Option<[u8; 32]>,
     device: [u8; 32],
     authorization: Signed<DeviceAuthorization>,
 }
@@ -47,13 +47,57 @@ pub fn sign<T: Statement>(key: &SigningKey, value: T) -> Result<Signed<T>, Inval
     Ok(Signed { value, signature })
 }
 
+/// Device-local enrollment key. Only its public key leaves this installation.
+pub struct Enrollment(SigningKey);
+impl std::fmt::Debug for Enrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Enrollment [private]")
+    }
+}
+impl Enrollment {
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(SigningKey::generate(&mut OsRng))
+    }
+    #[must_use]
+    pub fn public_key(&self) -> String {
+        encode(self.0.verifying_key().to_bytes())
+    }
+    /// Bind to the account fingerprint checked on the trusted root installation.
+    /// # Errors
+    /// Rejects substitution, stale or unsigned authorizations.
+    pub fn finish(
+        &self,
+        account: &str,
+        authorization: Signed<DeviceAuthorization>,
+        now: u64,
+    ) -> Result<Identity, InvalidObject> {
+        validate_authorization(&authorization, now)?;
+        if authorization.value.account_id != account
+            || authorization.value.device_public_key != self.public_key()
+            || authorization.value.generation < 2
+        {
+            return Err(InvalidObject);
+        }
+        Ok(Identity {
+            root: None,
+            device: self.0.clone(),
+            authorization,
+        })
+    }
+}
 impl Identity {
+    #[must_use]
+    pub fn holds_root(&self) -> bool {
+        self.root.is_some()
+    }
+
     /// Authorize removal of this installation's device with its account root.
     /// # Errors
     /// Returns an error on generation overflow or invalid signing encoding.
     pub fn revoke(&self, now: u64) -> Result<Signed<DeviceRevocation>, InvalidObject> {
         sign(
-            &self.root,
+            self.root.as_ref().ok_or(InvalidObject)?,
             DeviceRevocation {
                 version: 1,
                 account_id: self.authorization.value.account_id.clone(),
@@ -91,7 +135,7 @@ impl Identity {
             },
         )?;
         Ok(Self {
-            root,
+            root: Some(root),
             device,
             authorization,
         })
@@ -105,7 +149,7 @@ impl Identity {
     /// # Errors
     /// Returns an error when deterministic statement encoding fails.
     pub fn sign_root<T: Statement>(&self, value: T) -> Result<Signed<T>, InvalidObject> {
-        sign(&self.root, value)
+        sign(self.root.as_ref().ok_or(InvalidObject)?, value)
     }
     /// # Errors
     /// Returns an error for invalid identity material, authorization, signatures, or state continuity.
@@ -127,7 +171,7 @@ impl Identity {
     pub fn export_secret(&self) -> Result<Zeroizing<Vec<u8>>, InvalidObject> {
         Ok(Zeroizing::new(
             serde_json::to_vec(&StoredIdentity {
-                root: self.root.to_bytes(),
+                root: self.root.as_ref().map(SigningKey::to_bytes),
                 device: self.device.to_bytes(),
                 authorization: self.authorization.clone(),
             })
@@ -139,11 +183,12 @@ impl Identity {
     pub fn import_secret(bytes: &[u8], now: u64) -> Result<Self, InvalidObject> {
         let stored: StoredIdentity = serde_json::from_slice(bytes).map_err(|_| InvalidObject)?;
         validate_authorization(&stored.authorization, now)?;
-        let root = SigningKey::from_bytes(&stored.root);
+        let root = stored.root.as_ref().map(SigningKey::from_bytes);
         let device = SigningKey::from_bytes(&stored.device);
-        if encode(root.verifying_key().to_bytes()) != stored.authorization.value.root_public_key
-            || encode(device.verifying_key().to_bytes())
-                != stored.authorization.value.device_public_key
+        if root.as_ref().is_some_and(|k| {
+            encode(k.verifying_key().to_bytes()) != stored.authorization.value.root_public_key
+        }) || encode(device.verifying_key().to_bytes())
+            != stored.authorization.value.device_public_key
         {
             return Err(InvalidObject);
         }
@@ -377,11 +422,11 @@ mod tests {
         assert!(validate_authorization(&changed, 11).is_err());
         assert!(validate_transition(&a.authorization, &changed).is_err());
         changed.value.previous_record_hash = Some(hash(canonical(&a.authorization)?));
-        changed = sign(&a.root, changed.value)?;
+        changed = a.sign_root(changed.value)?;
         validate_transition(&a.authorization, &changed)?;
         assert!(validate_transition(&changed, &a.authorization).is_err());
         changed.value.expires_at = Some(11);
-        changed = sign(&a.root, changed.value)?;
+        changed = a.sign_root(changed.value)?;
         assert!(validate_authorization(&changed, 11).is_err());
         Ok(())
     }
@@ -392,7 +437,7 @@ mod tests {
         assert!(validate_authorization(&a.authorization, 94).is_err());
         let mut expiring = a.authorization.value.clone();
         expiring.expires_at = Some(101);
-        let expiring = sign(&a.root, expiring)?;
+        let expiring = a.sign_root(expiring)?;
         validate_authorization(&expiring, 100)?;
         assert!(validate_authorization(&expiring, 101).is_err());
         Ok(())

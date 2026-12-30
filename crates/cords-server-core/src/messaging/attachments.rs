@@ -97,6 +97,30 @@ async fn check_send(
     Ok(())
 }
 
+async fn authorize_file(
+    s: &Service,
+    tx: &mut Tx<'_>,
+    headers: &HeaderMap,
+    member: &Signed<Membership>,
+    route: &str,
+    write: bool,
+) -> Result<i64> {
+    #[cfg(any(test, feature = "direct-pilot"))]
+    {
+        if write {
+            s.authorize_mutation(tx, headers, member, None).await?;
+        } else {
+            s.authorize_session(tx, headers, member).await?;
+        }
+        super::direct::require_direct_policy(s, tx, &member.value).await?;
+        super::direct::file_access(s, tx, &member.value, route).await
+    }
+    #[cfg(not(any(test, feature = "direct-pilot")))]
+    {
+        let _ = (s, tx, headers, member, route, write);
+        Err(denied())
+    }
+}
 async fn reserve(
     State(service): State<Service>,
     headers: HeaderMap,
@@ -110,18 +134,30 @@ async fn reserve(
     upload.layout().ok_or_else(bad)?;
     let route = upload.route_id.to_string();
     let member = service.authenticate(&headers, "channel.write").await?;
-    service.route_access(&route, &member.value, false).await?;
+    let dm = cfg!(any(test, feature = "direct-pilot"))
+        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM direct_pairs WHERE id=$1)")
+            .bind(&route)
+            .fetch_one(service.0.store.pool())
+            .await?;
+    if !dm {
+        service.route_access(&route, &member.value, false).await?;
+    }
     let mut tx = service.0.store.pool().begin().await?;
-    check_send(&service, &mut tx, &headers, &member, &route).await?;
+    if dm {
+        authorize_file(&service, &mut tx, &headers, &member, &route, true).await?;
+    } else {
+        check_send(&service, &mut tx, &headers, &member, &route).await?;
+    }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('attachment-reservation-quota',0))")
         .execute(&mut *tx)
         .await?;
     let upload_id = upload.upload_id.to_string();
-    let existing = sqlx::query("SELECT object_id::text,route_id,ciphertext_len,expires_at,cancelled,associated_at FROM attachment_reservations WHERE uploader_device_id=$1 AND upload_id=$2::text::uuid")
+    let existing = sqlx::query("SELECT object_id::text,coalesce(route_id,direct_id) AS route_id,direct_id IS NOT NULL AS dm,ciphertext_len,expires_at,cancelled,associated_at FROM attachment_reservations WHERE uploader_device_id=$1 AND upload_id=$2::text::uuid")
         .bind(&member.value.device_id).bind(&upload_id).fetch_optional(&mut *tx).await?;
     let clock = int(now()?)?;
     let object_id = if let Some(row) = existing {
-        if row.try_get::<String, _>("route_id")? != route
+        if row.try_get::<bool, _>("dm")? != dm
+            || row.try_get::<String, _>("route_id")? != route
             || row.try_get::<i64, _>("ciphertext_len")? != int(upload.ciphertext_len)?
             || row.try_get::<bool, _>("cancelled")?
             || (row.try_get::<Option<i64>, _>("associated_at")?.is_none()
@@ -140,8 +176,8 @@ async fn reserve(
             "SELECT COALESCE(sum(a.ciphertext_len),0)::bigint AS server_bytes,
              COALESCE(sum(a.ciphertext_len) FILTER (WHERE d.account_id=$1),0)::bigint AS account_bytes,
              count(*) FILTER (WHERE d.account_id=$1 AND a.associated_at IS NULL AND NOT a.cancelled AND a.expires_at>$2) AS open,
-             count(*) FILTER (WHERE d.account_id=$1 AND a.event_sequence IS NULL) AS account_staged,
-             count(*) FILTER (WHERE a.event_sequence IS NULL) AS server_staged
+             count(*) FILTER (WHERE d.account_id=$1 AND a.event_sequence IS NULL AND a.direct_frame IS NULL) AS account_staged,
+             count(*) FILTER (WHERE a.event_sequence IS NULL AND a.direct_frame IS NULL) AS server_staged
              FROM attachment_reservations a JOIN device_contacts d ON d.device_id=a.uploader_device_id",
         )
         .bind(&member.value.account_id)
@@ -161,17 +197,17 @@ async fn reserve(
             ));
         }
         let object = Uuid::now_v7();
-        sqlx::query("INSERT INTO attachment_reservations (object_id,upload_id,route_id,uploader_device_id,format,ciphertext_len,created_at,expires_at) VALUES ($1::text::uuid,$2::text::uuid,$3,$4,1,$5,$6,$6+86400)")
-            .bind(object.to_string()).bind(&upload_id).bind(&route).bind(&member.value.device_id).bind(size).bind(clock).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO attachment_reservations (object_id,upload_id,route_id,direct_id,uploader_device_id,format,ciphertext_len,created_at,expires_at) VALUES ($1::text::uuid,$2::text::uuid,CASE WHEN $7 THEN NULL ELSE $3 END,CASE WHEN $7 THEN $3 ELSE NULL END,$4,1,$5,$6,$6+86400)")
+            .bind(object.to_string()).bind(&upload_id).bind(&route).bind(&member.value.device_id).bind(size).bind(clock).bind(dm).execute(&mut *tx).await?;
         object
     };
     tx.commit().await?;
     Ok(Json(AttachmentManifestV1 { object_id, upload }))
 }
 
-async fn route_for(service: &Service, object: Uuid) -> Result<String> {
-    sqlx::query_scalar(
-        "SELECT route_id FROM attachment_reservations WHERE object_id=$1::text::uuid",
+async fn route_for(service: &Service, object: Uuid) -> Result<(String, bool)> {
+    sqlx::query_as(
+        "SELECT coalesce(route_id,direct_id),direct_id IS NOT NULL FROM attachment_reservations WHERE object_id=$1::text::uuid",
     )
     .bind(object.to_string())
     .fetch_optional(service.0.store.pool())
@@ -185,11 +221,17 @@ async fn writable(
     object: Uuid,
 ) -> Result<(Tx<'static>, ChunkLayout, bool)> {
     let member = service.authenticate(headers, "channel.write").await?;
-    let route = route_for(service, object).await?;
-    service.route_access(&route, &member.value, false).await?;
+    let (route, dm) = route_for(service, object).await?;
+    if !dm {
+        service.route_access(&route, &member.value, false).await?;
+    }
     let mut tx = service.0.store.pool().begin().await?;
-    check_send(service, &mut tx, headers, &member, &route).await?;
-    let row = sqlx::query("SELECT ciphertext_len,sealed_at FROM attachment_reservations WHERE object_id=$1::text::uuid AND route_id=$2 AND uploader_device_id=$3 AND NOT cancelled AND associated_at IS NULL AND expires_at>$4 FOR UPDATE")
+    if dm {
+        authorize_file(service, &mut tx, headers, &member, &route, true).await?;
+    } else {
+        check_send(service, &mut tx, headers, &member, &route).await?;
+    }
+    let row = sqlx::query("SELECT ciphertext_len,sealed_at FROM attachment_reservations WHERE object_id=$1::text::uuid AND coalesce(route_id,direct_id)=$2 AND uploader_device_id=$3 AND NOT cancelled AND associated_at IS NULL AND expires_at>$4 FOR UPDATE")
         .bind(object.to_string()).bind(route).bind(&member.value.device_id).bind(int(now()?)?)
         .fetch_optional(&mut *tx).await?.ok_or_else(denied)?;
     let layout = ChunkLayout::from_ciphertext_len(uint(row.try_get("ciphertext_len")?)?)
@@ -281,25 +323,34 @@ async fn readable(
     object: Uuid,
 ) -> Result<(Tx<'static>, AttachmentManifestV1)> {
     let member = service.authenticate(headers, "channel.read").await?;
-    let route = route_for(service, object).await?;
-    service.route_access(&route, &member.value, false).await?;
+    let (route, dm) = route_for(service, object).await?;
+    if !dm {
+        service.route_access(&route, &member.value, false).await?;
+    }
     let mut tx = service.0.store.pool().begin().await?;
-    service.authorize_session(&mut tx, headers, &member).await?;
-    service
-        .require_current_policy(
-            &mut tx,
-            &member.value,
-            Permission::ReadMessages,
-            Some(&route),
-        )
-        .await?;
-    sqlx::query("SELECT id FROM channels WHERE id=$1 FOR SHARE")
-        .bind(&route)
-        .fetch_one(&mut *tx)
-        .await?;
-    let row = sqlx::query("SELECT a.upload_id::text,a.ciphertext_len FROM attachment_reservations a JOIN channels c ON c.id=a.route_id WHERE a.object_id=$1::text::uuid AND a.route_id=$2 AND a.event_sequence IS NOT NULL AND NOT a.cancelled AND (c.confidentiality_mode='public' OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id=c.id AND m.device_id=$3 AND m.active AND m.delivery_active AND a.event_sequence>m.joined_sequence)) FOR SHARE OF a")
+    let row = if dm {
+        let joined = authorize_file(service, &mut tx, headers, &member, &route, false).await?;
+        sqlx::query("SELECT upload_id::text,ciphertext_len FROM attachment_reservations WHERE object_id=$1::text::uuid AND direct_id=$2 AND direct_frame>$3 AND NOT cancelled FOR SHARE")
+            .bind(object.to_string()).bind(&route).bind(joined).fetch_optional(&mut *tx).await?.ok_or_else(denied)?
+    } else {
+        service.authorize_session(&mut tx, headers, &member).await?;
+        service
+            .require_current_policy(
+                &mut tx,
+                &member.value,
+                Permission::ReadMessages,
+                Some(&route),
+            )
+            .await?;
+        sqlx::query("SELECT id FROM channels WHERE id=$1 FOR SHARE")
+            .bind(&route)
+            .fetch_one(&mut *tx)
+            .await?;
+        let row = sqlx::query("SELECT a.upload_id::text,a.ciphertext_len FROM attachment_reservations a JOIN channels c ON c.id=a.route_id WHERE a.object_id=$1::text::uuid AND a.route_id=$2 AND a.event_sequence IS NOT NULL AND NOT a.cancelled AND (c.confidentiality_mode='public' OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id=c.id AND m.device_id=$3 AND m.active AND m.delivery_active AND a.event_sequence>m.joined_sequence)) FOR SHARE OF a")
         .bind(object.to_string()).bind(&route).bind(&member.value.device_id)
         .fetch_optional(&mut *tx).await?.ok_or_else(denied)?;
+        row
+    };
     let upload = AttachmentUploadV1 {
         format: 1,
         server_id: service.0.identity.server_id(),
@@ -404,7 +455,7 @@ pub(super) async fn collect_batch(
         let mut tx = service.0.store.pool().begin().await?;
         let row: Option<(i64, String)> = sqlx::query_as(
             "SELECT expires_at, object_id::text FROM attachment_reservations
-             WHERE event_sequence IS NULL AND (cancelled OR associated_at IS NOT NULL OR expires_at <= $1)
+             WHERE event_sequence IS NULL AND direct_frame IS NULL AND (cancelled OR associated_at IS NOT NULL OR expires_at <= $1)
              AND ($2::bigint IS NULL OR (expires_at, object_id) > ($2, $3::text::uuid))
              ORDER BY expires_at, attachment_reservations.object_id LIMIT 1 FOR UPDATE SKIP LOCKED",
         )

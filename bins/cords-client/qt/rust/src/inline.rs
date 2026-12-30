@@ -48,7 +48,7 @@ impl Exchange {
     }
     pub(super) fn revalidate(&self, view: &ffi::Snapshot) {
         let mut slot = self.slot();
-        if slot.request.as_ref().is_some_and(|r| r.row(view).is_none()) {
+        if slot.request.as_ref().is_some_and(|r| !r.valid(view)) {
             *slot = Slot::default();
             self.changed.notify_one();
         }
@@ -65,7 +65,7 @@ impl Exchange {
             .as_ref()
             .is_some_and(|r| r.ticket == request.ticket)
         {
-            if request.row(view).is_none() {
+            if !request.valid(view) {
                 *slot = Slot::default();
                 return;
             }
@@ -91,7 +91,10 @@ impl Desktop {
         let Ok(scope) = self.scope.lock() else {
             return false;
         };
-        if scope.account.is_empty() || scope.route != route {
+        if scope.account.is_empty()
+            || route.is_empty()
+            || (scope.route != route && (scope.direct_focus != route || !link.is_empty()))
+        {
             return false;
         }
         let inline = &self.transfers.inline;
@@ -101,7 +104,10 @@ impl Desktop {
         }
         slot.request = Some(Request {
             ticket,
-            scope: scope.clone(),
+            scope: Scope {
+                route,
+                ..scope.clone()
+            },
             message,
             object,
             link,
@@ -136,11 +142,7 @@ impl Desktop {
         let Some(req) = slot.request.take() else {
             return Vec::new();
         };
-        if self.lock.pending()
-            || scope.account != req.scope.account
-            || scope.server != req.scope.server
-            || scope.route != req.scope.route
-        {
+        if self.lock.pending() || !req.still_focused(&scope) {
             return Vec::new();
         }
         vec![result]
@@ -167,6 +169,51 @@ pub(super) fn previews_allowed(view: &ffi::Snapshot) -> bool {
 }
 
 impl Request {
+    // A DM opens over the selected channel. Never treat a channel switch
+    // as permission to publish a completed DM preview into another inbox.
+    fn still_focused(&self, active: &Scope) -> bool {
+        let scope = &self.scope;
+        active.account == scope.account
+            && active.server == scope.server
+            && if scope.route == scope.direct_focus {
+                !scope.route.is_empty()
+                    && self.link.is_empty()
+                    && !self.object.is_empty()
+                    && active.direct_focus == scope.route
+            } else {
+                active.route == scope.route
+            }
+    }
+
+    fn direct_file(&self, view: &ffi::Snapshot) -> bool {
+        view.unlocked
+            && !view.burned
+            && !view.revoked
+            && view.supports_direct
+            && !view.direct_incomplete
+            && view.account == self.scope.account
+            && view.server == self.scope.server
+            && !self.object.is_empty()
+            && self.link.is_empty()
+            && view.direct_focus == self.scope.route
+            && view.direct_threads.iter().any(|t| {
+                t.id == self.scope.route
+                    && t.phase == "Ready"
+                    && t.files
+                    && t.posts.iter().any(|p| {
+                        p.id == self.message
+                            && p.files.iter().any(|f| {
+                                f.server == view.server
+                                    && f.id == self.object
+                                    && f.size <= preview::limit(self.expanded) as u64
+                            })
+                    })
+            })
+    }
+    fn valid(&self, view: &ffi::Snapshot) -> bool {
+        self.direct_file(view) || self.row(view).is_some()
+    }
+
     fn row<'a>(&self, view: &'a ffi::Snapshot) -> Option<&'a ffi::MessageRow> {
         if !previews_allowed(view)
             || view.account != self.scope.account
@@ -193,11 +240,13 @@ impl Request {
         view: &ffi::Snapshot,
         client: Option<&mut Client>,
     ) -> Option<Prepared> {
-        let m = self.row(view)?;
         let client = client?;
-        client.cached_channel_name(&self.scope.server, &self.scope.route)?;
-        if self.object.is_empty() {
-            return Some(Prepared::Website(m.body.clone()));
+        if !self.direct_file(view) {
+            let m = self.row(view)?;
+            client.cached_channel_name(&self.scope.server, &self.scope.route)?;
+            if self.object.is_empty() {
+                return Some(Prepared::Website(m.body.clone()));
+            }
         }
         client
             .prepare_attachment_download(
@@ -240,6 +289,41 @@ impl Request {
 mod tests {
     use super::*;
     #[test]
+    fn direct_result_requires_the_same_focused_thread_and_vault() {
+        let mut current = Scope {
+            account: "account".into(),
+            server: "pinned".into(),
+            route: "lobby".into(),
+            direct_focus: "pair".into(),
+        };
+        let mut request = Request {
+            ticket: 1,
+            scope: Scope {
+                route: "pair".into(),
+                ..current.clone()
+            },
+            message: "message".into(),
+            object: "object".into(),
+            link: String::new(),
+            expanded: false,
+            percent: Arc::default(),
+        };
+        assert!(request.still_focused(&current));
+        current.direct_focus.clear();
+        assert!(!request.still_focused(&current));
+        current.direct_focus = "another".into();
+        assert!(!request.still_focused(&current));
+        current.direct_focus = "pair".into();
+        current.account = "other".into();
+        assert!(!request.still_focused(&current));
+        current.account = "account".into();
+        current.server = "other".into();
+        assert!(!request.still_focused(&current));
+        current.server = "pinned".into();
+        request.link = "https://example.org".into();
+        assert!(!request.still_focused(&current));
+    }
+    #[test]
     fn external_preview_is_opt_in_and_rechecked_at_publication() {
         let mut view = crate::runtime::empty_snapshot();
         view.unlocked = true;
@@ -260,6 +344,7 @@ mod tests {
                 account: view.account.clone(),
                 server: view.server.clone(),
                 route: view.route.clone(),
+                direct_focus: String::new(),
             },
             message: "id".into(),
             ticket: 2,

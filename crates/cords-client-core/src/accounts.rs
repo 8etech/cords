@@ -191,6 +191,29 @@ impl AccountRegistry {
     /// # Errors
     /// Returns an error for invalid input, weak-password confirmation, or failed durable storage.
     pub async fn create(&self, nickname: &str, password: &str, allow_weak: bool) -> Result<Client> {
+        self.create_vault(nickname, password, allow_weak, None)
+            .await
+    }
+    /// Create an independently protected linked installation, without root custody.
+    /// # Errors
+    /// Rejects a root holder, duplicate account, weak password or storage failure.
+    pub async fn link_device(
+        &self,
+        nickname: &str,
+        password: &str,
+        identity: cords_identity::Identity,
+    ) -> Result<Client> {
+        ensure!(!identity.holds_root(), "Expected a linked device");
+        self.create_vault(nickname, password, false, Some(identity))
+            .await
+    }
+    async fn create_vault(
+        &self,
+        nickname: &str,
+        password: &str,
+        allow_weak: bool,
+        linked: Option<cords_identity::Identity>,
+    ) -> Result<Client> {
         let nickname = nickname.trim();
         ensure!(
             !nickname.is_empty() && nickname.chars().count() <= 100,
@@ -209,12 +232,13 @@ impl AccountRegistry {
         let directory = self.root.join("accounts").join(&local_id);
         std::fs::create_dir_all(&directory)?;
         let secret = Zeroizing::new(password.as_bytes().to_vec());
-        let mut client = match Client::create_with_password_policy(
+        let mut client = match Client::open_with_password_policy(
             &directory,
             &self.migrations,
-            &secret,
+            Some(&secret),
             self.ca.as_deref(),
             allow_weak,
+            linked,
         )
         .await
         {

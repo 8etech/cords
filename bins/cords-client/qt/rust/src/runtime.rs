@@ -36,6 +36,9 @@ pub(super) enum Command {
     SaveChannelOverride(RoleChangeRequest),
     Refresh,
     Create(String, Zeroizing<String>, bool),
+    BeginLink,
+    Link(String, Zeroizing<String>, String, String),
+    LinkData(String, String),
     Unlock(String, Zeroizing<String>),
     Migrate(String, Zeroizing<String>, Zeroizing<String>, bool),
     RemoveAccount(String, Zeroizing<String>),
@@ -139,6 +142,7 @@ pub(super) struct Scope {
     pub account: String,
     pub server: String,
     pub route: String,
+    pub direct_focus: String,
 }
 pub(super) type DraftEdits = Mutex<BTreeMap<(String, String, String), (String, Zeroizing<String>)>>;
 pub(super) struct Envelope {
@@ -307,6 +311,10 @@ fn empty_role_target() -> ffi::RoleTarget {
 pub(super) fn empty_snapshot() -> ffi::Snapshot {
     ffi::Snapshot {
         completed: 0,
+        device_pilot: std::env::var("CORDS_DIRECT_DEVELOPMENT").as_deref() == Ok("1"),
+        root_present: false,
+        link_public: String::new(),
+        link_result: String::new(),
         recorded_submission: 0,
         recorded_interaction: 0,
         recorded_attachment_submission: 0,
@@ -369,6 +377,7 @@ pub(super) fn empty_snapshot() -> ffi::Snapshot {
         supports_direct: false,
         direct_incomplete: false,
         direct_focus: String::new(),
+        direct_drafts: Vec::new(),
         direct_threads: Vec::new(),
         supports_activity: false,
         presence: false,
@@ -421,6 +430,7 @@ struct DirectoryRefresh {
 pub(super) struct Worker {
     registry: AccountRegistry,
     client: Option<Client>,
+    enrollment: Option<cords_client_core::client::direct::devices::Enrollment>,
     join_preview: Option<(String, JoinIdentity)>,
     deployment_host_review: Option<(String, HostKeyReview)>,
     deployment_session: Option<DeploymentSession>,
@@ -499,6 +509,7 @@ impl Worker {
         let mut worker = Self {
             registry,
             client: None,
+            enrollment: None,
             join_preview: None,
             deployment_host_review: None,
             deployment_session: None,
@@ -743,6 +754,8 @@ impl Worker {
         let local_transition = matches!(
             &envelope.command,
             Command::Create(..)
+                | Command::BeginLink
+                | Command::Link(..)
                 | Command::Unlock(..)
                 | Command::Migrate(..)
                 | Command::RemoveAccount(..)
@@ -823,17 +836,32 @@ impl Worker {
                         self.view.account == upload.scope.account,
                         "Attachment upload belongs to another account"
                     );
-                    self.client
-                        .as_mut()
-                        .context("Account locked")?
-                        .stage_uploaded_composer_message(
-                            &upload.scope.server,
-                            &upload.route,
-                            &upload.body,
-                            upload.attachments,
-                            upload.revision.as_deref(),
-                        )
-                        .await?;
+                    let client = self.client.as_mut().context("Account locked")?;
+                    if client.conversations().iter().any(|t| t.id == upload.route) {
+                        ensure!(
+                            self.view.server == upload.scope.server,
+                            "Select the original courier and retry the attachment draft"
+                        );
+                        client
+                            .direct(
+                                &upload.route,
+                                cords_client_core::client::direct::Operation::Files(
+                                    upload.body,
+                                    upload.attachments,
+                                ),
+                            )
+                            .await?;
+                    } else {
+                        client
+                            .stage_uploaded_composer_message(
+                                &upload.scope.server,
+                                &upload.route,
+                                &upload.body,
+                                upload.attachments,
+                                upload.revision.as_deref(),
+                            )
+                            .await?;
+                    }
                     self.view.recorded_attachment_submission =
                         self.view.recorded_attachment_submission.wrapping_add(1);
                     self.live_pending.insert(upload.scope.server);
@@ -948,6 +976,7 @@ impl Worker {
                     account: self.view.account.clone(),
                     server: self.view.server.clone(),
                     route: self.view.route.clone(),
+                    direct_focus: self.view.direct_focus.clone(),
                 }
             }
             Err(error) => eprintln!("Cords scope exchange failed: {error}"),
@@ -1226,6 +1255,8 @@ impl Worker {
     }
 
     async fn activate(&mut self, client: Client) -> Result<()> {
+        self.enrollment = None;
+        self.view.link_public.clear();
         let account = client.status().account_id;
         let policy = self
             .registry
@@ -1343,6 +1374,7 @@ impl Worker {
         let legacy = self.view.legacy;
         let completed = self.view.completed;
         self.view = empty_snapshot();
+        self.enrollment = None;
         self.deployment_session = None;
         self.deployment_inventory = None;
         self.deployment_plan = None;
@@ -1387,6 +1419,8 @@ impl Worker {
             envelope.command,
             Command::Refresh
                 | Command::Create(..)
+                | Command::BeginLink
+                | Command::Link(..)
                 | Command::Unlock(..)
                 | Command::Migrate(..)
                 | Command::RemoveAccount(..)
@@ -1438,6 +1472,35 @@ impl Worker {
     async fn apply(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Refresh => return Ok(()),
+            Command::BeginLink => {
+                ensure!(
+                    self.client.is_none() && self.view.device_pilot,
+                    "Device linking unavailable"
+                );
+                let key = cords_client_core::client::direct::devices::Enrollment::generate();
+                self.view.link_public = key.public_key();
+                self.enrollment = Some(key);
+                return Ok(());
+            }
+            Command::Link(name, password, account, certificate) => {
+                ensure!(
+                    self.client.is_none() && self.view.device_pilot,
+                    "Device linking unavailable"
+                );
+                let record = serde_json::from_str(&certificate).context("Invalid authorization")?;
+                let key = self
+                    .enrollment
+                    .as_ref()
+                    .context("Start a fresh device link")?;
+                let time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs();
+                let device = key
+                    .finish(&account, record, time)
+                    .context("Check the account and device key before linking")?;
+                let client = self.registry.link_device(&name, &password, device).await?;
+                return self.activate(client).await;
+            }
             Command::Create(name, password, weak) => {
                 ensure!(self.client.is_none(), "Lock the current account first");
                 let client = self.registry.create(&name, &password, weak).await?;
@@ -1539,9 +1602,15 @@ impl Worker {
                                                 .is_some_and(|value| value == "1"));
                                     self.view.deployment.native_available = available;
                                     if available {
-                                        format!("{} is available for native installation.", backend.postgres_package())
+                                        format!(
+                                            "{} is available for native installation.",
+                                            backend.postgres_package()
+                                        )
                                     } else {
-                                        format!("{} is available. Native installation is pending for this build.", backend.postgres_package())
+                                        format!(
+                                            "{} is available. Native installation is pending for this build.",
+                                            backend.postgres_package()
+                                        )
                                     }
                                 }
                                 Ok(Err(error)) => error.to_string(),
@@ -1589,7 +1658,14 @@ impl Worker {
                 self.deployment_plan = None;
                 self.view.deployment = ffi::DeploymentPreflight::default();
             }
-            Command::PrepareDeployment(method, name, origin, image, mut options, [certificate, key, ca, upstream_name]) => {
+            Command::PrepareDeployment(
+                method,
+                name,
+                origin,
+                image,
+                mut options,
+                [certificate, key, ca, upstream_name],
+            ) => {
                 self.deployment_plan = None;
                 self.view.deployment.plan_id.clear();
                 self.view.deployment.plan_summary.clear();
@@ -1610,16 +1686,23 @@ impl Worker {
                     "Native installation is unavailable for this host"
                 );
                 if !certificate.is_empty() || !key.is_empty() {
-                    ensure!(!certificate.is_empty() && !key.is_empty(), "Select a certificate chain and matching private key");
+                    ensure!(
+                        !certificate.is_empty() && !key.is_empty(),
+                        "Select a certificate chain and matching private key"
+                    );
                     let files = tokio::task::spawn_blocking(move || {
                         let ca = (!ca.is_empty()).then(|| PathBuf::from(ca));
                         cords_client_core::deployment::certificate::CertificateFiles::load(
-                            std::path::Path::new(&certificate), std::path::Path::new(&key), ca.as_deref(),
+                            std::path::Path::new(&certificate),
+                            std::path::Path::new(&key),
+                            ca.as_deref(),
                         )
-                    }).await??;
+                    })
+                    .await??;
                     options = options.with_certificate(files, &origin, &upstream_name)?;
                 }
-                let plan = Plan::new(method, session, inventory, &name, &origin, &image, options).await?;
+                let plan =
+                    Plan::new(method, session, inventory, &name, &origin, &image, options).await?;
                 self.view.deployment.plan_id = plan.id().into();
                 self.view.deployment.plan_summary = plan.summary();
                 self.view.deployment.plan_needs_password = plan.needs_password();
@@ -1643,13 +1726,16 @@ impl Worker {
                     Ok(())
                 })).await;
                 view.deployment.backend_ready = plan.backend_ready();
-                view.deployment.backend_certificate_pem =
-                    plan.backend_certificate_pem().unwrap_or_default().to_owned();
+                view.deployment.backend_certificate_pem = plan
+                    .backend_certificate_pem()
+                    .unwrap_or_default()
+                    .to_owned();
                 view.deployment.plan_needs_password = plan.needs_password();
                 if let Ok(identity) = &result {
                     self.view.deployment.plan_summary.clone_from(identity);
                     self.view.deployment.finished = true;
-                    self.view.deployment.stage = "Owner enrolled. Server added to the sidebar and opened.".into();
+                    self.view.deployment.stage =
+                        "Owner enrolled. Server added to the sidebar and opened.".into();
                     self.view.deployment.plan_id.clear();
                     self.deployment_plan = None;
                     self.deployment_session = None;
@@ -1658,19 +1744,33 @@ impl Worker {
                 result?;
             }
             Command::ResumeDeployment(id, password, cancellation) => {
-                let record = client.deployment_recovery().find(|record| record.id == id)
-                    .context("The saved deployment could not be found")?.clone();
-                let ssh = self.deployment_session.as_ref().zip(self.deployment_inventory.as_ref());
+                let record = client
+                    .deployment_recovery()
+                    .find(|record| record.id == id)
+                    .context("The saved deployment could not be found")?
+                    .clone();
+                let ssh = self
+                    .deployment_session
+                    .as_ref()
+                    .zip(self.deployment_inventory.as_ref());
                 let output = self.output.clone();
                 let view = &mut self.view;
-                let result = record.resume(client, ssh, &password, |stage| {
-                    ensure!(!cancellation.load(Ordering::Acquire), "Deployment recovery stopped before the next operation");
-                    view.deployment.stage = stage.label().into();
-                    if let Ok(mut slot) = output.lock() { *slot = Some(view.clone()); }
-                    Ok(())
-                }).await?;
+                let result = record
+                    .resume(client, ssh, &password, |stage| {
+                        ensure!(
+                            !cancellation.load(Ordering::Acquire),
+                            "Deployment recovery stopped before the next operation"
+                        );
+                        view.deployment.stage = stage.label().into();
+                        if let Ok(mut slot) = output.lock() {
+                            *slot = Some(view.clone());
+                        }
+                        Ok(())
+                    })
+                    .await?;
                 self.view.deployment.plan_summary = result;
-                self.view.deployment.stage = "Server ownership verified. Server opened in the sidebar.".into();
+                self.view.deployment.stage =
+                    "Server ownership verified. Server opened in the sidebar.".into();
                 self.view.deployment.finished = true;
                 self.deployment_plan = None;
                 self.deployment_session = None;
@@ -1678,7 +1778,11 @@ impl Worker {
             }
             Command::DismissDeployment(id) => {
                 client.dismiss_deployment_recovery(&id).await?;
-                if self.deployment_plan.as_ref().is_some_and(|plan| plan.id() == id) {
+                if self
+                    .deployment_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.id() == id)
+                {
                     self.deployment_plan = None;
                     self.view.deployment = ffi::DeploymentPreflight::default();
                 }
@@ -1873,6 +1977,18 @@ impl Worker {
                     .mark_read(&self.view.account, &self.view.server, &route, &target)
                     .await?;
             }
+            Command::LinkData(action, text) => {
+                self.view.link_result.clear();
+                ensure!(
+                    self.view.device_pilot && client.supports_direct(),
+                    "Select a development courier"
+                );
+                self.view.link_result = match action.as_str() {
+                    "certify" => serde_json::to_string(&client.certify_device(&text).await?)?,
+                    "offer" => serde_json::to_string(&client.offer_direct_device(&text).await?)?,
+                    _ => String::new(),
+                };
+            }
             Command::DirectRefresh => client.refresh_direct().await?,
             Command::DirectHide => self.view.direct_focus.clear(),
             Command::DirectRequest(account) => {
@@ -2052,16 +2168,40 @@ impl Worker {
                 self.view.notice = "KeyPackage published".into();
             }
             Command::PastePng(route, bytes) => {
-                ensure!(route == self.view.route, "Channel changed before pasting");
+                ensure!(
+                    route == self.view.route
+                        || (route == self.view.direct_focus
+                            && self
+                                .view
+                                .direct_threads
+                                .iter()
+                                .any(|t| t.id == route && t.files && t.phase == "Ready")),
+                    "Channel changed before pasting"
+                );
                 let route = route.parse()?;
-                ensure!(client.attachment_drafts(route).await?.len() < 8, "Choose at most eight attachments");
-                client.stage_attachment(route, u64::try_from(bytes.len())?,
-                    format!("pasted-{}.png", uuid::Uuid::now_v7().simple()),
-                    "image/png".into(), bytes.as_slice()).await?;
+                ensure!(
+                    client.attachment_drafts(route).await?.len() < 8,
+                    "Choose at most eight attachments"
+                );
+                client
+                    .stage_attachment(
+                        route,
+                        u64::try_from(bytes.len())?,
+                        format!("pasted-{}.png", uuid::Uuid::now_v7().simple()),
+                        "image/png".into(),
+                        bytes.as_slice(),
+                    )
+                    .await?;
             }
             Command::StageAttachments(route, paths) => {
                 ensure!(
-                    route == self.view.route,
+                    route == self.view.route
+                        || (route == self.view.direct_focus
+                            && self
+                                .view
+                                .direct_threads
+                                .iter()
+                                .any(|t| t.id == route && t.files && t.phase == "Ready")),
                     "Channel changed before adding attachments"
                 );
                 let route = route.parse()?;
@@ -2100,7 +2240,13 @@ impl Worker {
                     "Cancel the upload before removing an attachment from this draft"
                 );
                 ensure!(
-                    route == self.view.route,
+                    route == self.view.route
+                        || (route == self.view.direct_focus
+                            && self
+                                .view
+                                .direct_threads
+                                .iter()
+                                .any(|t| t.id == route && t.files && t.phase == "Ready")),
                     "Channel changed before removing the attachment"
                 );
                 let object = object.parse()?;
@@ -2120,9 +2266,27 @@ impl Worker {
             }
             Command::Send(route, body, objects, revision) => {
                 ensure!(
-                    route == self.view.route,
+                    route == self.view.route
+                        || (route == self.view.direct_focus
+                            && self
+                                .view
+                                .direct_threads
+                                .iter()
+                                .any(|t| t.id == route && t.files && t.phase == "Ready")),
                     "Channel changed before send; review the current conversation"
                 );
+                if route == self.view.direct_focus {
+                    ensure!(
+                        !objects.is_empty() && !route.is_empty(),
+                        "Missing direct attachments"
+                    );
+                    client
+                        .direct(
+                            &route,
+                            cords_client_core::client::direct::Operation::Draft(body.clone()),
+                        )
+                        .await?;
+                }
                 if !objects.is_empty() {
                     ensure!(
                         self.transfer_jobs.is_empty(),
@@ -2142,6 +2306,7 @@ impl Worker {
                         account: self.view.account.clone(),
                         server: self.view.server.clone(),
                         route: route.clone(),
+                        direct_focus: self.view.direct_focus.clone(),
                     };
                     self.view.transfer_id = id;
                     self.view.transfer_kind = "Uploading attachments".into();
@@ -2194,12 +2359,20 @@ impl Worker {
                     "Another attachment transfer is active"
                 );
                 ensure!(
-                    route == self.view.route,
+                    route == self.view.route
+                        || (route == self.view.direct_focus
+                            && self.view.direct_threads.iter().any(|t| t.id == route
+                                && destination.is_some()
+                                && t.phase != "Blocked")),
                     "Channel changed before saving the attachment"
                 );
                 let destination = destination.map(PathBuf::from);
-                ensure!(destination.as_ref().is_none_or(|path| path.is_absolute() && path.file_name().is_some()),
-                    "Choose a local destination file");
+                ensure!(
+                    destination
+                        .as_ref()
+                        .is_none_or(|path| path.is_absolute() && path.file_name().is_some()),
+                    "Choose a local destination file"
+                );
                 let download = client
                     .prepare_attachment_download(&route, &message, object.parse()?)
                     .await?;
@@ -2209,7 +2382,12 @@ impl Worker {
                 let account = self.view.account.clone();
                 self.view.transfer_id = id;
                 let server = self.view.server.clone();
-                self.view.transfer_kind = if destination.is_some() { "Downloading attachment" } else { "Opening attachment" }.into();
+                self.view.transfer_kind = if destination.is_some() {
+                    "Downloading attachment"
+                } else {
+                    "Opening attachment"
+                }
+                .into();
                 self.view.transfer_route.clone_from(&route);
                 self.view.transfer_server.clone_from(&self.view.server);
                 self.view.transfer_file = 1;
@@ -2757,6 +2935,7 @@ impl Worker {
     fn reset_server_views(&mut self) {
         self.view.direct_focus.clear();
         self.view.direct_threads.clear();
+        self.view.direct_drafts.clear();
         self.clear_search();
         self.history_scope = (String::new(), String::new(), String::new());
         self.jump_focus = None;
@@ -3176,18 +3355,30 @@ impl Worker {
             return Ok(());
         };
         let status = client.status();
-        self.view.deployment_recovery = client.deployment_recovery().map(|record| {
-            let (host, port, user) = record.endpoint.parts();
-            ffi::DeploymentRecoveryRow {
-                id: record.id.clone(),
-                method: match record.method { Method::Docker => "Docker", Method::Native => "Native" }.into(),
-                host: host.into(), port, user: user.into(), origin: record.origin.clone(),
-                backend_port: record.backend_port, routing_mode: record.routing_mode,
-                upstream_name: record.upstream_name.clone(), proxy_address: record.proxy_address.clone(),
-                administrator_certificate: record.administrator_certificate,
-                certificate: String::from_utf8_lossy(&record.certificate).into_owned(),
-            }
-        }).collect();
+        self.view.deployment_recovery = client
+            .deployment_recovery()
+            .map(|record| {
+                let (host, port, user) = record.endpoint.parts();
+                ffi::DeploymentRecoveryRow {
+                    id: record.id.clone(),
+                    method: match record.method {
+                        Method::Docker => "Docker",
+                        Method::Native => "Native",
+                    }
+                    .into(),
+                    host: host.into(),
+                    port,
+                    user: user.into(),
+                    origin: record.origin.clone(),
+                    backend_port: record.backend_port,
+                    routing_mode: record.routing_mode,
+                    upstream_name: record.upstream_name.clone(),
+                    proxy_address: record.proxy_address.clone(),
+                    administrator_certificate: record.administrator_certificate,
+                    certificate: String::from_utf8_lossy(&record.certificate).into_owned(),
+                }
+            })
+            .collect();
         let identity = client.identity_view();
         if self.view.account != status.account_id || self.view.server != status.server_id {
             self.view.channel_overrides.clear();
@@ -3202,7 +3393,11 @@ impl Worker {
                 &status.admission_state,
             );
         }
+        if self.view.server != status.server_id {
+            self.view.link_result.clear();
+        }
         self.view.server = status.server_id;
+        self.view.root_present = client.root_present();
         self.view.origin = status.origin;
         self.view.ownership = status.ownership_state;
         self.view.admission = status.admission_state;
@@ -3465,7 +3660,11 @@ impl Worker {
         self.alerts
             .lock()
             .map_err(|_| anyhow::anyhow!("Notification exchange failed"))?
-            .retain(|queued| self.alert_targets.iter().any(|target| target.id == queued.id));
+            .retain(|queued| {
+                self.alert_targets
+                    .iter()
+                    .any(|target| target.id == queued.id)
+            });
         self.view.notifications = self
             .alert_targets
             .iter()
@@ -3526,6 +3725,22 @@ impl Worker {
                     unread: u32::try_from(thread.unread).unwrap_or_default(),
                     pending_close: thread.pending_close,
                     can_move: thread.can_move,
+                    moves: u32::try_from(thread.moves).unwrap_or_default(),
+                    endpoints: thread
+                        .devices
+                        .iter()
+                        .map(|(_, id)| (*id).to_owned())
+                        .collect(),
+                    amendment: if selected {
+                        thread
+                            .amendment
+                            .and_then(|a| serde_json::to_string(a).ok())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    can_link: thread.can_link,
+                    files: thread.files,
                     actions: thread.actions,
                     draft: if selected {
                         thread.draft.into()
@@ -3553,6 +3768,18 @@ impl Worker {
                                 mine: row.message.sender_account_id == self.view.account,
                                 body: row.message.body,
                                 timestamp: row.message.client_timestamp,
+                                files: row
+                                    .message
+                                    .attachments
+                                    .iter()
+                                    .map(|file| ffi::DirectFile {
+                                        id: file.object_id.to_string(),
+                                        name: file.filename.clone(),
+                                        size: file.plaintext_len,
+                                        media: file.media_type.clone(),
+                                        server: file.server_id.clone(),
+                                    })
+                                    .collect(),
                             })
                             .collect()
                     } else {
@@ -3563,6 +3790,25 @@ impl Worker {
             .collect();
         self.view.supports_activity = client.supports_activity();
         self.view.presence = client.shares_availability();
+        self.view.direct_drafts.clear();
+        if let Some(thread) = self
+            .view
+            .direct_threads
+            .iter()
+            .find(|t| t.id == self.view.direct_focus && t.files && t.phase == "Ready")
+        {
+            self.view.direct_drafts = client
+                .attachment_drafts(thread.id.parse()?)
+                .await?
+                .into_iter()
+                .map(|(id, name)| ffi::AttachmentRow {
+                    id: id.to_string(),
+                    name,
+                    size: 0,
+                    media: String::new(),
+                })
+                .collect();
+        }
         self.view.typing_allowed = client.typing_allowed(&self.view.route);
         self.view.typing = client.shares_typing(&self.view.route);
         self.view.pinned_ids = client.pinned_messages(&self.view.route);

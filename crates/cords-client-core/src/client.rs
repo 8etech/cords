@@ -434,8 +434,15 @@ impl Client {
             !directory.join("client.db").exists(),
             "account vault already exists"
         );
-        Self::open_with_password_policy(directory, migrations, Some(passphrase), ca, ignore_weak)
-            .await
+        Self::open_with_password_policy(
+            directory,
+            migrations,
+            Some(passphrase),
+            ca,
+            ignore_weak,
+            None,
+        )
+        .await
     }
 
     /// Open an existing vault without creating identity material.
@@ -642,15 +649,16 @@ impl Client {
         passphrase: Option<&[u8]>,
         ca: Option<&Path>,
     ) -> Result<Self> {
-        Self::open_with_password_policy(directory, migrations, passphrase, ca, false).await
+        Self::open_with_password_policy(directory, migrations, passphrase, ca, false, None).await
     }
 
-    async fn open_with_password_policy(
+    pub(crate) async fn open_with_password_policy(
         directory: &Path,
         migrations: &Path,
         passphrase: Option<&[u8]>,
         ca: Option<&Path>,
         ignore_weak: bool,
+        linked: Option<Identity>,
     ) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
         let lock = OpenOptions::new()
@@ -662,11 +670,16 @@ impl Client {
         fs2::FileExt::try_lock_exclusive(&lock)
             .context("installation is already open in another process")?;
         let database = directory.join("client.db");
+        ensure!(
+            linked.is_none() || !database.exists(),
+            "Linked device needs a fresh vault"
+        );
         let store =
             SqliteStore::connect(&format!("sqlite://{}?mode=rwc", database.to_string_lossy()))
                 .await?;
         store.migrate(migrations).await?;
-        let (installation, key) = Self::unlock_storage(&store, passphrase, ignore_weak).await?;
+        let (installation, key) =
+            Self::unlock_storage(&store, passphrase, ignore_weak, linked).await?;
         let encrypted: Option<Vec<u8>> =
             sqlx::query_scalar("SELECT sealed FROM client_state WHERE singleton=1")
                 .fetch_optional(store.pool())
@@ -721,6 +734,7 @@ impl Client {
         store: &SqliteStore,
         passphrase: Option<&[u8]>,
         ignore_weak: bool,
+        linked: Option<Identity>,
     ) -> Result<(String, Zeroizing<[u8; 32]>)> {
         let row = sqlx::query(
             "SELECT id,protection,salt,wrapped_key FROM installation WHERE singleton=1",
@@ -778,7 +792,10 @@ impl Client {
                     .set_secret(key.as_ref())?;
                 ("os", Vec::new())
             };
-            let identity = Identity::generate(now()?)?;
+            let identity = match linked {
+                Some(device) => device,
+                None => Identity::generate(now()?)?,
+            };
             let crypto = ConversationCrypto::new(identity.authorization.value.device_id.clone())?;
             let mut durable = Durable::default();
             durable.identity = encode(identity.export_secret()?.as_slice());
@@ -1251,6 +1268,10 @@ impl Client {
         )?;
         let mut tx = self.store.pool().begin().await?;
         sqlx::query("INSERT INTO client_state(singleton,sealed) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET sealed=excluded.sealed").bind(sealed).execute(&mut *tx).await?;
+        if let Some((server, route, message, terminal)) = &self.durable.direct.stage_change {
+            self.update_attachment_stages(&mut tx, server, route, message, *terminal)
+                .await?;
+        }
         if !self.durable.direct.threads.is_empty() {
             sqlx::query(
                 "UPDATE client_state SET direct_reader=1 WHERE singleton=1 AND direct_reader=0",
@@ -2237,6 +2258,10 @@ impl Client {
             "inspect and accept server identity first"
         );
         self.trust(&origin).await?;
+        ensure!(
+            self.identity.holds_root() || self.feature(cords_protocol::direct::DEVICES),
+            "Linked pilot devices require an eligible development server"
+        );
         ensure!(
             self.durable.ownership_state == "CLAIMED",
             "{}",

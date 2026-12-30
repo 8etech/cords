@@ -3,6 +3,7 @@ import Cords
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
 CordsDialog {
     id: inbox
@@ -11,6 +12,28 @@ CordsDialog {
     title: "Direct messages"
     width: Math.min(700, parent ? parent.width - 24 : 700)
     height: Math.min(680, parent ? parent.height - 24 : 680)
+    readonly property bool filesAllowed: loaded && reachable && phase === "Ready" && !!thread?.files
+    readonly property var files: loaded ? desktop.state.directDrafts || [] : []
+    readonly property bool transferring: !!desktop.state.transferId && desktop.state.transferRoute === selection && desktop.state.transferServer === desktop.state.server
+    readonly property string fileScope: JSON.stringify([scope, selection])
+    FileDialog {
+        id: filePicker
+        title: "Choose encrypted attachments"
+        fileMode: FileDialog.OpenFiles
+        property string context: ""
+        onAccepted: if (inbox.visible && inbox.filesAllowed && context === inbox.fileScope)
+            inbox.desktop.stageAttachments(inbox.selection, selectedFiles)
+    }
+    FileDialog {
+        id: fileSave
+        title: "Save verified attachment"
+        fileMode: FileDialog.SaveFile
+        property string context: ""
+        property string message: ""
+        property string objectId: ""
+        onAccepted: if (inbox.visible && inbox.loaded && context === inbox.fileScope)
+            inbox.desktop.saveAttachment(inbox.selection, message, objectId, selectedFile)
+    }
     property string target: ""
     property string selection: ""
     property string sending: ""
@@ -36,7 +59,7 @@ CordsDialog {
         Establish: "Accepted · Finish secure setup",
         Moving: "Waiting for matching approval on this server · Sending paused",
         Joining: "Waiting for sender to finish secure setup",
-        Ready: "Encrypted · One device each",
+        Ready: "Encrypted · " + (thread?.endpoints?.length || 0) + " devices",
         Closed: "Closed · Read only",
         Blocked: "Blocked · History hidden and activity sharing paused",
         Pending: "Delivery unconfirmed · Retry the saved submission"
@@ -72,13 +95,17 @@ CordsDialog {
         if (sendButton.enabled) {
             sending = composer.text;
             editing = false;
-            desktop.directAction(selection, "send", sending);
+            if (files.length)
+                desktop.sendWithAttachments(selection, sending, files.map(file => file.id));
+            else desktop.directAction(selection, "send", sending);
         }
     }
     onScopeChanged: if (visible) close()
     onAboutToHide: {
         amend.close();
         confirm.close();
+        filePicker.close();
+        fileSave.close();
         findText.clear();
         save();
         if (desktop.state.unlocked) submit("hide");
@@ -135,6 +162,13 @@ CordsDialog {
                 elide: Text.ElideMiddle
                 maximumLineCount: 1
                 Layout.fillWidth: true
+            }
+            CordsButton {
+                visible: (inbox.loaded && inbox.phase === "Ready") || (!!inbox.desktop.state.devicePilot && inbox.online)
+                enabled: !inbox.desktop.busy
+                objectName: "directDevices"
+                text: "Devices"
+                onClicked: deviceDialog.open()
             }
             CordsButton {
                 id: refresh
@@ -236,6 +270,52 @@ CordsDialog {
                     color: Theme.secondary
                 }
                 CordsLabel { width: parent.width; text: post.modelData.body }
+                Repeater {
+                    model: post.modelData.files || []
+                    delegate: ColumnLayout {
+                        id: fileRow
+                        required property var modelData
+                        width: post.width
+                        readonly property bool here: modelData.server === inbox.desktop.state.server
+                        readonly property string mime: modelData.media || ""
+                        Loader {
+                            Layout.fillWidth: true
+                            active: fileRow.here && inbox.filesAllowed && /^(image|video|audio)\//.test(fileRow.mime)
+                            sourceComponent: MessagePreview {
+                                direct: true
+                                desktop: inbox.desktop
+                                route: inbox.selection
+                                messageId: post.modelData.id
+                                objectId: fileRow.modelData.id
+                                fileName: fileRow.modelData.name
+                                byteCount: fileRow.modelData.size
+                                audioHint: fileRow.mime.startsWith("audio/")
+                                videoHint: fileRow.mime.startsWith("video/")
+                                inView: inbox.visible && post.y + post.height > timeline.contentY && post.y < timeline.contentY + timeline.height
+                                onExpand: saveFile.click()
+                            }
+                        }
+                        CordsLabel {
+                            Layout.fillWidth: true
+                            text: fileRow.modelData.name + " · " + fileRow.modelData.size + " bytes"
+                            textFormat: Text.PlainText
+                            elide: Text.ElideMiddle
+                            maximumLineCount: 1
+                        }
+                        CordsButton {
+                            id: saveFile
+                            text: fileRow.here ? "Save…" : "On previous courier"
+                            enabled: fileRow.here && inbox.online && !inbox.desktop.state.transferId
+                            help: "Only the original courier has this encrypted file. Select it before saving."
+                            onClicked: {
+                                fileSave.context = inbox.fileScope;
+                                fileSave.message = post.modelData.id;
+                                fileSave.objectId = fileRow.modelData.id;
+                                fileSave.open();
+                            }
+                        }
+                    }
+                }
                 CordsLabel {
                     width: parent.width
                     visible: text.length > 0
@@ -275,8 +355,19 @@ CordsDialog {
         }
         RowLayout {
             visible: inbox.loaded && inbox.phase === "Ready"
+            CordsButton {
+                objectName: "directAttach"
+                text: "Attach"
+                visible: inbox.filesAllowed
+                enabled: inbox.files.length < 8 && !inbox.desktop.busy && !inbox.transferring
+                onClicked: { filePicker.context = inbox.fileScope; filePicker.open(); }
+            }
             CordsField {
                 id: composer
+                Keys.onPressed: event => {
+                    if (event.matches(StandardKey.Paste) && inbox.filesAllowed && !inbox.transferring && inbox.desktop.pasteImage(inbox.selection))
+                        event.accepted = true;
+                }
                 objectName: "directComposer"
                 Layout.fillWidth: true
                 placeholderText: "Encrypted message"
@@ -290,8 +381,37 @@ CordsDialog {
                 objectName: "sendDirect"
                 text: "Send"
                 primary: true
-                enabled: inbox.loaded && inbox.phase === "Ready" && inbox.reachable && !inbox.desktop.busy && composer.text.trim().length > 0
+                enabled: inbox.loaded && inbox.phase === "Ready" && inbox.reachable && !inbox.desktop.busy && !inbox.transferring && (inbox.files.length > 0 || composer.text.trim().length > 0)
                 onClicked: inbox.send()
+            }
+        }
+        RowLayout {
+            visible: inbox.files.length > 0 && !inbox.transferring
+            Layout.fillWidth: true
+            CordsComboBox {
+                id: attachments
+                Accessible.name: "Encrypted file drafts"
+                Layout.fillWidth: true
+                model: inbox.files
+                textRole: "name"
+            }
+            CordsButton {
+                text: "Remove file"
+                enabled: attachments.currentIndex >= 0 && !inbox.desktop.busy
+                onClicked: inbox.desktop.removeAttachment(inbox.selection, inbox.files[attachments.currentIndex].id)
+            }
+        }
+        RowLayout {
+            visible: inbox.transferring
+            Layout.fillWidth: true
+            CordsLabel {
+                Layout.fillWidth: true
+                text: inbox.desktop.state.transferKind + " · " + inbox.desktop.state.transferFile + "/" + inbox.desktop.state.transferFiles
+                    + " · " + inbox.desktop.state.transferDone + " / " + inbox.desktop.state.transferTotal + " bytes"
+            }
+            CordsButton {
+                text: "Cancel transfer"
+                onClicked: inbox.desktop.cancelTransfer(inbox.desktop.state.transferId)
             }
         }
         Flow {
@@ -313,6 +433,15 @@ CordsDialog {
                 onClicked: inbox.submit(inbox.phase === "Incoming" ? "accept" : inbox.phase === "Establish" ? "establish" : "retry")
             }
             CordsButton {
+                text: "Resume draft"
+                visible: inbox.loaded && !!inbox.thread?.amendment && inbox.phase === "Ready"
+                onClicked: {
+                    const data = JSON.parse(inbox.thread.amendment);
+                    amend.start({id: data.target || data.reply, body: data.text}, !!data.target);
+                    replacement.text = data.text;
+                }
+            }
+            CordsButton {
                 text: "Move to selected server…"
                 visible: inbox.loaded && !!inbox.thread?.canMove
                 enabled: inbox.online && !inbox.editing
@@ -331,6 +460,105 @@ CordsDialog {
                 onClicked: confirm.ask(inbox.phase === "Blocked" ? "unblock" : "block")
             }
             CordsButton { text: "Done"; onClicked: inbox.close() }
+        }
+    }
+    CordsDialog {
+        id: deviceDialog
+        title: "Conversation devices"
+        readonly property bool pilot: !!inbox.desktop.state.devicePilot && inbox.online
+        readonly property bool root: !!inbox.desktop.state.rootPresent
+        readonly property bool include: root && inbox.loaded && !!inbox.thread?.canLink && inbox.reachable
+        readonly property var choices: root ? (include ? ["Authorize device", "Add to conversation", "Revoke linked device"] : ["Authorize device"]) : ["Prepare invitation"]
+        property bool reviewing: false
+        Connections {
+            target: inbox
+            function onScopeChanged() { deviceDialog.close(); }
+            function onClosed() { deviceDialog.close(); }
+        }
+        onClosed: {
+            deviceInput.clear();
+            reviewing = false;
+            if (inbox.desktop.state.linkResult && pilot) inbox.submit("clearLink");
+        }
+        ColumnLayout {
+            width: parent.width
+            CordsLabel {
+                visible: inbox.loaded && inbox.phase === "Ready"
+                Layout.fillWidth: true
+                text: "Verified MLS devices · " + (inbox.thread?.moves || 0) + " courier changes"
+            }
+            CordsField {
+                visible: inbox.loaded && inbox.phase === "Ready"
+                Layout.fillWidth: true
+                Accessible.name: "Conversation ID for the new installation"
+                readOnly: true
+                text: inbox.selection
+            }
+            CordsComboBox {
+                visible: count > 0
+                Layout.fillWidth: true
+                Accessible.name: "Verified devices, original pair first"
+                model: inbox.thread?.endpoints || []
+            }
+            CordsField {
+                visible: deviceDialog.pilot
+                Layout.fillWidth: true
+                readOnly: true
+                Accessible.name: "Your account ID"
+                text: inbox.desktop.state.account || ""
+            }
+            CordsComboBox {
+                id: linkMode
+                visible: deviceDialog.pilot
+                Layout.fillWidth: true
+                Accessible.name: "Device operation"
+                model: deviceDialog.choices
+                onCurrentIndexChanged: { deviceDialog.reviewing = false; deviceInput.clear(); }
+            }
+            CordsLabel {
+                visible: deviceDialog.pilot
+                Layout.fillWidth: true
+                text: !deviceDialog.root ? "Use the conversation ID from your original device. Return the public package to that device."
+                    : linkMode.currentIndex === 0 ? "Verify the full key on your own new device. Approval authorizes it for this account. Transfer the authorization privately."
+                    : linkMode.currentIndex === 1 ? "Paste the package from your linked device on this server. It will receive future messages only."
+                    : "Enter your linked device ID. This revokes its server access and removes it here. Other conversations need separate removal."
+            }
+            CordsField {
+                id: deviceInput
+                visible: deviceDialog.pilot
+                Layout.fillWidth: true
+                maximumLength: 49152
+                readOnly: deviceDialog.reviewing
+                placeholderText: !deviceDialog.root ? "Conversation ID" : ["Verified public key", "Device package", "Linked device ID"][linkMode.currentIndex] || ""
+            }
+            CordsField {
+                visible: deviceDialog.pilot && !!text
+                Layout.fillWidth: true
+                readOnly: true
+                Accessible.name: "Public enrollment result"
+                maximumLength: 49152
+                text: inbox.desktop.state.linkResult || ""
+            }
+            CordsLabel {
+                visible: !!text
+                Layout.fillWidth: true
+                color: Theme.danger
+                text: inbox.desktop.state.error || ""
+            }
+            RowLayout {
+                CordsButton {
+                    visible: deviceDialog.pilot
+                    enabled: !inbox.desktop.busy && !!deviceInput.text && linkMode.currentIndex >= 0
+                    text: deviceDialog.reviewing ? "Confirm" : "Review"
+                    onClicked: {
+                        if (!deviceDialog.reviewing) { deviceDialog.reviewing = true; return; }
+                        const operation = !deviceDialog.root ? "offer" : ["certify", "include", "exclude"][linkMode.currentIndex];
+                        inbox.desktop.directAction(inbox.selection, operation, deviceInput.text);
+                        deviceDialog.reviewing = false;
+                    }
+                }
+                CordsButton { text: "Done"; onClicked: deviceDialog.close() }
+            }
         }
     }
     CordsDialog {
@@ -368,6 +596,22 @@ CordsDialog {
             }
             RowLayout {
                 CordsButton { text: "Cancel"; onClicked: amend.close() }
+                CordsButton {
+                    text: "Save draft"
+                    enabled: !!replacement.text.trim() && inbox.loaded && !inbox.desktop.busy
+                    onClicked: {
+                        const data = amend.editMode
+                            ? {type: "message.edit", target: amend.message, text: replacement.text}
+                            : {type: "message.create", reply: amend.message, mention: null, text: replacement.text};
+                        inbox.desktop.directAction(amend.conversation, "amend", JSON.stringify(data));
+                        amend.close();
+                    }
+                }
+                CordsButton {
+                    visible: !!inbox.thread?.amendment
+                    text: "Discard draft"
+                    onClicked: { inbox.submit("amend"); amend.close(); }
+                }
                 CordsButton {
                     id: applyEdit
                     primary: true

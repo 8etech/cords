@@ -48,6 +48,7 @@ public:
     Rows *audit() { return &m_audit; }
     Rows *notifications() { return &m_notifications; }
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void linkAccount(QString name, QString password, QString account, QString certificate);
     Q_INVOKABLE void createAccount(QString name, QString password, bool allowWeak);
     Q_INVOKABLE void unlockAccount(QString account, QString password);
     void unlockStdin(QString account);

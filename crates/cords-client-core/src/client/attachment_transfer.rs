@@ -212,12 +212,24 @@ impl Client {
         message: &str,
         object: Uuid,
     ) -> Result<PreparedAttachmentDownload> {
-        let message = self.cached_message(route, message).await?;
+        let message = if let Some(t) = self.conversations().into_iter().find(|t| t.id == route) {
+            t.messages
+                .iter()
+                .find(|m| m.message_id == message)
+                .context("Missing direct message")?
+                .clone()
+        } else {
+            self.cached_message(route, message).await?
+        };
         let descriptor = message
             .attachments
             .into_iter()
             .find(|file| file.object_id == object)
             .context("Attachment is unavailable on this message")?;
+        ensure!(
+            descriptor.server_id == self.durable.server_id,
+            "Select the original file courier"
+        );
         Ok(PreparedAttachmentDownload {
             transport: self.attachment_transport().await?,
             route: route.parse()?,
@@ -225,6 +237,25 @@ impl Client {
         })
     }
 
+    pub(super) async fn has_staged_route(&self, server: &str, route: &str) -> Result<bool> {
+        let stages:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT object_id,sealed_metadata FROM attachment_staging WHERE server_id=?1 AND owned=0")
+            .bind(server).fetch_all(self.store.pool()).await?;
+        for (object, sealed) in stages {
+            let stage: StagedAttachment = serde_json::from_slice(&protection::open(
+                &self.key,
+                format!(
+                    "{}/attachment-stage/{server}/{object}/v1",
+                    self.installation
+                )
+                .as_bytes(),
+                &sealed,
+            )?)?;
+            if stage.manifest.upload.route_id.to_string() == route {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub(super) async fn update_attachment_stages(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -677,7 +708,15 @@ impl Client {
         staging: impl Write,
         progress: impl FnMut(u64, u64),
     ) -> Result<()> {
-        let message = self.cached_message(route, message).await?;
+        let message = if let Some(t) = self.conversations().into_iter().find(|t| t.id == route) {
+            t.messages
+                .iter()
+                .find(|m| m.message_id == message)
+                .context("Missing direct message")?
+                .clone()
+        } else {
+            self.cached_message(route, message).await?
+        };
         let descriptor = message
             .attachments
             .iter()
