@@ -334,7 +334,7 @@ Track decisions here before treating optional features as mandatory:
 | v0.1 | Not verified | TBD |
 | v0.2 | Not verified | TBD |
 | v0.3 | Planned | TBD |
-| v0.4 | Development pilot | [Initial pair](docs/reports/direct-pair-pilot.md), [live delivery, one mutually approved courier change and isolated device tests](docs/reports/direct-synchronization.md) |
+| v0.4 | Development pilot | [Initial pair](docs/reports/direct-pair-pilot.md), [live delivery, one mutually approved courier change and isolated device tests](docs/reports/direct-synchronization.md), [linked devices, encrypted files and repeated courier changes](docs/reports/direct-device-delivery.md) |
 | v0.5 | Planned | TBD |
 | v0.6 | In progress | [Navigation and live activity](docs/reports/v06-desktop-and-audio.md) and [cross-server, compatibility and search checks](docs/reports/direct-pair-pilot.md#desktop-and-voice) |
 | v0.7 | Local audio controls and synthetic input | [Playback](docs/reports/direct-pair-pilot.md#desktop-and-voice), [input lifecycle](docs/reports/direct-synchronization.md#voice) and [call prerequisites](docs/adr/0023-ephemeral-mls-and-audio-boundaries.md) |
