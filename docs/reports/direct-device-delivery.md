@@ -61,8 +61,8 @@ independent synthetic vaults, no production accounts. The explicitly selected
   the vault were exercised. The first replacement held only the new segment.
   An unsent file draft blocked moving until explicitly cancelled. After
   the second move the client refused to fetch the old file from the
-  replacement. Selecting
-  the original courier retrieved all eight bytes without moving back.
+  replacement. Selecting the original courier retrieved all eight bytes
+  without moving back.
 - Two staged files and an explicitly saved reply survived restart.
   Dropping live upload and download futures after chunk one preserved the
   draft and left only partial private output respectively. The test discarded
@@ -102,7 +102,12 @@ functional evidence. Sustained throughput remains unmeasured.
 - The locally built Windows ZIP contains 262 verified entries including the
   migration and AMD64 executable. Offscreen startup of the installed binary
   with the SDK available restored two unread direct posts and the channel
-  view. Windows session-lock notifications reported error 87 offscreen.
+  view. A second launch with only the offscreen plugin supplied separately,
+  Qt import overrides cleared and only Windows on PATH restored the same
+  count, cached history, disabled offline retrieval and Reconnect after
+  fixture shutdown. Session-lock events reported error 87 offscreen.
+  Packaging warned about DXC, DXIL and Visual Studio discovery. This is
+  a development machine with the runtime installed.
   The Windows client build preceded server-only scope and lock checks and additional
   integration assertions. Its client sources match this revision.
 - Local locked regression runs passed 49 client, 5 crypto, 4 identity,
@@ -111,7 +116,12 @@ functional evidence. Sustained throughput remains unmeasured.
   runs passed eight account cases and six live channel attachment controls
   covering quota, revocation, cleanup, capability absence, foreign bindings
   and transfer. Clippy finished with warnings. Changed Rust formatting
-  and Git whitespace checks passed.
+  and Git whitespace checks passed. Both default and direct-pilot server
+  configurations passed locked offline cargo check. The Windows controller
+  suite reported 28 passes and 12 opt-in skips including the separately
+  exercised DM test. After exit we cleaned 23 test registry directories
+  listed by Qt's temporary-directory warnings. The disposable database
+  stopped after the last connection closed.
 
 | Local Windows AMD64 artifact | SHA-256 |
 | --- | --- |
@@ -122,6 +132,27 @@ functional evidence. Sustained throughput remains unmeasured.
 failed before checkout and produced no Linux package. The AMD64 runner started
 `ghcr.io/catthehacker/ubuntu:act-22.04` but could not resolve
 `code.forgejo.org` when fetching the v4 artifact uploader before the first step.
+
+[Forgejo run 98](https://pubcode.archuser.org/8etech/cords/actions/runs/98)
+passed all four checks on the same runner image and published artifact 755.
+The source record matched signed revision
+`62c44c6a64c8f0f5579f22a2efe3fc8a7f79ce23`, which changes only the
+roadmap and this report from the application commit. Verified ZIP CRCs,
+published tar checksum, ELF x86-64 architecture and the byte digest of
+the SQLite migration. No runner or DNS changes.
+
+| Linux AMD64 development artifact | SHA-256 |
+| --- | --- |
+| CI linux-98-755.zip | `6815c7b5b544f8421e15d210320315720eeb3fda53be6b97c1d57a993a2f0cec` |
+| CI verified-98.tar.gz (local name) | `1523fe27f940f565fd16ff86bc065041812fb4c6c73e3c196e0f95ab7c2feb0e` |
+| Linux bin/Cords | `923471b3721cdc27ae53c91c6fb4e46589217025d94f0a54415befa8e043777c` |
+
+An isolated Ubuntu WSL network namespace with private D-Bus, offscreen
+Qt and a copy of the Windows synthetic vault restored two unread DMs,
+cached channel content, disabled file retrieval and Reconnect. PipeWire
+was missing, OS lock events were unavailable and the XCB dependency
+check used staged libraries. This verifies offline packaged startup only.
+Interactive Linux and Windows desktop acceptance remain separate.
 
 ## Limits and next gates
 
@@ -144,7 +175,9 @@ failed before checkout and produced no Linux package. The AMD64 runner started
   sustained storage and abuse controls, richer contact organization and
   mentions remain open. DM video and audio rendering, native cancellation
   controls and interactive platform acceptance need further evidence.
-- Courier continuity is incomplete. The voice pilot stays gated. No new
+- The existing native synthetic input, disconnect and muted speaker
+  lifecycle checks passed. Courier continuity is incomplete. The voice
+  pilot stays gated under [ADR 0023](../adr/0023-ephemeral-mls-and-audio-boundaries.md). No new
   call signaling, microphone capture, TURN or bidirectional audio verdict.
   Encrypted typing stays disabled. Backend restart, OS notifications,
   integrated Windows deployment, the original worker termination, macOS,
