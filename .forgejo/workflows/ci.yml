@@ -151,19 +151,33 @@ jobs:
           $ErrorActionPreference = 'Stop'
           rustup toolchain install 1.97.1 --profile minimal
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
-          python -m venv .qt-tools
+          $qtRoot = Join-Path $env:RUNNER_TEMP ("cords-qt-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $qtRoot | Out-Null
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CORDS_QT_TEMP=$qtRoot" -Encoding utf8
+          python -m venv "$qtRoot/tools"
           if ($LASTEXITCODE -ne 0) { throw 'Python environment creation failed' }
-          & ./.qt-tools/Scripts/python.exe -m pip install aqtinstall==3.3.0 cmake==3.31.6
+          & "$qtRoot/tools/Scripts/python.exe" -m pip install aqtinstall==3.3.0 cmake==3.31.6
           if ($LASTEXITCODE -ne 0) { throw 'Qt build tool installation failed' }
-          & ./.qt-tools/Scripts/python.exe -m aqt install-qt windows desktop 6.10.3 win64_msvc2022_64 -O "$PWD/.qt-sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
+          & "$qtRoot/tools/Scripts/python.exe" -m aqt install-qt windows desktop 6.10.3 win64_msvc2022_64 -O "$qtRoot/sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
           if ($LASTEXITCODE -ne 0) { throw 'Qt SDK installation failed' }
       - name: Build, test and package Qt desktop
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $env:CORDS_PYTHON = "$PWD/.qt-tools/Scripts/python.exe"
+          $env:CORDS_PYTHON = "$env:CORDS_QT_TEMP/tools/Scripts/python.exe"
           $env:CARGO_BUILD_JOBS = '4'
-          & ./build-scripts/windows-client.ps1 -QtPrefix "$PWD/.qt-sdk/6.10.3/msvc2022_64" -CMake "$PWD/.qt-tools/Scripts/cmake.exe"
+          & ./build-scripts/windows-client.ps1 -QtPrefix "$env:CORDS_QT_TEMP/sdk/6.10.3/msvc2022_64" -CMake "$env:CORDS_QT_TEMP/tools/Scripts/cmake.exe"
+
+      - name: Remove the temporary Qt SDK and Python environment
+        if: always()
+        shell: pwsh
+        run: |
+          $qtRoot = $env:CORDS_QT_TEMP
+          if ($qtRoot -and (Split-Path -Parent $qtRoot) -eq $env:RUNNER_TEMP -and
+              (Split-Path -Leaf $qtRoot) -cmatch '^cords-qt-[0-9a-f]{32}$' -and
+              (Test-Path -LiteralPath $qtRoot -PathType Container)) {
+            Remove-Item -LiteralPath $qtRoot -Recurse -Force -ErrorAction Continue
+          }
 
   qt-macos:
     name: Native Qt desktop (macOS)
@@ -175,14 +189,26 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install 1.97.1 --profile minimal
-          python3 -m venv .qt-tools
-          .qt-tools/bin/python -m pip install aqtinstall==3.3.0 cmake==3.31.6
-          .qt-tools/bin/python -m aqt install-qt mac desktop 6.10.3 clang_64 -O "$PWD/.qt-sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
+          qt_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cords-qt.XXXXXXXX")"
+          printf 'CORDS_QT_TEMP=%s\n' "$qt_root" >> "$GITHUB_ENV"
+          python3 -m venv "$qt_root/tools"
+          "$qt_root/tools/bin/python" -m pip install aqtinstall==3.3.0 cmake==3.31.6
+          "$qt_root/tools/bin/python" -m aqt install-qt mac desktop 6.10.3 clang_64 -O "$qt_root/sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
       - name: Build, test and package Qt desktop
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$PWD/.qt-tools/bin:${PATH}"
-          export CORDS_QT_PREFIX="$PWD/.qt-sdk/6.10.3/macos"
+          export PATH="${CORDS_QT_TEMP:?}/tools/bin:${PATH}"
+          export CORDS_QT_PREFIX="$CORDS_QT_TEMP/sdk/6.10.3/macos"
           export CARGO_BUILD_JOBS=4
           bash build-scripts/mac-client-pkg.sh
+
+      - name: Remove the temporary Qt SDK and Python environment
+        if: always()
+        shell: bash
+        run: |
+          case "${CORDS_QT_TEMP:-}" in
+            "${RUNNER_TEMP:-${TMPDIR:-/tmp}}"/cords-qt.*)
+              rm -rf -- "$CORDS_QT_TEMP" || echo "warning: could not remove the Qt SDK work tree" >&2
+              ;;
+          esac
