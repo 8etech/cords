@@ -23,6 +23,7 @@ Rectangle {
     readonly property bool wantsPreview: !stopped && (!large || requested)
     readonly property bool external: website.length > 0
     property bool direct: false
+    property real maxVisualHeight: 300
     readonly property bool permitted: inView && !!desktop.state.unlocked && (direct
         ? (!external && route === desktop.state.directFocus && !desktop.state.directIncomplete)
         : (desktop.state.previewsAllowed !== false && route === desktop.state.route))
@@ -118,7 +119,7 @@ Rectangle {
             id: media
             objectName: "inlineSurface"
             Layout.fillWidth: true
-            Layout.preferredHeight: Math.min(300, Math.max(72, panel.width / ratio))
+            Layout.preferredHeight: Math.min(card.maxVisualHeight, Math.max(72, panel.width / ratio))
             visible: !card.external && loaded && !failed && !audioOnly
             Accessible.role: Accessible.Graphic
             Accessible.name: (movie ? "Verified video " : "Verified image ") + card.fileName

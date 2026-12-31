@@ -120,7 +120,7 @@ CordsDialog {
         composer.clear();
     }
     Shortcut {
-        sequence: StandardKey.Find
+        sequences: [StandardKey.Find]
         enabled: inbox.visible && inbox.loaded && findText.visible && !amend.visible && !confirm.visible && !deviceDialog.visible
         onActivated: { findText.forceActiveFocus(Qt.ShortcutFocusReason); findText.selectAll(); }
     }
@@ -347,7 +347,10 @@ CordsDialog {
                                 byteCount: fileRow.modelData.size
                                 audioHint: fileRow.audio
                                 videoHint: fileRow.video
-                                inView: inbox.visible && post.y + post.height > timeline.contentY && post.y < timeline.contentY + timeline.height
+                                maxVisualHeight: Math.max(90, Math.min(300, timeline.height - 84))
+                                inView: !!post && !!timeline && inbox.visible
+                                    && post.y + post.height > timeline.contentY
+                                    && post.y < timeline.contentY + timeline.height
                                 onExpand: saveFile.click()
                             }
                         }

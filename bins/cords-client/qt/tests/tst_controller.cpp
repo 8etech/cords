@@ -1423,12 +1423,15 @@ private slots:
                 auto *play = movie->findChild<QObject *>("inlinePlay");
                 QVERIFY(play && QMetaObject::invokeMethod(play,"click"));
                 QTRY_VERIFY_WITH_TIMEOUT(movie && movie->hasFrame() && movie->playing(),10000);
+                QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT)+"/direct-video.png"));
                 auto *pause=movie->parentItem()->findChild<QObject *>("inlinePlayback");
                 QVERIFY(pause && QMetaObject::invokeMethod(pause,"click"));
                 QTRY_VERIFY(movie && !movie->playing());
                 auto *listen=wave->parentItem()->findChild<QObject *>("inlinePlayback");
                 QVERIFY(listen && QMetaObject::invokeMethod(listen,"click"));
                 QTRY_VERIFY_WITH_TIMEOUT(wave && wave->playing() && wave->duration()>0 && wave->muted(),10000);
+                QVERIFY(QMetaObject::invokeMethod(history,"positionViewAtEnd"));
+                QTest::qWait(100);
                 QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT)+"/direct-playback.png"));
                 QVERIFY(QMetaObject::invokeMethod(listen,"click"));
                 QTRY_VERIFY(wave && !wave->playing());
