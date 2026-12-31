@@ -239,7 +239,7 @@ pub(super) async fn append(
         return Err(denied());
     }
     for prior in &frames {
-        if hash(canonical(prior)?) == digest {
+        if prior.signature == record.signature && hash(canonical(prior)?) == digest {
             pair(&s, &mut tx, &actor, scope, &frames).await?;
             if prior.value.sender != actor.device_id {
                 return Err(denied());
@@ -303,6 +303,7 @@ pub(super) async fn append(
             package,
             welcome,
             commit,
+            ..
         } => {
             let registered = contact(&s, &mut tx, &Endpoint::from_contact(c)?, true).await?;
             if canonical(c)? != canonical(&registered)? {
@@ -379,11 +380,10 @@ pub(super) async fn append(
     let encoded = json(scope)?;
     let a = accounts[0].clone();
     let b = accounts[1].clone();
+    let budget = wire::byte_limit(&record.value.action);
     frames.push(record);
     let serialized = json(&frames)?;
-    if serialized.len() > wire::SEGMENT_BYTES
-        && !matches!(frames.last().map(|r| &r.value.action), Some(Action::Close))
-    {
+    if serialized.len() > budget {
         return Err(conflict());
     }
     recipients.extend(wire::linked(&frames).keys().map(|d| d.to_string()));

@@ -153,7 +153,9 @@ async fn run_pair_tls() -> Result<()> {
     owner.direct(&key, Operation::Retry).await?;
     peer.refresh_direct().await?;
     assert_eq!(peer.conversations()[0].messages.len(), 3);
+    assert_eq!(peer.conversations()[0].private_activity, "attachment");
     peer.direct(&key, Operation::Read).await?;
+    assert_eq!(peer.conversations()[0].private_activity, "");
     let route = owner.create_channel("Search coverage").await?;
     owner.send(&route, "synthetic search sentinel").await?;
     owner.synchronize().await?;
@@ -262,7 +264,16 @@ async fn run_pair_tls() -> Result<()> {
     assert_eq!(owner.conversations()[0].draft, "saved");
     assert_eq!(owner.conversations()[0].phase, Phase::Ready);
     assert_eq!(peer.conversations()[0].phase, Phase::Ready);
-    owner.direct(&key, Operation::Send("saved".into())).await?;
+    second_probe.receipt_only.store(true, SeqCst);
+    assert!(
+        owner
+            .direct(&key, Operation::Send("saved".into()))
+            .await
+            .is_err()
+    );
+    assert_eq!(owner.conversations()[0].phase, Phase::Pending);
+    assert_eq!(owner.conversations()[0].draft, "saved");
+    owner.direct(&key, Operation::Retry).await?;
     peer.refresh_direct().await?;
     peer.refresh_direct().await?;
     assert_eq!(peer.conversations()[0].messages.len(), 4);
@@ -1180,8 +1191,63 @@ async fn run_linked(migrate: bool) -> Result<()> {
                 replacement.authenticate().await?;
                 replacement.synchronize().await?;
                 assert!(peer.direct(&key, Operation::Move).await.is_err());
-                owner.direct(&key, Operation::Move).await?;
-                peer.direct(&key, Operation::Move).await?;
+                let faults = std::env::var_os("CORDS_DIRECT_CRASH_MATRIX").is_some();
+                if faults && attempt == 2 {
+                    owner.shutdown().await;
+                    crash_series(directory.path(), "a", "open").await?;
+                    owner = owner_registry.unlock(&sender, password).await?;
+                    peer.shutdown().await;
+                    crash_series(directory.path(), "b", "vote").await?;
+                    peer = peer_registry.unlock(&target, password).await?;
+                } else {
+                    owner.direct(&key, Operation::Move).await?;
+                    if attempt == 0 {
+                        // Both accounts can authenticate elsewhere. Neither can establish
+                        // a competing proposal while the first opening is unresolved.
+                        let chosen = owner.status().server_id;
+                        let (other, _state, claim) = fixture_with_state(false).await?;
+                        activate_candidate(&other).await?;
+                        let alternative = https_fixture(&other, &certificate).await?;
+                        owner.trust(&alternative.origin).await?;
+                        owner.claim_ownership(&claim).await?;
+                        for client in [&mut peer, &mut sibling, &mut replacement] {
+                            client.trust(&alternative.origin).await?;
+                            client.authenticate().await?;
+                            client.synchronize().await?;
+                        }
+                        owner.synchronize().await?;
+                        assert!(owner.direct(&key, Operation::Move).await.is_err());
+                        assert!(peer.direct(&key, Operation::Move).await.is_err());
+                        assert_eq!(owner.conversations()[0].server, chosen);
+                        assert_eq!(peer.conversations()[0].server, home);
+                        let alternatives: i64 =
+                            sqlx::query_scalar("SELECT count(*) FROM direct_pairs")
+                                .fetch_one(other.0.store.pool())
+                                .await?;
+                        assert_eq!(alternatives, 0);
+                        for client in [&mut owner, &mut peer, &mut sibling, &mut replacement] {
+                            client.select_server(&chosen).await?;
+                        }
+                        receipt.drop_ack.store(true, SeqCst);
+                        assert!(peer.direct(&key, Operation::Move).await.is_err());
+                        receipt.offline.store(true, SeqCst);
+                        peer.shutdown().await;
+                        peer = peer_registry.unlock(&target, password).await?;
+                        for _ in 0..3 {
+                            assert!(peer.direct(&key, Operation::Retry).await.is_err());
+                            assert!(
+                                peer.direct(&key, Operation::Send("no fallback".into()))
+                                    .await
+                                    .is_err()
+                            );
+                            assert_eq!(peer.conversations()[0].phase, Phase::Pending);
+                        }
+                        receipt.offline.store(false, SeqCst);
+                        peer.direct(&key, Operation::Retry).await?;
+                    } else {
+                        peer.direct(&key, Operation::Move).await?;
+                    }
+                }
                 sibling.direct(&key, Operation::Move).await?;
                 assert!(owner.direct(&key, Operation::Activate).await.is_err());
                 assert_eq!(owner.conversations()[0].votes, 3);
@@ -1213,9 +1279,15 @@ async fn run_linked(migrate: bool) -> Result<()> {
                         assert!(owner.direct(&key, Operation::Activate).await.is_err());
                         assert!(!matches!(owner.conversations()[0].phase, Phase::Ready));
                     }
-                    receipt.drop_ack.store(true, SeqCst);
-                    assert!(owner.direct(&key, Operation::Withdraw).await.is_err());
-                    owner.direct(&key, Operation::Retry).await?;
+                    if faults && attempt == 1 {
+                        owner.shutdown().await;
+                        crash_series(directory.path(), "a", "withdraw").await?;
+                        owner = owner_registry.unlock(&sender, password).await?;
+                    } else {
+                        receipt.drop_ack.store(true, SeqCst);
+                        assert!(owner.direct(&key, Operation::Withdraw).await.is_err());
+                        owner.direct(&key, Operation::Retry).await?;
+                    }
                     for client in [&mut owner, &mut peer, &mut sibling] {
                         client.refresh_direct().await?;
                         assert_eq!(client.conversations()[0].server, home);
@@ -1242,7 +1314,13 @@ async fn run_linked(migrate: bool) -> Result<()> {
                     continue;
                 }
                 replacement.direct(&key, Operation::Move).await?;
-                owner.direct(&key, Operation::Activate).await?;
+                if faults && attempt == 2 {
+                    owner.shutdown().await;
+                    crash_series(directory.path(), "a", "activate").await?;
+                    owner = owner_registry.unlock(&sender, password).await?;
+                } else {
+                    owner.direct(&key, Operation::Activate).await?;
+                }
                 for client in [&mut peer, &mut sibling, &mut replacement] {
                     client.refresh_direct().await?;
                     assert_eq!(client.conversations()[0].phase, Phase::Ready);
@@ -1294,6 +1372,85 @@ async fn run_linked(migrate: bool) -> Result<()> {
                         sibling.conversations()[0].messages.last().unwrap().body,
                         "post-move exclusion"
                     );
+                    Box::pin(async {
+                        let enroll = Enrollment::generate();
+                        let cert = peer.certify_device(&enroll.public_key()).await?;
+                        assert_eq!(cert.value.generation, 4);
+                        let id = cert.value.device_id.clone();
+                        let fresh = AccountRegistry::open(
+                            &directory.path().join("fresh"),
+                            &migrations,
+                            Some(&ca),
+                        )
+                        .await?;
+                        let mut added = fresh
+                            .link_device("Fresh", password, enroll.finish(&target, cert, now()?)?)
+                            .await?;
+                        assert!(!added.root_present());
+                        added.trust(&remote.origin).await?;
+                        added.authenticate().await?;
+                        added.synchronize().await?;
+                        let evidence = peer.direct_evidence(&key)?;
+                        let mut malformed: serde_json::Value = serde_json::from_str(&evidence)?;
+                        malformed["past"][0]["frames"][0]["signature"] =
+                            serde_json::json!("invalid");
+                        assert!(
+                            added
+                                .offer_with_evidence(&malformed.to_string())
+                                .await
+                                .is_err()
+                        );
+                        malformed = serde_json::from_str(&evidence)?;
+                        malformed["past"].as_array_mut().unwrap().remove(0);
+                        assert!(
+                            added
+                                .offer_with_evidence(&malformed.to_string())
+                                .await
+                                .is_err()
+                        );
+                        let offer = added.offer_with_evidence(&evidence).await?;
+                        let mut mismatch = serde_json::to_value(&offer)?;
+                        mismatch["ancestry"] = serde_json::json!("tampered");
+                        assert!(
+                            peer.direct(
+                                &key,
+                                Operation::AddDevice(Box::new(serde_json::from_value(mismatch)?))
+                            )
+                            .await
+                            .is_err()
+                        );
+                        added.shutdown().await;
+                        peer.direct(&key, Operation::AddDevice(Box::new(offer)))
+                            .await?;
+                        let mut added = fresh.unlock(&target, password).await?;
+                        added.refresh_direct().await?;
+                        assert!(added.conversations()[0].messages.is_empty());
+                        added
+                            .direct(&key, Operation::Send("new leaf".into()))
+                            .await?;
+                        owner.refresh_direct().await?;
+                        assert_eq!(
+                            owner.conversations()[0].messages.last().unwrap().body,
+                            "new leaf"
+                        );
+                        peer.direct(&key, Operation::RemoveDevice(id)).await?;
+                        assert!(added.refresh_direct().await.is_err());
+                        assert!(
+                            added
+                                .direct(&key, Operation::Send("removed".into()))
+                                .await
+                                .is_err()
+                        );
+                        peer.direct(&key, Operation::Send("new exclusion".into()))
+                            .await?;
+                        sibling.refresh_direct().await?;
+                        assert_eq!(
+                            sibling.conversations()[0].messages.last().unwrap().body,
+                            "new exclusion"
+                        );
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await?;
                 }
             }
             Ok(())
@@ -1436,6 +1593,7 @@ async fn run_linked(migrate: bool) -> Result<()> {
     owner.direct(&key, Operation::Interact(reply)).await?;
     assert!(owner.conversations()[0].amendment.is_none());
     replacement.refresh_direct().await?;
+    assert_eq!(replacement.conversations()[0].private_activity, "mention");
     assert!(
         replacement.conversations()[0]
             .posts(&target)
@@ -1497,6 +1655,7 @@ async fn load_segment(
     let n = offline.conversations()[0].messages.len();
     let mut plain = Vec::new();
     let mut files = Vec::new();
+    eprintln!("load begin");
     let started = Instant::now();
     for i in 0..20 {
         let file = i % 4 == 0;
@@ -1505,9 +1664,11 @@ async fn load_segment(
         bucket.extend([a?, b?]);
     }
     let elapsed = started.elapsed().as_millis();
+    eprintln!("load committed");
     let at = Instant::now();
     offline.refresh_direct().await?;
     let catchup = at.elapsed().as_millis();
+    eprintln!("load synchronized");
     let posts = offline.conversations()[0].messages[n..].to_vec();
     assert_eq!(posts.len(), 40);
     let mut received = 0;
@@ -1543,5 +1704,99 @@ async fn load_segment(
         "load total_ms={elapsed} catchup_ms={catchup} frames_bytes={size} deadlocks={delta} downloads={received}"
     );
     assert_eq!(delta, 0);
+    if std::env::var_os("CORDS_DIRECT_GROWTH").is_some() {
+        let mut end_to_end = Vec::new();
+        let mut send_times = Vec::new();
+        for i in 0..20 {
+            let at = Instant::now();
+            let (a, b) = tokio::join!(send(left, key, false), send(right, key, false));
+            send_times.extend([a?, b?]);
+            offline.refresh_direct().await?;
+            assert_eq!(offline.conversations()[0].messages.len(), n + 42 + 2 * i);
+            end_to_end.push(at.elapsed().as_millis());
+        }
+        end_to_end.sort_unstable();
+        send_times.sort_unstable();
+        eprintln!(
+            "growth posts=80 send_p50_ms={} send_p95_ms={} pair_delivery_p50_ms={} pair_delivery_p95_ms={} deadlocks={}",
+            send_times[19],
+            send_times[37],
+            end_to_end[9],
+            end_to_end[18],
+            deadlocks().await? - before
+        );
+        assert_eq!(deadlocks().await?, before);
+    }
     Ok(())
+}
+
+// Run each edge in a fresh process against the same vault. The previous
+// worker has exited before the next one acquires the installation.
+async fn crash_series(root: &std::path::Path, side: &str, operation: &str) -> Result<()> {
+    for edge in ["before", "sealed", "ack", "installed"] {
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["direct_boundary_worker", "--ignored", "--nocapture"])
+            .env_remove("CORDS_TEST_DATABASE_URL")
+            .env_remove("CORDS_DIRECT_TIMING")
+            .env("CORDS_BOUNDARY_PROFILE", root.join(side))
+            .env("CORDS_BOUNDARY_ACTION", operation)
+            .env("CORDS_TEST_CRASH_AT", format!("{edge}.direct"))
+            .spawn()?;
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                anyhow::ensure!(
+                    status.code() == Some(73),
+                    "Unexpected exit {operation} {edge}: {status}"
+                );
+                eprintln!("exit 73 {operation} {edge}");
+                break;
+            }
+            if start.elapsed().as_secs() > 45 {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("Boundary child stalled")
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "owned process-loss helper for the direct fixture"]
+fn direct_boundary_worker() -> Result<()> {
+    let Some(path) = std::env::var_os("CORDS_BOUNDARY_PROFILE") else {
+        return Ok(());
+    };
+    desktop_stack(move || async move {
+        use cords_client_core::client::direct::{Operation, Phase};
+        let profile = PathBuf::from(path);
+        let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../migrations/sqlite");
+        let ca = profile.parent().unwrap().join("ca.pem");
+        let registry = AccountRegistry::open(&profile, &migrations, Some(&ca)).await?;
+        let user = registry.list().await?.remove(0);
+        let mut client = registry
+            .unlock(&user.account_id, "Synthetic message events only 8744!")
+            .await?;
+        let key = client.conversations()[0].id.to_string();
+        let action = std::env::var("CORDS_BOUNDARY_ACTION")?;
+        let retry = matches!(
+            std::env::var("CORDS_TEST_CRASH_AT")?.as_str(),
+            "ack.direct" | "installed.direct"
+        );
+        assert_eq!(client.conversations()[0].phase == Phase::Pending, retry);
+        let op = if retry {
+            Operation::Retry
+        } else {
+            match action.as_str() {
+                "activate" => Operation::Activate,
+                "withdraw" => Operation::Withdraw,
+                "open" | "vote" => Operation::Move,
+                _ => anyhow::bail!("Unknown operation"),
+            }
+        };
+        client.direct(&key, op).await?;
+        anyhow::bail!("Crash boundary did not fire")
+    })
 }

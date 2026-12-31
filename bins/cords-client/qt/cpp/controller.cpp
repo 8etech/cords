@@ -198,7 +198,7 @@ void Controller::apply(const cords::Snapshot &s) {
                 {"reactions", qs(post.reactions)}, {"liked", post.liked}, {"mine", post.mine}, {"body", qs(post.body)}, {"timestamp", QVariant::fromValue(post.timestamp)},{"files",files}});
         }
         threads.append(QVariantMap{{"id", qs(thread.id)}, {"peer", qs(thread.peer)}, {"server", qs(thread.server)},
-            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close}, {"canMove", thread.can_move},
+            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close}, {"pendingAction",qs(thread.pending_action)}, {"privateActivity",qs(thread.private_activity)}, {"canMove", thread.can_move},
             {"favorite",thread.favorite},{"mentions",thread.mentions},{"canCancel",thread.can_cancel},{"canActivate",thread.can_activate},
             {"votes",thread.votes},{"requiredVotes",thread.required_votes}, {"endpoints", strings(thread.endpoints)}, {"canLink",thread.can_link},{"amendment",qs(thread.amendment)}, {"moves",thread.moves}, {"files",thread.files}, {"actions", thread.actions},
             {"draft", qs(thread.draft)}, {"posts", posts}});

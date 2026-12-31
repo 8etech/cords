@@ -64,7 +64,9 @@ CordsDialog {
         Ready: "Encrypted · " + (thread?.endpoints?.length || 0) + " devices",
         Closed: "Closed · Read only",
         Blocked: "Blocked · History hidden and activity sharing paused",
-        Pending: "Unconfirmed · Retry the saved submission on this server. A timeout does not cancel it."
+        Pending: (thread?.pendingAction ? "Unconfirmed " + thread.pendingAction : "Unconfirmed submission")
+            + " · Refresh or retry on the same courier. " + (thread?.pendingAction === "activation"
+                ? "This decision cannot be cancelled." : "A timeout does not cancel it.")
     })[phase] || ""
     function label(account) {
         const person = desktop.state.people?.[account];
@@ -116,6 +118,11 @@ CordsDialog {
         sending = "";
         editing = false;
         composer.clear();
+    }
+    Shortcut {
+        sequence: StandardKey.Find
+        enabled: inbox.visible && inbox.loaded && findText.visible && !amend.visible && !confirm.visible && !deviceDialog.visible
+        onActivated: { findText.forceActiveFocus(Qt.ShortcutFocusReason); findText.selectAll(); }
     }
     onOpened: refresh.forceActiveFocus(Qt.TabFocusReason)
     onPhaseChanged: {
@@ -206,7 +213,9 @@ CordsDialog {
             objectName: "directSelector"
             Layout.fillWidth: true
             enabled: count > 0 && !inbox.desktop.busy && !inbox.editing
-            model: inbox.threads.map(row => (row.favorite ? "★ " : "") + inbox.label(row.peer) + (row.unread ? " · " + row.unread + " unread" : "") + " · " + row.phase)
+            model: inbox.threads.map(row => (row.favorite ? "★ " : "") + inbox.label(row.peer) + (row.unread ? " · " + row.unread + " unread" : "")
+                + (row.privateActivity === "mention" ? " · Mentioned you" : row.privateActivity === "attachment" ? " · New file" : "")
+                + " · " + row.phase)
             currentIndex: inbox.threads.findIndex(row => row.id === inbox.selection)
             displayText: currentIndex < 0 ? "Choose a conversation" : currentText
             Accessible.name: "Direct conversations"
@@ -223,7 +232,11 @@ CordsDialog {
             Layout.fillWidth: true
             text: inbox.target ? "Send a request without sharing a message. Only the recipient can accept."
                 : !inbox.thread ? "Choose a conversation or start one from a member’s profile."
-                : inbox.summary + (inbox.reachable ? "" : " · Reconnect to this courier for delivery.")
+                : inbox.summary + (inbox.reachable ? "" : inbox.thread.server === inbox.desktop.state.server
+                    ? " · Offline. Reconnect to check delivery." : " · Select " + inbox.courier + " to synchronize.")
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            Accessible.name: text
             Accessible.role: Accessible.StaticText
         }
         RowLayout {
@@ -315,10 +328,15 @@ CordsDialog {
                         required property var modelData
                         width: post.width
                         readonly property bool here: modelData.server === inbox.desktop.state.server
-                        readonly property string mime: modelData.media || ""
+                        // The native picker sends octet-stream. Hints only select a
+                        // viewer. Rust still verifies, bounds and inspects every byte.
+                        readonly property bool audio: /\.wav$/i.test(modelData.name) || modelData.media === "audio/wav"
+                        readonly property bool video: /\.(mp4|m4v|mov)$/i.test(modelData.name) || modelData.media === "video/mp4"
+                        readonly property bool image: /\.(png|jpg|jpeg|gif|webp|jxl|avif|bmp)$/i.test(modelData.name)
+                            || String(modelData.media || "").startsWith("image/")
                         Loader {
                             Layout.fillWidth: true
-                            active: fileRow.here && inbox.filesAllowed && /^(image|video|audio)\//.test(fileRow.mime)
+                            active: fileRow.here && inbox.filesAllowed && (fileRow.image || fileRow.video || fileRow.audio)
                             sourceComponent: MessagePreview {
                                 direct: true
                                 desktop: inbox.desktop
@@ -327,8 +345,8 @@ CordsDialog {
                                 objectId: fileRow.modelData.id
                                 fileName: fileRow.modelData.name
                                 byteCount: fileRow.modelData.size
-                                audioHint: fileRow.mime.startsWith("audio/")
-                                videoHint: fileRow.mime.startsWith("video/")
+                                audioHint: fileRow.audio
+                                videoHint: fileRow.video
                                 inView: inbox.visible && post.y + post.height > timeline.contentY && post.y < timeline.contentY + timeline.height
                                 onExpand: saveFile.click()
                             }
@@ -536,7 +554,10 @@ CordsDialog {
         readonly property bool pilot: !!inbox.desktop.state.devicePilot && inbox.online
         readonly property bool root: !!inbox.desktop.state.rootPresent
         readonly property bool include: root && inbox.loaded && !!inbox.thread?.canLink && inbox.reachable
-        readonly property var choices: root ? (include ? ["Authorize device", "Add to conversation", "Revoke linked device"] : ["Authorize device"]) : ["Prepare invitation"]
+        readonly property bool exporting: root && linkMode.currentIndex === 3
+        readonly property bool importing: !root && linkMode.currentIndex === 1
+        readonly property var choices: root ? (include ? ["Authorize device", "Add to conversation", "Revoke linked device"].concat(
+            inbox.thread?.moves ? ["Export enrollment evidence"] : []) : ["Authorize device"]) : ["Prepare invitation", "Prepare after a move"]
         property bool reviewing: false
         Connections {
             target: inbox
@@ -581,12 +602,19 @@ CordsDialog {
                 Layout.fillWidth: true
                 Accessible.name: "Device operation"
                 model: deviceDialog.choices
-                onCurrentIndexChanged: { deviceDialog.reviewing = false; deviceInput.clear(); }
+                onCurrentIndexChanged: {
+                    deviceDialog.reviewing = false;
+                    deviceInput.clear();
+                    if (deviceDialog.visible && deviceDialog.pilot && inbox.desktop.state.linkResult) inbox.submit("clearLink");
+                }
             }
             CordsLabel {
                 visible: deviceDialog.pilot
                 Layout.fillWidth: true
-                text: !deviceDialog.root ? "Use the conversation ID from your original device. Return the public package to that device."
+                wrapMode: Text.Wrap
+                text: deviceDialog.exporting ? "Share only with your verified device over a private path. This contains old encrypted records and reveals courier, device and file activity. It contains no history keys."
+                    : deviceDialog.importing ? "Paste enrollment evidence from your original device here. Return the resulting package privately to that device."
+                    : !deviceDialog.root ? "Use the conversation ID from your original device. Return the public package to that device."
                     : linkMode.currentIndex === 0 ? "Verify the full key on your own new device. Approval authorizes it for this account. Transfer the authorization privately."
                     : linkMode.currentIndex === 1 ? "Paste the package from your linked device on this server. It will receive future messages only."
                     : "Enter your linked device ID. This revokes its server access and removes it here. Other conversations need separate removal."
@@ -595,16 +623,18 @@ CordsDialog {
                 id: deviceInput
                 visible: deviceDialog.pilot
                 Layout.fillWidth: true
-                maximumLength: 49152
+                maximumLength: deviceDialog.importing ? 524288 : 49152
+                enabled: !deviceDialog.exporting
+                Accessible.name: placeholderText
                 readOnly: deviceDialog.reviewing
-                placeholderText: !deviceDialog.root ? "Conversation ID" : ["Verified public key", "Device package", "Linked device ID"][linkMode.currentIndex] || ""
+                placeholderText: deviceDialog.exporting ? "No input needed" : deviceDialog.importing ? "Enrollment evidence" : !deviceDialog.root ? "Conversation ID" : ["Verified public key", "Device package", "Linked device ID"][linkMode.currentIndex] || ""
             }
             CordsField {
                 visible: deviceDialog.pilot && !!text
                 Layout.fillWidth: true
                 readOnly: true
-                Accessible.name: "Public enrollment result"
-                maximumLength: 49152
+                Accessible.name: "Private transfer to your verified device"
+                maximumLength: 524288
                 text: inbox.desktop.state.linkResult || ""
             }
             CordsLabel {
@@ -616,11 +646,11 @@ CordsDialog {
             RowLayout {
                 CordsButton {
                     visible: deviceDialog.pilot
-                    enabled: !inbox.desktop.busy && !!deviceInput.text && linkMode.currentIndex >= 0
+                    enabled: !inbox.desktop.busy && (deviceDialog.exporting || !!deviceInput.text) && linkMode.currentIndex >= 0
                     text: deviceDialog.reviewing ? "Confirm" : "Review"
                     onClicked: {
                         if (!deviceDialog.reviewing) { deviceDialog.reviewing = true; return; }
-                        const operation = !deviceDialog.root ? "offer" : ["certify", "include", "exclude"][linkMode.currentIndex];
+                        const operation = deviceDialog.exporting ? "exportProof" : deviceDialog.importing ? "importProof" : !deviceDialog.root ? "offer" : ["certify", "include", "exclude"][linkMode.currentIndex];
                         inbox.desktop.directAction(inbox.selection, operation, deviceInput.text);
                         deviceDialog.reviewing = false;
                     }

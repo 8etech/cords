@@ -14,6 +14,8 @@ pub(super) enum Issued {
 pub struct Offer {
     server: String,
     thread: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ancestry: Option<String>,
     contact: Contact,
     package: String,
 }
@@ -26,6 +28,8 @@ impl std::fmt::Debug for Offer {
 pub(super) struct Waiting {
     pub(super) server: String,
     pub(super) snapshot: String,
+    #[serde(default)]
+    pub(super) history: Option<lineage::Evidence>,
     pub(super) package: String,
 }
 
@@ -108,6 +112,14 @@ impl Client {
     /// # Errors
     /// Requires a linked installation, exact conversation ID and matching courier.
     pub async fn offer_direct_device(&mut self, thread: &str) -> Result<Offer> {
+        self.prepare_offer(thread, None).await
+    }
+
+    pub(super) async fn prepare_offer(
+        &mut self,
+        thread: &str,
+        history: Option<lineage::Evidence>,
+    ) -> Result<Offer> {
         ensure!(
             !self.identity.holds_root()
                 && self.supports_direct()
@@ -120,6 +132,10 @@ impl Client {
         let server = self.durable.server_id.clone();
         let mut contact = self.self_contact()?;
         contact.user_card = None;
+        ensure!(
+            history.is_none() || !self.durable.direct.waiting.contains_key(thread),
+            "An offer already exists. Use its conversation ID to retrieve it."
+        );
         if !self.durable.direct.waiting.contains_key(thread) {
             ensure!(
                 self.durable.direct.waiting.len() < ROUTES,
@@ -132,6 +148,7 @@ impl Client {
                 Waiting {
                     server: server.clone(),
                     package,
+                    history,
                     snapshot: encode(provider.snapshot()?.as_slice()),
                 },
             );
@@ -145,6 +162,11 @@ impl Client {
             .context("Missing offer")?;
         ensure!(offer.server == server, "Select the requested courier");
         Ok(Offer {
+            ancestry: offer
+                .history
+                .as_ref()
+                .map(lineage::Evidence::digest)
+                .transpose()?,
             server,
             thread: thread.into(),
             contact,
@@ -158,7 +180,18 @@ impl Client {
                 && wire::devices(&t.frames)
                 && t.ready()
                 && self.identity.holds_root()
-                && t.frames.len() < wire::MESSAGES + wire::start(&t.frames),
+                && t.frames.len()
+                    < wire::start(&t.frames)
+                        + if self.feature(wire::LINEAGE) {
+                            wire::message_limit(&t.frames)
+                                + if matches!(op, Operation::RemoveDevice(_)) {
+                                    wire::REMOVALS
+                                } else {
+                                    0
+                                }
+                        } else {
+                            wire::LEGACY_MESSAGES
+                        },
             "Device changes unavailable"
         );
         let provider = t.provider(&self.crypto)?;
@@ -168,10 +201,12 @@ impl Client {
         let action = match op {
             Operation::AddDevice(offer) => {
                 ensure!(
-                    t.prior.is_empty(),
-                    "Fresh invitations need the original enrollment chain"
+                    offer.ancestry == t.ancestry()?
+                        && (t.prior.is_empty() || self.feature(wire::LINEAGE)),
+                    "Prepare this invitation with the current courier evidence first"
                 );
                 let Offer {
+                    ancestry,
                     server,
                     thread,
                     contact,
@@ -191,6 +226,7 @@ impl Client {
                 );
                 let added = provider.add(&group, &kp)?;
                 Action::Add {
+                    ancestry,
                     contact: Box::new(contact),
                     package,
                     commit: encode(added.commit),

@@ -273,18 +273,29 @@ async fn packaged_admin_fixture() -> Result<()> {
 
     socket.abort();
     let purpose = std::fs::read_to_string(root.join("stop"))?;
-    if purpose.trim() == "direct" {
+    if matches!(purpose.trim(), "direct" | "direct-media") {
         let files: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM attachment_reservations WHERE direct_frame IS NOT NULL",
         )
         .fetch_one(pool)
         .await?;
-        anyhow::ensure!(files == 2, "Expected two direct attachments");
+        anyhow::ensure!(
+            files
+                == if purpose.trim() == "direct-media" {
+                    4
+                } else {
+                    2
+                },
+            "Unexpected direct attachment count"
+        );
         let wire: String = sqlx::query_scalar("SELECT frames FROM direct_pairs")
             .fetch_one(pool)
             .await?;
         anyhow::ensure!(
             !wire.contains("Direct file test")
+                && !wire.contains("Private synthetic media")
+                && !wire.contains("mature-silence.wav")
+                && !wire.contains("synthetic-inline.mp4")
                 && !wire.contains("note.txt")
                 && !wire.contains("From linked device")
         );

@@ -1986,6 +1986,10 @@ impl Worker {
                 self.view.link_result = match action.as_str() {
                     "certify" => serde_json::to_string(&client.certify_device(&text).await?)?,
                     "offer" => serde_json::to_string(&client.offer_direct_device(&text).await?)?,
+                    "exportProof" => client.direct_evidence(&self.view.direct_focus)?,
+                    "importProof" => {
+                        serde_json::to_string(&client.offer_with_evidence(&text).await?)?
+                    }
                     _ => String::new(),
                 };
             }
@@ -3724,6 +3728,8 @@ impl Worker {
                     phase: format!("{:?}", thread.phase),
                     unread: u32::try_from(thread.unread).unwrap_or_default(),
                     pending_close: thread.pending_close,
+                    pending_action: thread.pending_action.into(),
+                    private_activity: thread.private_activity.into(),
                     mentions: thread.mentions,
                     favorite: thread.favorite,
                     can_move: thread.can_move,

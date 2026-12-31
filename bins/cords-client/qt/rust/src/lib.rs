@@ -178,6 +178,8 @@ pub mod ffi {
         phase: String,
         unread: u32,
         pending_close: bool,
+        pending_action: String,
+        private_activity: String,
         can_move: bool,
         can_cancel: bool,
         can_activate: bool,
@@ -1539,12 +1541,18 @@ impl Desktop {
     pub fn direct_action(&self, key: String, action: String, text: String) -> Result<()> {
         use cords_client_core::client::direct::Operation;
         anyhow::ensure!(
-            key.len() <= 128 && text.len() <= if action == "include" { 49152 } else { 4096 },
+            key.len() <= 128
+                && text.len()
+                    <= match action.as_str() {
+                        "include" => 49152,
+                        "importProof" => 524288,
+                        _ => 4096,
+                    },
             "Direct message exceeds size limit"
         );
         let op = match action.as_str() {
             "beginLink" => return self.submit(Command::BeginLink),
-            "certify" | "offer" | "clearLink" => {
+            "certify" | "offer" | "exportProof" | "importProof" | "clearLink" => {
                 return self.submit(Command::LinkData(action, text));
             }
             "include" => Operation::AddDevice(Box::new(

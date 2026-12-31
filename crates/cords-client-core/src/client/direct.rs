@@ -3,6 +3,21 @@ use super::*;
 use cords_protocol::direct as wire;
 pub mod devices;
 mod handoff;
+mod lineage;
+
+// Timing is restricted to the opt-in synthetic fault harness. No identifiers.
+macro_rules! measured {
+    ($stage:literal, $operation:expr) => {{
+        #[cfg(feature = "fault-injection")]
+        let start = std::time::Instant::now();
+        let value = $operation;
+        #[cfg(feature = "fault-injection")]
+        if std::env::var_os("CORDS_DIRECT_TIMING").is_some() {
+            eprintln!("direct_us {} {}", $stage, start.elapsed().as_micros());
+        }
+        value
+    }};
+}
 use cords_protocol::direct::{
     Action, Endpoint, FEATURE, Frame, ROUTES, Record, Scope, TEXT, Transcript, predecessor,
 };
@@ -37,6 +52,8 @@ pub(super) struct Thread {
     #[serde(default)]
     prior: Vec<Record>,
     #[serde(default)]
+    anchors: BTreeMap<String, [Contact; 2]>,
+    #[serde(default)]
     withdrawals: BTreeMap<String, (Record, Record)>,
     #[serde(default)]
     provider: Option<String>,
@@ -58,6 +75,7 @@ impl Thread {
         Self {
             scope,
             prior: Vec::new(),
+            anchors: BTreeMap::new(),
             withdrawals: BTreeMap::new(),
             provider: None,
             original: None,
@@ -195,6 +213,9 @@ pub struct Conversation<'a> {
     pub draft: &'a str,
     pub amendment: Option<&'a Interaction>,
     pub pending_close: bool,
+    /// Highest priority unread activity. Only for the unlocked private inbox.
+    pub private_activity: &'static str,
+    pub pending_action: &'static str,
     pub favorite: bool,
     pub mentions: bool,
     pub can_move: bool,
@@ -449,6 +470,17 @@ impl Client {
                         }
                     }
                 };
+                let viewer=&self.identity.authorization.value.account_id;
+                let mut unread=0;
+                let mut mention=false;
+                let mut file=false;
+                if !blocked {
+                    for m in t.messages.iter().skip(t.read).filter(|m|m.sender_account_id!=*viewer && visible_post(m)) {
+                        unread+=1;
+                        file|=!m.attachments.is_empty();
+                        mention|=matches!(m.action(), Some(Interaction::Post{mention:Some(id),..}) if id==*viewer);
+                    }
+                }
                 Some(Conversation {
                     id: &t.scope.id,
                     server: &t.scope.server,
@@ -513,18 +545,17 @@ impl Client {
                         && self.durable.server_id != t.scope.server
                         && self.supports_direct(),
                     pending_close: t.terminated && t.pending.is_some(),
-                    unread: if blocked {
-                        0
-                    } else {
-                        t.messages
-                            .iter()
-                            .skip(t.read)
-                            .filter(|m| {
-                                m.sender_account_id != self.identity.authorization.value.account_id
-                                    && visible_post(m)
-                            })
-                            .count()
+                    pending_action: match t.pending.as_ref().map(|(r, _)| &r.value.action) {
+                        Some(Action::Handoff { .. }) => "proposal",
+                        Some(Action::Vote(_)) => "vote",
+                        Some(Action::Activate) => "activation",
+                        Some(Action::Withdraw) => "withdrawal",
+                        Some(Action::Add { .. } | Action::Remove { .. }) => "membership",
+                        _ => "",
                     },
+                    unread,
+                    private_activity: if t.closed() || self.durable.direct.incomplete.contains(&t.scope.server) {""}
+                        else if mention {"mention"} else if file {"attachment"} else if unread>0 {"message"} else {""},
                 })
             })
             .collect()
@@ -563,7 +594,7 @@ impl Client {
             _ => None,
         };
         self.durable.direct.threads.insert(key, t);
-        if let Err(e) = self.persist(&[], &[]).await {
+        if let Err(e) = measured!("vault", self.persist(&[], &[]).await) {
             self.reload().await?;
             return Err(e);
         }
@@ -589,15 +620,17 @@ impl Client {
             action,
         })?;
         ensure!(
-            matches!(record.value.action, Action::Close)
-                || serde_json::to_vec(&t.frames)?.len() + serde_json::to_vec(&record)?.len() + 1
-                    <= wire::SEGMENT_BYTES,
+            canonical(&record)?.len() <= 40000
+                && serde_json::to_vec(&t.frames)?.len() + serde_json::to_vec(&record)?.len() + 1
+                    <= wire::byte_limit(&record.value.action),
             "Courier segment full. Move the conversation before sending."
         );
         t.pending = Some((record, body));
         // Save the private KeyPackage, sender ratchet or group and exact wire bytes
         // together before attempting any network effect.
+        crash_boundary("before", "direct");
         self.save_direct(t.clone()).await?;
+        crash_boundary("sealed", "direct");
         Box::pin(self.retry_direct(t)).await
     }
     async fn retry_direct(&mut self, t: Thread) -> Result<()> {
@@ -610,7 +643,24 @@ impl Client {
             ack == hash(canonical(record)?),
             "Direct courier acknowledgement did not match"
         );
-        Box::pin(self.pull_direct(t.scope)).await
+        crash_boundary("ack", "direct");
+        let key = t.scope.id.clone();
+        Box::pin(self.pull_direct(t.scope)).await?;
+        ensure!(
+            self.durable.direct.threads.get(&key).is_some_and(|active| {
+                active
+                    .frames
+                    .iter()
+                    .any(|r| r.signature == record.signature)
+                    || active
+                        .withdrawals
+                        .values()
+                        .any(|(_, w)| w.signature == record.signature)
+            }),
+            "Courier receipt missing. Refresh before retrying."
+        );
+        crash_boundary("installed", "direct");
+        Ok(())
     }
     /// # Errors
     /// Requires one current certified device per account and a negotiated courier.
@@ -765,7 +815,7 @@ impl Client {
             let total = *end.get_or_insert(page.total);
             ensure!(
                 page.after == offset
-                    && page.total <= wire::MESSAGES + 10
+                    && page.total <= wire::MAX_RECORDS
                     && page.total >= total
                     && offset <= total
                     && page.segment.scope == *scope
@@ -841,6 +891,13 @@ impl Client {
                     .context("No linked invitation")?;
                 ensure!(waiting.server == scope.server, "Wrong invitation courier");
                 thread.provider = Some(waiting.snapshot.clone());
+                if let Some(history) = &waiting.history {
+                    ensure!(
+                        self.feature(wire::LINEAGE),
+                        "Courier lacks enrollment continuity"
+                    );
+                    history.restore(&mut thread)?;
+                }
             }
             thread
         };
@@ -860,7 +917,7 @@ impl Client {
                 self.observe_contact(c)?;
             }
         }
-        transcript.verify()?;
+        measured!("transcript", transcript.verify_extension(&t.frames))?;
         ensure!(
             !wire::devices(&transcript.frames) || self.feature(wire::DEVICES),
             "Courier lacks linked delivery"
@@ -883,11 +940,6 @@ impl Client {
             "Missing mutual courier authorization"
         );
         let n = t.frames.len();
-        ensure!(
-            transcript.frames.len() >= n
-                && canonical(&transcript.frames[..n].to_vec())? == canonical(&t.frames)?,
-            "Direct history conflict"
-        );
         if transcript.frames.len() == n {
             if t.original.is_none() && t.prior.is_empty() {
                 t.original = Some(Box::new(transcript.contacts));
@@ -912,6 +964,11 @@ impl Client {
                 "Direct device authorization changed"
             );
         }
+        t.anchors
+            .insert(scope.server.clone(), transcript.contacts.clone());
+        if joining && !t.prior.is_empty() {
+            t.verify_successor(&transcript.frames)?;
+        }
         let mut verified = false;
         let mut roster = t.roster()?;
         let mut pre_join = joining;
@@ -927,6 +984,9 @@ impl Client {
                 t.pending = None;
             }
             if wire::change(&v.action) {
+                if let Action::Add { ancestry, .. } = &v.action {
+                    ensure!(*ancestry == t.ancestry()?, "Enrollment history mismatch");
+                }
                 roster = devices::advance(roster, &v.action)?;
                 if pre_join {
                     if let Action::Add {
@@ -995,7 +1055,7 @@ impl Client {
                 );
                 if matches!(v.action, Action::Welcome(_)) {
                     candidate.merge_pending(&group)?;
-                    check_roster(&t, &candidate)?;
+                    measured!("roster", check_roster(&t, &candidate))?;
                 }
                 if let Some(message) = body {
                     if t.amendment.is_some() && message.action() == t.amendment {
@@ -1014,12 +1074,12 @@ impl Client {
                     | Action::RequestDevices
                     | Action::RequestContinuity => {}
                     Action::Handoff { .. } | Action::Vote(_) => {
-                        check_roster(&t, &candidate)?;
+                        measured!("roster", check_roster(&t, &candidate))?;
                         t.verify_vote(&candidate, &transcript.frames[0], r)?;
                     }
                     Action::Activate | Action::Withdraw => {}
                     Action::Cutover(data) => {
-                        check_roster(&t, &candidate)?;
+                        measured!("roster", check_roster(&t, &candidate))?;
                         let wire = decode(data)?;
                         ensure!(
                             ConversationCrypto::application_epoch(&group, &wire)? == 1,
@@ -1050,11 +1110,11 @@ impl Client {
                         let welcome = decode(w)?;
                         ConversationCrypto::single_welcome(&welcome)?;
                         candidate.join(&group, &welcome)?;
-                        check_roster(&t, &candidate)?;
+                        measured!("roster", check_roster(&t, &candidate))?;
                     }
                     Action::Message(e) => {
                         if !verified {
-                            check_roster(&t, &candidate)?;
+                            measured!("roster", check_roster(&t, &candidate))?;
                             verified = true;
                         }
                         let ciphertext = decode(&e.ciphertext)?;
@@ -1066,7 +1126,7 @@ impl Client {
                         let Processed::Application {
                             device_id,
                             plaintext,
-                        } = candidate.process(&group, &ciphertext)?
+                        } = measured!("decrypt", candidate.process(&group, &ciphertext))?
                         else {
                             bail!("Unexpected direct membership change")
                         };
@@ -1380,11 +1440,13 @@ impl Client {
                     _ => bail!("Missing direct content"),
                 };
                 ensure!(
-                    t.frames
-                        .iter()
-                        .filter(|r| matches!(r.value.action, Action::Message(_)))
-                        .count()
-                        < cords_protocol::direct::MESSAGES
+                    t.frames.len()
+                        < wire::start(&t.frames)
+                            + if self.feature(wire::LINEAGE) {
+                                wire::message_limit(&t.frames)
+                            } else {
+                                wire::LEGACY_MESSAGES
+                            }
                         && (!body.trim().is_empty() || !attachments.is_empty())
                         && body.len() <= TEXT,
                     "Direct message limit reached or invalid text"
@@ -1409,9 +1471,11 @@ impl Client {
                     .member_id
                     .clone();
                 let candidate = t.provider(&self.crypto)?;
-                check_roster(&t, &candidate)?;
-                let ciphertext =
-                    encode(candidate.encrypt(&group, &Zeroizing::new(serde_json::to_vec(&m)?))?);
+                measured!("roster", check_roster(&t, &candidate))?;
+                let ciphertext = encode(measured!(
+                    "encrypt",
+                    candidate.encrypt(&group, &Zeroizing::new(serde_json::to_vec(&m)?))
+                )?);
                 t.save_provider(candidate, &mut self.crypto)?;
                 let upload = EventUpload {
                     protocol_version: 1,

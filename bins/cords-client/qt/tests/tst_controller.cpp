@@ -1304,6 +1304,8 @@ private slots:
         auto *find = shell->findChild<QQuickItem *>("findDirect");
         auto *history = shell->findChild<QQuickItem *>("directHistory");
         QVERIFY(find && history && find->isVisible());
+        QTest::keyClick(&window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(find->hasActiveFocus());
         find->setProperty("text", "CONFIRM");
         QTRY_COMPARE(history->property("count").toInt(), 1);
         find->setProperty("text", "unmatched");
@@ -1397,6 +1399,40 @@ private slots:
             QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT)+"/direct-before-check.png"));
             QTRY_VERIFY_WITH_TIMEOUT(embedded(content),12000);
             QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT)+"/direct-linked-files.png"));
+            if (qEnvironmentVariableIsSet("CORDS_DIRECT_TEST_MOVIE")) {
+                owner.stageAttachments(id, {
+                    QUrl::fromLocalFile(qEnvironmentVariable("CORDS_DIRECT_TEST_MOVIE")),
+                    QUrl::fromLocalFile(qEnvironmentVariable("CORDS_DIRECT_TEST_WAVE"))});
+                QTRY_VERIFY_WITH_TIMEOUT(!owner.busy() && owner.state()["directDrafts"].toList().size()==2,15000);
+                composer->setProperty("text","Private synthetic media");
+                composer->forceActiveFocus();
+                QTest::keyClick(&window,Qt::Key_Return);
+                QTRY_VERIFY_WITH_TIMEOUT(first(linked)["posts"].toList().size()==3,30000);
+                QCOMPARE(first(linked)["posts"].toList().last().toMap()["files"].toList().size(),2);
+                QVERIFY(QMetaObject::invokeMethod(history,"positionViewAtEnd"));
+                QPointer<InlineMedia> movie, wave;
+                const std::function<void(QQuickItem*)> collect = [&](QQuickItem *parent) {
+                    if (auto *surface=qobject_cast<InlineMedia*>(parent); surface && surface->loaded()) {
+                        if (surface->audioOnly()) wave=surface;
+                        else if (surface->movie()) movie=surface;
+                    }
+                    for (auto *child:parent->childItems()) collect(child);
+                };
+                QTRY_VERIFY_WITH_TIMEOUT((collect(content), movie && wave),20000);
+                QVERIFY(!movie->playing() && movie->muted() && !wave->playing() && wave->muted());
+                auto *play = movie->findChild<QObject *>("inlinePlay");
+                QVERIFY(play && QMetaObject::invokeMethod(play,"click"));
+                QTRY_VERIFY_WITH_TIMEOUT(movie && movie->hasFrame() && movie->playing(),10000);
+                auto *pause=movie->parentItem()->findChild<QObject *>("inlinePlayback");
+                QVERIFY(pause && QMetaObject::invokeMethod(pause,"click"));
+                QTRY_VERIFY(movie && !movie->playing());
+                auto *listen=wave->parentItem()->findChild<QObject *>("inlinePlayback");
+                QVERIFY(listen && QMetaObject::invokeMethod(listen,"click"));
+                QTRY_VERIFY_WITH_TIMEOUT(wave && wave->playing() && wave->duration()>0 && wave->muted(),10000);
+                QVERIFY(window.grabWindow().save(QStringLiteral(CORDS_TEST_OUTPUT)+"/direct-playback.png"));
+                QVERIFY(QMetaObject::invokeMethod(listen,"click"));
+                QTRY_VERIFY(wave && !wave->playing());
+            }
             peer.directAction(id,"exclude",linked.state()["device"].toString());
             QTRY_VERIFY_WITH_TIMEOUT(!peer.busy() && first(peer)["endpoints"].toStringList().size()==2,30000);
             linked.lockAccount();

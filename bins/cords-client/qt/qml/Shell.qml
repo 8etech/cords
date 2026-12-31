@@ -74,7 +74,7 @@ Item {
     }
     Shortcut {
         sequence: "Ctrl+F"
-        enabled: !!shell.route && !shell.settingsOpen && !finder.opened
+        enabled: !!shell.route && !shell.settingsOpen && !finder.opened && !inbox.visible
         onActivated: {
             messageSearch.forceActiveFocus();
             messageSearch.selectAll();
@@ -153,7 +153,7 @@ Item {
     }
     Shortcut {
         sequence: "Ctrl+Shift+F"
-        enabled: !!shell.route && !shell.settingsOpen && !finder.opened
+        enabled: !!shell.route && !shell.settingsOpen && !finder.opened && !inbox.visible
         onActivated: finder.begin(false, messageSearch.text)
     }
     Shortcut {

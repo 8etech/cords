@@ -638,6 +638,8 @@ struct DirectProbe {
     requests: std::sync::atomic::AtomicUsize,
     layout: std::sync::atomic::AtomicUsize,
     drop_ack: std::sync::atomic::AtomicBool,
+    receipt_only: std::sync::atomic::AtomicBool,
+    offline: std::sync::atomic::AtomicBool,
 }
 
 async fn traced_fixture(
@@ -706,7 +708,26 @@ async fn traced_fixture(
                     }
                     let submit = req.method() == axum::http::Method::POST
                         && req.uri().path() == "/api/v1/direct";
+                    if submit && probe.receipt_only.swap(false, SeqCst) {
+                        // A receipt alone must never release the staged frame.
+                        let bytes = axum::body::to_bytes(req.into_body(), 80000).await.unwrap();
+                        let record: cords_protocol::direct::Record =
+                            serde_json::from_slice(&bytes).unwrap();
+                        return axum::Json(hash(canonical(&record).unwrap())).into_response();
+                    }
+                    if probe.offline.load(SeqCst) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let direct = req.uri().path().starts_with("/api/v1/direct");
+                    let start = std::time::Instant::now();
                     let response = next.run(req).await;
+                    if direct && std::env::var_os("CORDS_DIRECT_TIMING").is_some() {
+                        eprintln!(
+                            "direct_us {} {}",
+                            if submit { "server_post" } else { "server_read" },
+                            start.elapsed().as_micros()
+                        );
+                    }
                     if submit
                         && response.status().is_success()
                         && probe.drop_ack.swap(false, SeqCst)
@@ -2082,7 +2103,11 @@ async fn readable_channels_initialize_without_user_join_and_hide_access_loss() -
         .await?;
     let server = member.status().server_id;
     assert!(member.cached_channel_name(&server, &secret).is_some());
-    assert!(member.cached_channel_name("other-server", &secret).is_none());
+    assert!(
+        member
+            .cached_channel_name("other-server", &secret)
+            .is_none()
+    );
     assert!(
         member
             .cached_channels()

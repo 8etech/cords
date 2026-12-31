@@ -25,3 +25,4 @@ ADRs record changes or selections that affect Cords trust boundaries, cryptograp
 - [0025. Direct synchronization and consent](0025-direct-synchronization.md)
 - [0026. Linked devices in the development courier](0026-direct-device-delivery.md)
 - [0027. Unanimous courier handoff in development](0027-unanimous-courier-handoff.md)
+- [0028. Enrollment evidence after a courier move](0028-direct-enrollment-evidence.md)

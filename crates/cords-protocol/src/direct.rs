@@ -6,6 +6,7 @@ use crate::messaging::{
 use serde::{Deserialize, Serialize};
 pub const FEATURE: &str = "dm-pair-pilot-v1";
 pub const ACTIONS: &str = "dm-pair-actions-v1";
+pub const LINEAGE: &str = "dm-lineage-v1";
 pub const HISTORY: &str = "dm-pages-v1";
 pub const PAGE: usize = 16;
 /// Byte budget leaves space for a terminal record and database framing.
@@ -16,7 +17,30 @@ pub const FILES: &str = "dm-pair-files-v1";
 pub const DEVICES: &str = "dm-pair-devices-v1";
 pub const HEADS: &str = "dm-pair-heads-v1";
 pub const ROUTES: usize = 16;
-pub const MESSAGES: usize = 64;
+pub const LEGACY_MESSAGES: usize = 64;
+pub const MESSAGES: usize = 256;
+// Even at capacity all six additional installations may need exclusion.
+pub const REMOVALS: usize = 6;
+pub const MAX_RECORDS: usize = MESSAGES + REMOVALS + 10;
+#[must_use]
+pub fn message_limit(frames: &[Record]) -> usize {
+    if matches!(
+        frames.first().map(|r| &r.value.action),
+        Some(Action::RequestContinuity | Action::Handoff { .. })
+    ) {
+        MESSAGES
+    } else {
+        LEGACY_MESSAGES
+    }
+}
+#[must_use]
+pub fn byte_limit(action: &Action) -> usize {
+    match action {
+        Action::Close => SEGMENT_BYTES + 8192,
+        Action::Remove { .. } => SEGMENT_BYTES,
+        _ => SEGMENT_BYTES - REMOVALS * 49152,
+    }
+}
 pub const TEXT: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -92,6 +116,8 @@ pub enum Action {
         package: String,
         commit: String,
         welcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ancestry: Option<String>,
     },
     Remove {
         revocation: Box<Signed<crate::messaging::DeviceRevocation>>,
@@ -275,18 +301,42 @@ pub fn predecessor(
         .rposition(|r| change(&r.value.action))
         .map_or(start, |i| i + 1);
     if change(action) {
-        if handoff(frames) && matches!(action, Action::Add { .. }) {
+        if let Action::Add {
+            ancestry, contact, ..
+        } = action
+            && (ancestry.is_some() != handoff(frames)
+                || ancestry
+                    .as_ref()
+                    .is_some_and(|h| decode(h).map_or(true, |d| d.len() != 32))
+                || frames.iter().any(|r| match &r.value.action {
+                    Action::Handoff { links, .. } => links.iter().any(|c| {
+                        c.authorization.value.device_id == contact.authorization.value.device_id
+                    }),
+                    Action::Remove { revocation, .. } => {
+                        revocation.value.revoked_device_id == contact.authorization.value.device_id
+                    }
+                    _ => false,
+                }))
+        {
             return Err(InvalidObject);
         }
         if !devices(frames)
             || sender != anchor.device
-            || !(start..MESSAGES + start).contains(&frames.len())
+            || !(start
+                ..message_limit(frames)
+                    + start
+                    + if matches!(action, Action::Remove { .. }) {
+                        REMOVALS
+                    } else {
+                        0
+                    })
+                .contains(&frames.len())
         {
             return Err(InvalidObject);
         }
         let extra = linked(frames);
         match action {
-            Action::Add{contact,package,commit,welcome} if bounded(package)&&bounded(commit)&&bounded(welcome)
+            Action::Add{contact,package,commit,welcome,..} if bounded(package)&&bounded(commit)&&bounded(welcome)
                 && contact.user_card.is_none() && contact.authorization.value.account_id==anchor.account
                 && scope.peer(&contact.authorization.value.device_id).is_none()
                 && !frames.iter().any(|r|matches!(&r.value.action,Action::Add{contact:c,..} if c.authorization.value.device_id==contact.authorization.value.device_id))
@@ -304,7 +354,7 @@ pub fn predecessor(
         Action::Accept(data) if !moving && !first && frames.len()==1 && bounded(data) => frames.last(),
         Action::Welcome(data) if !moving && first && frames.len()==2 && bounded(data) => frames.last(),
         Action::Close => frames.first(),
-        Action::Message(e) if (start..MESSAGES+start).contains(&frames.len()) && e.protocol_version==1 &&
+        Action::Message(e) if (start..message_limit(frames)+start).contains(&frames.len()) && e.protocol_version==1 &&
             e.route_kind=="dm" && e.route_id==scope.id && e.sender_device_id==sender &&
             e.content_encoding=="mls.application" && e.public_message.is_none() && (e.attachment_references.is_empty() || ((devices(frames)||moving) && e.attachment_references.len()<=8 &&
               e.attachment_references.iter().enumerate().all(|(i,file)|file.server_id==scope.server && !file.object_id.is_nil() && !e.attachment_references[..i].iter().any(|old|old.object_id==file.object_id)))) &&
@@ -330,15 +380,27 @@ impl Transcript {
     /// # Errors
     /// Verify structure and device signatures. Callers must check current authority.
     pub fn verify(&self) -> Result<(), InvalidObject> {
+        self.verify_extension(&[])
+    }
+
+    /// Verify a suffix against an authenticated, locally retained prefix.
+    /// # Errors
+    /// Rejects changed bytes, unpinned contacts and malformed or unsigned extensions.
+    /// Never pass an untrusted transport response as the accepted prefix.
+    pub fn verify_extension(&self, accepted: &[Record]) -> Result<(), InvalidObject> {
         let s = &self.scope;
         if self.frames.is_empty()
-            || self.frames.len() > MESSAGES + 10
+            || self.frames.len() > MAX_RECORDS
+            || accepted.len() > self.frames.len()
+            || accepted.first().is_some_and(|r| &r.value.scope != s)
+            || (!accepted.is_empty()
+                && canonical(&self.frames[..accepted.len()].to_vec())? != canonical(&accepted)?)
             || Endpoint::from_contact(&self.contacts[0])? != s.first
             || Endpoint::from_contact(&self.contacts[1])? != s.second
         {
             return Err(InvalidObject);
         }
-        for (i, r) in self.frames.iter().enumerate() {
+        for (i, r) in self.frames.iter().enumerate().skip(accepted.len()) {
             let v = &r.value;
             if &v.scope != s
                 || predecessor(s, &self.frames[..i], &v.sender, &v.action)? != v.previous
@@ -395,6 +457,28 @@ mod tests {
         assert!(!valid(2, &forged));
         Ok(())
     }
+    #[test]
+    fn independent_lineage_framing() -> Result<(), Box<dyn std::error::Error>> {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-vectors/direct-lineage-v1.json"))?;
+        let mut r: Record = serde_json::from_value(v["frame"].clone())?;
+        let pk = v["public"].as_str().ok_or(InvalidObject)?;
+        r.verify(pk)?;
+        assert_eq!(
+            hex::encode(crate::messaging::signing_bytes(&r.value)?),
+            v["hex"]
+        );
+        let original: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-vectors/direct-devices-v1.json"))?;
+        let prefix: Record = serde_json::from_value(original["frame"].clone())?;
+        let Action::Add { ancestry, .. } = &mut r.value.action else {
+            return Err(InvalidObject.into());
+        };
+        assert_eq!(ancestry.take(), Some(hash(canonical(&vec![prefix])?)));
+        assert!(r.verify(pk).is_err());
+        Ok(())
+    }
+
     #[test]
     fn independent_device_request_vector() -> Result<(), Box<dyn std::error::Error>> {
         let j: serde_json::Value =
