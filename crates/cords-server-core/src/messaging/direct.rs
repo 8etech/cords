@@ -30,17 +30,21 @@ pub(super) async fn require_direct_policy(
     tx: &mut Tx<'_>,
     actor: &Membership,
 ) -> Result<()> {
-    // The policy loader takes FOR UPDATE. Two concurrent deliveries cannot
-    // safely upgrade shared locks on the singleton. Take its final lock once,
-    // after session authorization and before pair and attachment locks.
-    if !sqlx::query_scalar::<_, bool>("SELECT active FROM role_policy WHERE singleton FOR UPDATE")
-        .fetch_one(&mut **tx)
-        .await?
-    {
+    // Hold a shared policy snapshot to commit. Never upgrade it on a
+    // participant recheck. Pair, object and quota writes have separate locks.
+    let decision = crate::authorization::runtime::courier(
+        tx,
+        &actor.device_id,
+        &s.0.identity.server_id(),
+        &encode(s.0.identity.signing_key.verifying_key().to_bytes()),
+        now()?,
+    )
+    .await?;
+    if decision.subject.account_id != actor.account_id {
         return Err(denied());
     }
-    s.require_current_policy(tx, actor, Permission::ViewServer, None)
-        .await
+    decision.require(Permission::ViewServer)?;
+    Ok(())
 }
 
 async fn contact(s: &Service, tx: &mut Tx<'_>, end: &Endpoint, multi: bool) -> Result<Contact> {
@@ -66,8 +70,7 @@ async fn contact(s: &Service, tx: &mut Tx<'_>, end: &Endpoint, multi: bool) -> R
     {
         return Err(denied());
     }
-    s.require_current_policy(tx, &member.value, Permission::ViewServer, None)
-        .await?;
+    require_direct_policy(s, tx, &member.value).await?;
     Ok(c)
 }
 async fn pair(
@@ -146,6 +149,27 @@ pub(super) async fn read(
         frames,
     }))
 }
+pub(super) async fn page(
+    state: State<Service>,
+    headers: HeaderMap,
+    Path((id, after)): Path<(String, usize)>,
+) -> Result<Json<wire::HistoryPage>> {
+    let Json(mut segment) = read(state, headers, Path(id)).await?;
+    let total = segment.frames.len();
+    if after > total {
+        return Err(conflict());
+    }
+    let prefix = hash(canonical(&segment.frames[..after].to_vec())?);
+    segment.frames.truncate(after + wire::PAGE);
+    segment.frames.drain(..after);
+    Ok(Json(wire::HistoryPage {
+        after,
+        total,
+        prefix,
+        segment,
+    }))
+}
+
 pub(super) async fn append(
     State(s): State<Service>,
     headers: HeaderMap,
@@ -185,7 +209,12 @@ pub(super) async fn append(
     } else {
         if !matches!(
             v.action,
-            Action::Request | Action::RequestActions | Action::RequestDevices | Action::Cutover(_)
+            Action::Request
+                | Action::RequestActions
+                | Action::RequestDevices
+                | Action::RequestContinuity
+                | Action::Cutover(_)
+                | Action::Handoff { .. }
         ) {
             return Err(denied());
         }
@@ -228,19 +257,42 @@ pub(super) async fn append(
     )
     .await?;
     let extra = wire::linked(&frames);
-    let epoch = 1 + u64::try_from(
-        frames
-            .iter()
-            .filter(|r| wire::change(&r.value.action))
-            .count(),
-    )
-    .map_err(|_| bad())?;
+    let initial_epoch = match frames.first().map_or(&v.action, |r| &r.value.action) {
+        Action::Handoff { epoch, .. } => *epoch,
+        _ => 1,
+    };
+    let epoch = initial_epoch
+        + u64::try_from(
+            frames
+                .iter()
+                .filter(|r| wire::change(&r.value.action))
+                .count(),
+        )
+        .map_err(|_| bad())?;
     let signer = extra
         .get(actor.device_id.as_str())
         .copied()
         .unwrap_or(&contacts[usize::from(scope.second.device == actor.device_id)]);
     record.verify(&signer.authorization.value.device_public_key)?;
     match &v.action {
+        Action::Handoff { links, proof, .. } => {
+            if links.len() > 6
+                || ConversationCrypto::application_epoch(&scope.group(), &decode(proof)?)? != epoch
+            {
+                return Err(denied());
+            }
+            for c in links {
+                let current = contact(&s, &mut tx, &Endpoint::from_contact(c)?, true).await?;
+                if canonical(&current)? != canonical(c)? {
+                    return Err(denied());
+                }
+            }
+        }
+        Action::Vote(data) => {
+            if ConversationCrypto::application_epoch(&scope.group(), &decode(data)?)? != epoch {
+                return Err(denied());
+            }
+        }
         Action::Cutover(data) => {
             if ConversationCrypto::application_epoch(&scope.group(), &decode(data)?)? != 1 {
                 return Err(denied());
@@ -289,7 +341,10 @@ pub(super) async fn append(
         }
         _ => {}
     }
-    if matches!(v.action, Action::Message(_) | Action::Add { .. }) {
+    if matches!(
+        v.action,
+        Action::Message(_) | Action::Add { .. } | Action::Vote(_) | Action::Activate
+    ) {
         for c in extra.values() {
             contact(&s, &mut tx, &Endpoint::from_contact(c)?, true).await?;
         }
@@ -325,10 +380,16 @@ pub(super) async fn append(
     let a = accounts[0].clone();
     let b = accounts[1].clone();
     frames.push(record);
+    let serialized = json(&frames)?;
+    if serialized.len() > wire::SEGMENT_BYTES
+        && !matches!(frames.last().map(|r| &r.value.action), Some(Action::Close))
+    {
+        return Err(conflict());
+    }
     recipients.extend(wire::linked(&frames).keys().map(|d| d.to_string()));
     // Never overwrite an unrelated conversation on an id collision.
     let result=sqlx::query("INSERT INTO direct_pairs(id,a,b,scope,frames) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET frames=EXCLUDED.frames WHERE direct_pairs.scope=EXCLUDED.scope")
-        .bind(id).bind(a).bind(b).bind(encoded).bind(json(&frames)?).execute(&mut *tx).await?;
+        .bind(id).bind(a).bind(b).bind(encoded).bind(serialized).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         return Err(conflict());
     }
@@ -367,7 +428,8 @@ pub(super) async fn file_access(
         Some(Action::Cutover(_))
     );
     if (!moving && !wire::devices(&frames))
-        || frames.len() < (if moving { 2 } else { 3 })
+        || !wire::activated(&frames)
+        || frames.len() < wire::start(&frames)
         || frames
             .last()
             .is_some_and(|r| matches!(r.value.action, Action::Close))

@@ -1,10 +1,31 @@
 //! Disposable, independent account vaults. No service restarts or production credentials.
 use super::*;
 
-#[tokio::test]
+// Mirror the native account thread for the combined in-process debug
+// fixtures. A single task drives several clients plus TLS and MLS providers.
+fn desktop_stack<F, Fut>(scenario: F) -> Result<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let worker = std::thread::Builder::new()
+        .name("direct-fixture".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(scenario()))
+        })?;
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[test]
 #[ignore = "requires isolated PostgreSQL and authenticated TLS"]
-async fn direct_pair_tls() -> Result<()> {
-    Box::pin(run_pair_tls()).await
+fn direct_pair_tls() -> Result<()> {
+    desktop_stack(run_pair_tls)
 }
 
 async fn run_pair_tls() -> Result<()> {
@@ -64,6 +85,7 @@ async fn run_pair_tls() -> Result<()> {
     owner.direct(&key, Operation::Establish).await?;
     peer.shutdown().await;
     let secret = "private synthetic delivery after disconnect";
+    owner.direct(&key, Operation::Favorite).await?;
     owner.direct(&key, Operation::Draft(secret.into())).await?;
     let pool = service.0.store.pool();
     // Fail after local ratchet persistence, before courier acknowledgement.
@@ -83,6 +105,7 @@ async fn run_pair_tls() -> Result<()> {
         .await?;
     let mut owner = owner_registry.unlock(&sender, password).await?;
     assert_eq!(owner.conversations()[0].draft, secret);
+    assert!(owner.conversations()[0].favorite);
     owner.direct(&key, Operation::Retry).await?;
     assert!(owner.conversations()[0].draft.is_empty());
     assert_eq!(owner.conversations()[0].messages.len(), 1);
@@ -225,8 +248,17 @@ async fn run_pair_tls() -> Result<()> {
     // A replacement cannot force a move by returning a competing route.
     assert!(peer.refresh_direct().await.is_err());
     assert_eq!(peer.conversations()[0].server, home);
+    assert!(owner.direct(&key, Operation::Activate).await.is_err());
     peer.direct(&key, Operation::Move).await?;
     owner.refresh_direct().await?;
+    assert!(owner.conversations()[0].can_activate);
+    second_probe.drop_ack.store(true, SeqCst);
+    assert!(owner.direct(&key, Operation::Activate).await.is_err());
+    owner.shutdown().await;
+    let mut owner = owner_registry.unlock(&sender, password).await?;
+    assert!(owner.direct(&key, Operation::Withdraw).await.is_err());
+    owner.direct(&key, Operation::Retry).await?;
+    peer.refresh_direct().await?;
     assert_eq!(owner.conversations()[0].draft, "saved");
     assert_eq!(owner.conversations()[0].phase, Phase::Ready);
     assert_eq!(peer.conversations()[0].phase, Phase::Ready);
@@ -243,7 +275,7 @@ async fn run_pair_tls() -> Result<()> {
     assert!(!records.contains(secret) && !records.contains(&home));
     assert_eq!(
         serde_json::from_str::<Vec<cords_protocol::direct::Record>>(&records)?.len(),
-        3
+        4
     );
     owner.select_server(&home).await?;
     owner.refresh_direct().await?;
@@ -273,12 +305,15 @@ async fn run_pair_tls() -> Result<()> {
     peer.authenticate().await?;
     owner.synchronize().await?;
     peer.synchronize().await?;
+    assert!(peer.direct(&key, Operation::Move).await.is_err());
+    assert_eq!(peer.conversations()[0].server, away);
+    owner.direct(&key, Operation::Move).await?;
     peer.direct(&key, Operation::Move).await?;
     assert_eq!(peer.conversations()[0].phase, Phase::Moving);
     peer.shutdown().await;
     let mut peer = peer_registry.unlock(&target, password).await?;
     assert_eq!(peer.conversations()[0].moves, 2);
-    owner.direct(&key, Operation::Move).await?;
+    owner.direct(&key, Operation::Activate).await?;
     peer.refresh_direct().await?;
     peer.direct(&key, Operation::Send("third courier".into()))
         .await?;
@@ -934,12 +969,17 @@ async fn direct_request_budget_and_revocation() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires private PostgreSQL and TLS"]
-async fn direct_linked_network() -> Result<()> {
-    Box::pin(run_linked()).await
+fn direct_linked_network() -> Result<()> {
+    desktop_stack(|| run_linked(false))
 }
-async fn run_linked() -> Result<()> {
+#[test]
+#[ignore = "requires private PostgreSQL and TLS"]
+fn direct_unanimous() -> Result<()> {
+    desktop_stack(|| run_linked(true))
+}
+async fn run_linked(migrate: bool) -> Result<()> {
     use cords_client_core::client::direct::{Operation, Phase};
     let (service, directory, code) = fixture_with_state(false).await?;
     let service = service.with_attachment_blobs(
@@ -1101,6 +1141,166 @@ async fn run_linked() -> Result<()> {
     assert_eq!(sibling.conversations()[0].messages.len(), 2);
     linked.refresh_direct().await?;
     assert_eq!(linked.conversations()[0].messages.len(), 2);
+    if migrate {
+        let mut replacement = linked;
+        return Box::pin(async {
+            let home = owner.status().server_id;
+            for client in [&mut peer, &mut replacement, &mut sibling] {
+                client.refresh_direct().await?;
+            }
+            for attempt in 0_usize..4 {
+                let turn = attempt.saturating_sub(1);
+                eprintln!("handoff attempt {}", attempt + 1);
+                let (next, state, claim) = fixture_with_state(false).await?;
+                let next = next.with_attachment_blobs(
+                    crate::attachment_blobs::LocalAttachmentBlobs::new(state.path().join("blobs"))?,
+                );
+                activate_candidate(&next).await?;
+                let receipt = Arc::new(DirectProbe::default());
+                let remote = traced_fixture(
+                    &next,
+                    certificate.cert.der().to_vec(),
+                    certificate.signing_key.serialize_der(),
+                    "127.0.0.1:0",
+                    None,
+                    Some(receipt.clone()),
+                    false,
+                )
+                .await?;
+                owner.trust(&remote.origin).await?;
+                owner.claim_ownership(&claim).await?;
+                for client in [&mut peer, &mut sibling] {
+                    client.trust(&remote.origin).await?;
+                    client.authenticate().await?;
+                    client.synchronize().await?;
+                }
+                owner.synchronize().await?;
+                assert!(owner.direct(&key, Operation::Move).await.is_err());
+                replacement.trust(&remote.origin).await?;
+                replacement.authenticate().await?;
+                replacement.synchronize().await?;
+                assert!(peer.direct(&key, Operation::Move).await.is_err());
+                owner.direct(&key, Operation::Move).await?;
+                peer.direct(&key, Operation::Move).await?;
+                sibling.direct(&key, Operation::Move).await?;
+                assert!(owner.direct(&key, Operation::Activate).await.is_err());
+                assert_eq!(owner.conversations()[0].votes, 3);
+                assert_eq!(owner.conversations()[0].required, 4);
+                if turn == 0 {
+                    if attempt == 0 {
+                        // The still-uncommitted voter accepted a later source post.
+                        let dest = replacement.status().server_id;
+                        replacement.select_server(&home).await?;
+                        replacement
+                            .direct(&key, Operation::Send("late at source".into()))
+                            .await?;
+                        replacement.select_server(&dest).await?;
+                        assert!(replacement.direct(&key, Operation::Move).await.is_err());
+                        assert_eq!(replacement.conversations()[0].server, home);
+                    } else {
+                        replacement.direct(&key, Operation::Move).await?;
+                        owner.refresh_direct().await?;
+                        assert!(owner.conversations()[0].can_activate);
+                        // Simulate loss of destination membership after the fourth vote.
+                        let changed = sqlx::query(
+                            "UPDATE memberships SET active=false WHERE device_id=$1 AND active",
+                        )
+                        .bind(&device)
+                        .execute(next.0.store.pool())
+                        .await?
+                        .rows_affected();
+                        assert_eq!(changed, 1);
+                        assert!(owner.direct(&key, Operation::Activate).await.is_err());
+                        assert!(!matches!(owner.conversations()[0].phase, Phase::Ready));
+                    }
+                    receipt.drop_ack.store(true, SeqCst);
+                    assert!(owner.direct(&key, Operation::Withdraw).await.is_err());
+                    owner.direct(&key, Operation::Retry).await?;
+                    for client in [&mut owner, &mut peer, &mut sibling] {
+                        client.refresh_direct().await?;
+                        assert_eq!(client.conversations()[0].server, home);
+                        assert!(client.direct(&key, Operation::Move).await.is_err());
+                        client.select_server(&home).await?;
+                    }
+                    if attempt == 1 {
+                        // Restoration only allows the formerly disconnected device
+                        // to read the already signed abort. No new vote is cast.
+                        sqlx::query("UPDATE memberships SET active=true WHERE device_id=$1")
+                            .bind(&device)
+                            .execute(next.0.store.pool())
+                            .await?;
+                        replacement.refresh_direct().await?;
+                        assert_eq!(replacement.conversations()[0].server, home);
+                    }
+                    replacement.select_server(&home).await?;
+                    owner
+                        .direct(&key, Operation::Send("after withdrawal".into()))
+                        .await?;
+                    for client in [&mut peer, &mut sibling, &mut replacement] {
+                        client.refresh_direct().await?;
+                    }
+                    continue;
+                }
+                replacement.direct(&key, Operation::Move).await?;
+                owner.direct(&key, Operation::Activate).await?;
+                for client in [&mut peer, &mut sibling, &mut replacement] {
+                    client.refresh_direct().await?;
+                    assert_eq!(client.conversations()[0].phase, Phase::Ready);
+                    assert_eq!(client.conversations()[0].devices.len(), 4);
+                }
+                let (a, b) = tokio::join!(
+                    owner.direct(&key, Operation::Send("anchor migrated".into())),
+                    sibling.direct(&key, Operation::Send("linked migrated".into()))
+                );
+                a?;
+                b?;
+                for client in [&mut owner, &mut peer, &mut sibling, &mut replacement] {
+                    client.refresh_direct().await?;
+                    assert_eq!(client.conversations()[0].moves, turn);
+                    assert!(
+                        client.conversations()[0]
+                            .messages
+                            .iter()
+                            .any(|m| m.body == "linked migrated")
+                    );
+                }
+                assert!(
+                    !replacement.conversations()[0]
+                        .messages
+                        .iter()
+                        .any(|m| m.body == "before admission")
+                );
+                if turn == 2 && std::env::var("CORDS_DIRECT_LOAD").as_deref() == Ok("1") {
+                    Box::pin(load_segment(
+                        &mut owner,
+                        &mut sibling,
+                        &mut peer,
+                        &next,
+                        &key,
+                    ))
+                    .await?;
+                }
+                if turn == 2 {
+                    peer.direct(&key, Operation::RemoveDevice(device.clone()))
+                        .await?;
+                    assert!(replacement.refresh_direct().await.is_err());
+                    owner.refresh_direct().await?;
+                    owner
+                        .direct(&key, Operation::Send("post-move exclusion".into()))
+                        .await?;
+                    sibling.refresh_direct().await?;
+                    assert_eq!(sibling.conversations()[0].devices.len(), 3);
+                    assert_eq!(
+                        sibling.conversations()[0].messages.last().unwrap().body,
+                        "post-move exclusion"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await;
+    }
+
     peer.direct(&key, Operation::RemoveDevice(device)).await?;
     assert!(linked.refresh_direct().await.is_err());
     owner
@@ -1139,7 +1339,7 @@ async fn run_linked() -> Result<()> {
     let reply = cords_protocol::interactions::Action::Post {
         text: "retained context".into(),
         reply: Some(owner.conversations()[0].messages[0].message_id.clone()),
-        mention: None,
+        mention: Some(target.clone()),
     };
     owner
         .direct(&key, Operation::Amend(Some(reply.clone())))
@@ -1235,11 +1435,113 @@ async fn run_linked() -> Result<()> {
     assert_eq!(other, b"other");
     owner.direct(&key, Operation::Interact(reply)).await?;
     assert!(owner.conversations()[0].amendment.is_none());
+    replacement.refresh_direct().await?;
+    assert!(
+        replacement.conversations()[0]
+            .posts(&target)
+            .last()
+            .is_some_and(|p| p.mentioned && p.reply.is_empty())
+    );
     let frames: String = sqlx::query_scalar("SELECT frames FROM direct_pairs WHERE id=$1")
         .bind(&key)
         .fetch_one(service.0.store.pool())
         .await?;
     assert!(!frames.contains("sealed-sample") && !frames.contains("with files"));
     assert!(!frames.contains("before admission") && !frames.contains("after exclusion"));
+    Ok(())
+}
+
+// Keep this optional. Real client ratchets, vault writes and wire verification
+// dominate the loopback debug run. No credentials, paths or bodies in metrics.
+async fn load_segment(
+    left: &mut cords_client_core::client::Client,
+    right: &mut cords_client_core::client::Client,
+    offline: &mut cords_client_core::client::Client,
+    server: &Service,
+    key: &str,
+) -> Result<()> {
+    use cords_client_core::client::direct::Operation;
+    use std::time::Instant;
+    async fn send(
+        client: &mut cords_client_core::client::Client,
+        key: &str,
+        file: bool,
+    ) -> Result<u128> {
+        let started = Instant::now();
+        let op = if file {
+            let bytes = vec![0x5a; 300001];
+            let descriptor = client
+                .upload_attachment(
+                    key.parse()?,
+                    bytes.len() as u64,
+                    "load.bin".into(),
+                    "application/octet-stream".into(),
+                    bytes.as_slice(),
+                )
+                .await?;
+            Operation::Files("burst".into(), vec![descriptor])
+        } else {
+            Operation::Send("burst".into())
+        };
+        client.direct(key, op).await?;
+        Ok(started.elapsed().as_millis())
+    }
+    let pool = server.0.store.pool();
+    let deadlocks = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()",
+        )
+        .fetch_one(pool)
+    };
+    let before = deadlocks().await?;
+    let n = offline.conversations()[0].messages.len();
+    let mut plain = Vec::new();
+    let mut files = Vec::new();
+    let started = Instant::now();
+    for i in 0..20 {
+        let file = i % 4 == 0;
+        let (a, b) = tokio::join!(send(left, key, file), send(right, key, file));
+        let bucket = if file { &mut files } else { &mut plain };
+        bucket.extend([a?, b?]);
+    }
+    let elapsed = started.elapsed().as_millis();
+    let at = Instant::now();
+    offline.refresh_direct().await?;
+    let catchup = at.elapsed().as_millis();
+    let posts = offline.conversations()[0].messages[n..].to_vec();
+    assert_eq!(posts.len(), 40);
+    let mut received = 0;
+    for m in posts {
+        for attachment in m.attachments {
+            let mut bytes = Vec::new();
+            offline
+                .prepare_attachment_download(key, &m.message_id, attachment.object_id)
+                .await?
+                .verify(&mut bytes, |_, _| {})
+                .await?;
+            assert_eq!(bytes, vec![0x5a; 300001]);
+            received += 1;
+        }
+    }
+    assert_eq!(received, 10);
+    let size: i32 = sqlx::query_scalar("SELECT octet_length(frames) FROM direct_pairs WHERE id=$1")
+        .bind(key)
+        .fetch_one(pool)
+        .await?;
+    let delta = deadlocks().await? - before;
+    for (kind, bucket) in [("text", &mut plain), ("files", &mut files)] {
+        bucket.sort_unstable();
+        eprintln!(
+            "load {kind} n={} median_ms={} p95_ms={} max_ms={}",
+            bucket.len(),
+            bucket[bucket.len() / 2 - 1],
+            bucket[(95 * bucket.len()).div_ceil(100) - 1],
+            bucket[bucket.len() - 1]
+        );
+    }
+    eprintln!(
+        "load total_ms={elapsed} catchup_ms={catchup} frames_bytes={size} deadlocks={delta} downloads={received}"
+    );
+    assert_eq!(delta, 0);
     Ok(())
 }

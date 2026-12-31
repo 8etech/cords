@@ -39,17 +39,17 @@ CordsDialog {
     property string sending: ""
     property bool editing: false
     readonly property string scope: JSON.stringify([desktop.state.account, desktop.state.server])
-    readonly property var threads: desktop.state.directThreads || []
+    readonly property var threads: (desktop.state.directThreads || []).slice().sort((a,b) => Number(b.favorite) - Number(a.favorite))
     readonly property var thread: threads.find(row => row.id === selection) || null
     readonly property string phase: thread?.phase || ""
     readonly property bool loaded: !!thread && desktop.state.directFocus === selection
-    readonly property string courier: {
-        if (!thread) return desktop.state.origin || "No server selected";
+    readonly property string courier: thread ? originFor(thread.server) || "Original server unavailable" : desktop.state.origin || "No server selected"
+    function originFor(serverId) {
         for (let i = 0; i < desktop.servers.count; ++i) {
             const row = desktop.servers.get(i);
-            if (row.id === thread.server) return row.origin;
+            if (row.id === serverId) return row.origin;
         }
-        return "Original server unavailable";
+        return "";
     }
     readonly property bool online: !!desktop.state.connected && !!desktop.state.supportsDirect
     readonly property bool reachable: online && (!thread || thread.server === desktop.state.server)
@@ -57,12 +57,14 @@ CordsDialog {
         Incoming: "Message request · No text or files exchanged",
         Waiting: "Waiting for acceptance",
         Establish: "Accepted · Finish secure setup",
-        Moving: "Waiting for matching approval on this server · Sending paused",
+        Moving: thread?.requiredVotes ? thread.votes + " of " + thread.requiredVotes + " devices approved · Sending paused. "
+            + (thread.canActivate ? "Finish or cancel this move." : thread.canCancel ? "Wait for all devices or cancel the proposal." : "Waiting for the initiator to finish or cancel.")
+            : "Waiting for matching approval on this server · Sending paused",
         Joining: "Waiting for sender to finish secure setup",
         Ready: "Encrypted · " + (thread?.endpoints?.length || 0) + " devices",
         Closed: "Closed · Read only",
         Blocked: "Blocked · History hidden and activity sharing paused",
-        Pending: "Delivery unconfirmed · Retry the saved submission"
+        Pending: "Unconfirmed · Retry the saved submission on this server. A timeout does not cancel it."
     })[phase] || ""
     function label(account) {
         const person = desktop.state.people?.[account];
@@ -171,6 +173,13 @@ CordsDialog {
                 onClicked: deviceDialog.open()
             }
             CordsButton {
+                visible: inbox.loaded && inbox.phase !== "Blocked"
+                text: inbox.thread?.favorite ? "Unfavorite" : "Favorite"
+                help: "Keep this conversation at the top on this device."
+                enabled: !inbox.desktop.busy && !inbox.editing
+                onClicked: inbox.submit("favorite")
+            }
+            CordsButton {
                 id: refresh
                 objectName: "refreshDirect"
                 text: "Refresh inbox"
@@ -197,7 +206,7 @@ CordsDialog {
             objectName: "directSelector"
             Layout.fillWidth: true
             enabled: count > 0 && !inbox.desktop.busy && !inbox.editing
-            model: inbox.threads.map(row => inbox.label(row.peer) + (row.unread ? " · " + row.unread + " unread" : "") + " · " + row.phase)
+            model: inbox.threads.map(row => (row.favorite ? "★ " : "") + inbox.label(row.peer) + (row.unread ? " · " + row.unread + " unread" : "") + " · " + row.phase)
             currentIndex: inbox.threads.findIndex(row => row.id === inbox.selection)
             displayText: currentIndex < 0 ? "Choose a conversation" : currentText
             Accessible.name: "Direct conversations"
@@ -219,9 +228,26 @@ CordsDialog {
         }
         RowLayout {
             visible: inbox.loaded && inbox.thread.posts.length > 0
+            CordsButton {
+                text: "Older"
+                visible: timeline.pages > 1
+                enabled: timeline.page + 1 < timeline.pages
+                onClicked: ++timeline.page
+            }
+            CordsLabel {
+                visible: timeline.pages > 1
+                text: (timeline.pages - timeline.page) + " / " + timeline.pages
+            }
+            CordsButton {
+                text: "Newer"
+                visible: timeline.pages > 1
+                enabled: timeline.page > 0
+                onClicked: --timeline.page
+            }
             CordsField {
                 id: findText
                 objectName: "findDirect"
+                onTextChanged: timeline.page = 0
                 Layout.fillWidth: true
                 maximumLength: 128
                 placeholderText: "Find in this conversation on this device"
@@ -230,7 +256,7 @@ CordsDialog {
             }
             CordsLabel {
                 visible: !!findText.text
-                text: timeline.count + (timeline.count === 1 ? " result" : " results")
+                text: timeline.matches.length + (timeline.matches.length === 1 ? " result" : " results")
             }
             CordsButton {
                 text: "Mark as read"
@@ -246,18 +272,30 @@ CordsDialog {
             Layout.fillWidth: true
             clip: true
             spacing: 10
-            model: {
+            property int page: 0
+            readonly property int pages: Math.max(1, Math.ceil(matches.length / 24))
+            readonly property var matches: {
                 if (!inbox.loaded) return [];
                 const needle = findText.text.toLowerCase().trim();
                 return needle ? inbox.thread.posts.filter(post => post.body.toLowerCase().includes(needle)) : inbox.thread.posts;
             }
+            model: matches.slice(Math.max(0, matches.length - 24 * (page + 1)), Math.max(0, matches.length - 24 * page))
+            onPagesChanged: if (page >= pages) page = pages - 1
+            Keys.onPressed: event => {
+                if (event.key === Qt.Key_PageUp && page + 1 < pages) ++page;
+                else if (event.key === Qt.Key_PageDown && page > 0) --page;
+                else return;
+                event.accepted = true;
+            }
+            activeFocusOnTab: true
+            Accessible.name: "Conversation history, page " + (pages - page) + " of " + pages
             ScrollBar.vertical: ScrollBar {}
             delegate: Column {
                 id: post
                 required property var modelData
                 width: timeline.width - 14
                 CordsLabel {
-                    text: (parent.modelData.mine ? "You" : inbox.label(inbox.thread?.peer || "")) + " · " + Qt.formatDateTime(new Date(parent.modelData.timestamp * 1000), "ddd hh:mm")
+                    text: (parent.modelData.mentioned ? "Mentioned you · " : "") + (parent.modelData.mine ? "You" : inbox.label(inbox.thread?.peer || "")) + " · " + Qt.formatDateTime(new Date(parent.modelData.timestamp * 1000), "ddd hh:mm")
                     width: parent.width
                     color: Theme.secondary
                 }
@@ -302,9 +340,26 @@ CordsDialog {
                             elide: Text.ElideMiddle
                             maximumLineCount: 1
                         }
+                        readonly property string origin: inbox.originFor(modelData.server)
+                        CordsLabel {
+                            Layout.fillWidth: true
+                            visible: !fileRow.here
+                            text: fileRow.origin ? "Stored on " + fileRow.origin + ". Reopen this conversation there to save, if the file and your access remain available."
+                                : "Original server unavailable. This file did not move with the conversation."
+                            wrapMode: Text.Wrap
+                            textFormat: Text.PlainText
+                        }
+                        CordsButton {
+                            visible: !fileRow.here && !!fileRow.origin
+                            enabled: !inbox.desktop.busy && !inbox.editing && !inbox.desktop.state.transferId
+                            text: "Switch to original server"
+                            Accessible.description: fileRow.origin
+                            onClicked: inbox.desktop.selectServer(fileRow.modelData.server)
+                        }
                         CordsButton {
                             id: saveFile
-                            text: fileRow.here ? "Save…" : "On previous courier"
+                            visible: fileRow.here
+                            text: "Save…"
                             enabled: fileRow.here && inbox.online && !inbox.desktop.state.transferId
                             help: "Only the original courier has this encrypted file. Select it before saving."
                             onClicked: {
@@ -350,7 +405,7 @@ CordsDialog {
             onCountChanged: if (count && follow) positionViewAtEnd()
             Connections {
                 target: inbox
-                function onSelectionChanged() { timeline.follow = true; }
+                function onSelectionChanged() { timeline.page = 0; timeline.follow = true; }
             }
         }
         RowLayout {
@@ -439,7 +494,20 @@ CordsDialog {
                     const data = JSON.parse(inbox.thread.amendment);
                     amend.start({id: data.target || data.reply, body: data.text}, !!data.target);
                     replacement.text = data.text;
+                    mentionPeer.checked = !!data.mention;
                 }
+            }
+            CordsButton {
+                visible: inbox.loaded && !!inbox.thread?.canActivate
+                text: "Finish move…"
+                enabled: inbox.reachable
+                onClicked: confirm.ask("activate")
+            }
+            CordsButton {
+                visible: inbox.loaded && !!inbox.thread?.canCancel
+                text: "Cancel move…"
+                enabled: inbox.reachable
+                onClicked: confirm.ask("withdraw")
             }
             CordsButton {
                 text: "Move to selected server…"
@@ -448,7 +516,7 @@ CordsDialog {
                 onClicked: confirm.ask("move")
             }
             CordsButton {
-                visible: inbox.loaded && !["Closed", "Blocked", "Pending"].includes(inbox.phase)
+                visible: inbox.loaded && !["Closed", "Blocked", "Pending", "Moving"].includes(inbox.phase)
                 enabled: inbox.reachable
                 text: inbox.phase === "Incoming" ? "Decline" : "End conversation"
                 onClicked: confirm.ask("close")
@@ -571,6 +639,7 @@ CordsDialog {
             conversation = inbox.selection;
             message = post.id;
             editMode = editingMessage;
+            mentionPeer.checked = false;
             replacement.text = editMode ? post.body : "";
             open();
         }
@@ -582,6 +651,11 @@ CordsDialog {
         }
         ColumnLayout {
             width: parent.width
+            CordsCheck {
+                id: mentionPeer
+                visible: !amend.editMode && !!inbox.thread?.mentions
+                text: "Mention the other person in this reply"
+            }
             CordsField {
                 id: replacement
                 Layout.fillWidth: true
@@ -602,7 +676,7 @@ CordsDialog {
                     onClicked: {
                         const data = amend.editMode
                             ? {type: "message.edit", target: amend.message, text: replacement.text}
-                            : {type: "message.create", reply: amend.message, mention: null, text: replacement.text};
+                            : {type: "message.create", reply: amend.message, mention: mentionPeer.checked ? inbox.thread.peer : null, text: replacement.text};
                         inbox.desktop.directAction(amend.conversation, "amend", JSON.stringify(data));
                         amend.close();
                     }
@@ -621,7 +695,7 @@ CordsDialog {
                     onClicked: {
                         const data = amend.editMode
                             ? {type: "message.edit", target: amend.message, text: replacement.text}
-                            : {type: "message.create", reply: amend.message, mention: null, text: replacement.text};
+                            : {type: "message.create", reply: amend.message, mention: mentionPeer.checked ? inbox.thread.peer : null, text: replacement.text};
                         inbox.desktop.directAction(inbox.selection, "interact", JSON.stringify(data));
                         amend.close();
                     }
@@ -638,13 +712,15 @@ CordsDialog {
             key = inbox.selection;
             open();
         }
-        title: operation === "move" ? "Approve new courier?" : operation === "block" ? "Block this account?" : operation === "unblock" ? "Unblock this account?" : "End this conversation?"
+        title: operation === "activate" ? "Finish the move?" : operation === "withdraw" ? "Cancel this proposal?" : operation === "move" ? "Approve new courier?" : operation === "block" ? "Block this account?" : operation === "unblock" ? "Unblock this account?" : "End this conversation?"
         onOpened: cancel.forceActiveFocus(Qt.TabFocusReason)
         ColumnLayout {
             width: parent.width
             CordsLabel {
                 Layout.fillWidth: true
-                text: confirm.operation === "move" ? "Move from " + inbox.courier + " to " + inbox.desktop.state.origin + "? Both people must choose the same server with matching history. Sending stops immediately and may stay paused permanently if approvals differ. You cannot move back. Your earlier messages stay on this device."
+                text: confirm.operation === "activate" ? "All devices approved. Make " + inbox.courier + " the delivery server? Once submitted this cannot be cancelled, even if the response is lost."
+                    : confirm.operation === "withdraw" ? "Devices resume on the previous server only after verifying your cancellation. This destination cannot be used again for this conversation."
+                    : confirm.operation === "move" ? "Move from " + inbox.courier + " to " + inbox.desktop.state.origin + "? The original initiator proposes first. Every current device must join and approve on the same server. Sending pauses until the initiator finishes or cancels. Files stay on their original server."
                     : confirm.operation === "block" ? "Hide direct history on this installation, discard the draft and stop direct delivery. All live sharing pauses while anyone is blocked. Previously delivered copies remain."
                     : confirm.operation === "unblock" ? "Show retained history. The conversation stays closed. Previously enabled activity sharing may resume."
                     : "This permanently closes the pilot conversation. Previously delivered copies remain."

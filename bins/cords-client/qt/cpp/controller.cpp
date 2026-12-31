@@ -194,11 +194,13 @@ void Controller::apply(const cords::Snapshot &s) {
             QVariantList files;
             for (const auto &file : post.files)
                 files.append(QVariantMap{{"name", qs(file.name)}, {"id", qs(file.id)}, {"server",qs(file.server)},{"media",qs(file.media)},{"size",QVariant::fromValue(file.size)}});
-            posts.append(QVariantMap{{"id", qs(post.id)}, {"reply", qs(post.reply)}, {"edited", post.edited},
+            posts.append(QVariantMap{{"id", qs(post.id)}, {"mentioned",post.mentioned}, {"reply", qs(post.reply)}, {"edited", post.edited},
                 {"reactions", qs(post.reactions)}, {"liked", post.liked}, {"mine", post.mine}, {"body", qs(post.body)}, {"timestamp", QVariant::fromValue(post.timestamp)},{"files",files}});
         }
         threads.append(QVariantMap{{"id", qs(thread.id)}, {"peer", qs(thread.peer)}, {"server", qs(thread.server)},
-            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close}, {"canMove", thread.can_move}, {"endpoints", strings(thread.endpoints)}, {"canLink",thread.can_link},{"amendment",qs(thread.amendment)}, {"moves",thread.moves}, {"files",thread.files}, {"actions", thread.actions},
+            {"phase", qs(thread.phase)}, {"unread", thread.unread}, {"pendingClose", thread.pending_close}, {"canMove", thread.can_move},
+            {"favorite",thread.favorite},{"mentions",thread.mentions},{"canCancel",thread.can_cancel},{"canActivate",thread.can_activate},
+            {"votes",thread.votes},{"requiredVotes",thread.required_votes}, {"endpoints", strings(thread.endpoints)}, {"canLink",thread.can_link},{"amendment",qs(thread.amendment)}, {"moves",thread.moves}, {"files",thread.files}, {"actions", thread.actions},
             {"draft", qs(thread.draft)}, {"posts", posts}});
     }
     m_state.insert("supportsDirect", s.supports_direct);

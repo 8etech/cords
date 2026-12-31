@@ -3724,7 +3724,13 @@ impl Worker {
                     phase: format!("{:?}", thread.phase),
                     unread: u32::try_from(thread.unread).unwrap_or_default(),
                     pending_close: thread.pending_close,
+                    mentions: thread.mentions,
+                    favorite: thread.favorite,
                     can_move: thread.can_move,
+                    can_cancel: thread.can_cancel,
+                    can_activate: thread.can_activate,
+                    votes: u32::try_from(thread.votes).unwrap_or_default(),
+                    required_votes: u32::try_from(thread.required).unwrap_or_default(),
                     moves: u32::try_from(thread.moves).unwrap_or_default(),
                     endpoints: thread
                         .devices
@@ -3752,6 +3758,7 @@ impl Worker {
                             .posts(&self.view.account)
                             .into_iter()
                             .map(|row| ffi::DirectPost {
+                                mentioned: row.mentioned,
                                 id: row.message.message_id,
                                 edited: row.edited,
                                 reply: row.reply,

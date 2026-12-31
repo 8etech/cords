@@ -701,6 +701,7 @@ pub fn router(service: Service) -> Router {
     let routes = routes
         .route("/api/v1/direct", get(direct::index).post(direct::append))
         .route("/api/v1/direct/heads", get(direct::heads))
+        .route("/api/v1/direct/{id}/pages/{after}", get(direct::page))
         .route("/api/v1/direct/{id}", get(direct::read));
     routes
         .route("/api/v1/join/request", post(join_challenge))
@@ -2662,8 +2663,12 @@ async fn history(
     .await?;
     // Check after authorization and before reading any event. A declaration
     // cannot grant access. Old clients are checked even with pre-upgrade tokens.
-    let mut readers = headers.get_all(cords_protocol::interactions::READER_HEADER).iter();
-    let compatible = readers.next().is_some_and(|value| value == cords_protocol::interactions::FEATURE)
+    let mut readers = headers
+        .get_all(cords_protocol::interactions::READER_HEADER)
+        .iter();
+    let compatible = readers
+        .next()
+        .is_some_and(|value| value == cords_protocol::interactions::FEATURE)
         && readers.next().is_none();
     if !compatible && sqlx::query_scalar::<_, bool>(
         "SELECT action_readers_required OR version=23 FROM cords_schema_metadata WHERE singleton",

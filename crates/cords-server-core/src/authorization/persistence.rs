@@ -36,11 +36,18 @@ pub struct Snapshot {
 /// # Errors
 /// Fails closed on missing or malformed durable policy.
 pub async fn load(tx: &mut Tx<'_>) -> Result<Snapshot, Error> {
-    let (revision, active, admission): (i64, bool, String) = sqlx::query_as(
-        "SELECT revision,active,device_admission FROM role_policy WHERE singleton=TRUE FOR UPDATE",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
+    load_snapshot(tx, false).await
+}
+
+/// Only for transactions that never upgrade this lock or mutate policy.
+pub(super) async fn load_snapshot(tx: &mut Tx<'_>, shared: bool) -> Result<Snapshot, Error> {
+    let query = if shared {
+        "SELECT revision,active,device_admission FROM role_policy WHERE singleton=TRUE FOR SHARE"
+    } else {
+        "SELECT revision,active,device_admission FROM role_policy WHERE singleton=TRUE FOR UPDATE"
+    };
+    let (revision, active, admission): (i64, bool, String) =
+        sqlx::query_as(query).fetch_one(&mut **tx).await?;
     let admission = match admission.as_str() {
         "account_authorized" => DeviceAdmission::AccountAuthorized,
         "administrator_approval" => DeviceAdmission::AdministratorApproval,

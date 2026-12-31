@@ -183,6 +183,8 @@ impl ServerIdentity {
             features.push(cords_protocol::direct::CUTOVER.into());
             features.push(cords_protocol::direct::ACTIONS.into());
             features.push(cords_protocol::direct::DEVICES.into());
+            features.push(cords_protocol::direct::UNANIMOUS.into());
+            features.push(cords_protocol::direct::HISTORY.into());
             if attachments {
                 features.push(cords_protocol::direct::FILES.into());
             }

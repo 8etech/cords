@@ -6,6 +6,11 @@ use crate::messaging::{
 use serde::{Deserialize, Serialize};
 pub const FEATURE: &str = "dm-pair-pilot-v1";
 pub const ACTIONS: &str = "dm-pair-actions-v1";
+pub const HISTORY: &str = "dm-pages-v1";
+pub const PAGE: usize = 16;
+/// Byte budget leaves space for a terminal record and database framing.
+pub const SEGMENT_BYTES: usize = 4 * 1024 * 1024 - 8192;
+pub const UNANIMOUS: &str = "dm-unanimous-v1";
 pub const CUTOVER: &str = "dm-pair-cutover-v1";
 pub const FILES: &str = "dm-pair-files-v1";
 pub const DEVICES: &str = "dm-pair-devices-v1";
@@ -81,6 +86,7 @@ pub enum Action {
     Request,
     RequestActions,
     RequestDevices,
+    RequestContinuity,
     Add {
         contact: Box<Contact>,
         package: String,
@@ -92,6 +98,14 @@ pub enum Action {
         commit: String,
     },
     Cutover(String),
+    Handoff {
+        epoch: u64,
+        links: Vec<Contact>,
+        proof: String,
+    },
+    Vote(String),
+    Activate,
+    Withdraw,
     Accept(String),
     Welcome(String),
     Message(Box<EventUpload>),
@@ -123,6 +137,12 @@ pub fn linked(frames: &[Record]) -> std::collections::BTreeMap<&str, &Contact> {
     let mut map = std::collections::BTreeMap::new();
     for record in frames {
         match &record.value.action {
+            Action::Handoff { links, .. } => {
+                map.clear();
+                for c in links {
+                    map.insert(c.authorization.value.device_id.as_str(), c);
+                }
+            }
             Action::Add { contact, .. } => {
                 map.insert(
                     contact.authorization.value.device_id.as_str(),
@@ -145,8 +165,32 @@ pub fn change(action: &Action) -> bool {
 pub fn devices(frames: &[Record]) -> bool {
     matches!(
         frames.first().map(|f| &f.value.action),
-        Some(Action::RequestDevices)
+        Some(Action::RequestDevices | Action::RequestContinuity | Action::Handoff { .. })
     )
+}
+
+/// First application ordinal (zero-based), including every device vote.
+#[must_use]
+pub fn start(frames: &[Record]) -> usize {
+    match frames.first().map(|f| &f.value.action) {
+        Some(Action::Handoff { links, .. }) => 3 + links.len(),
+        Some(Action::Cutover(_)) => 2,
+        _ => 3,
+    }
+}
+#[must_use]
+pub fn handoff(frames: &[Record]) -> bool {
+    matches!(
+        frames.first().map(|r| &r.value.action),
+        Some(Action::Handoff { .. })
+    )
+}
+#[must_use]
+pub fn activated(frames: &[Record]) -> bool {
+    !handoff(frames)
+        || frames
+            .get(start(frames) - 1)
+            .is_some_and(|r| matches!(r.value.action, Action::Activate))
 }
 
 fn bounded(data: &str) -> bool {
@@ -172,14 +216,71 @@ pub fn predecessor(
     let moving = frames
         .first()
         .is_some_and(|r| matches!(r.value.action, Action::Cutover(_)));
-    let start = if moving { 2 } else { 3 };
+    let start = start(frames);
+    if let Action::Handoff {
+        epoch,
+        links,
+        proof,
+    } = action
+    {
+        if !frames.is_empty()
+            || !first
+            || !bounded(proof)
+            || !(1..=641).contains(epoch)
+            || links.len() > 6
+            || links.len() as u64 >= *epoch
+            || !links
+                .windows(2)
+                .all(|w| w[0].authorization.value.device_id < w[1].authorization.value.device_id)
+            || links.iter().any(|c| {
+                c.user_card.is_some()
+                    || scope.peer(&c.authorization.value.device_id).is_some()
+                    || ![&scope.first.account, &scope.second.account]
+                        .contains(&&c.authorization.value.account_id)
+            })
+            || [&scope.first, &scope.second].iter().any(|p| {
+                links
+                    .iter()
+                    .filter(|c| c.authorization.value.account_id == p.account)
+                    .count()
+                    > 3
+            })
+        {
+            return Err(InvalidObject);
+        }
+        return Ok(String::new());
+    }
+    if !activated(frames) {
+        if frames
+            .iter()
+            .any(|r| matches!(r.value.action, Action::Withdraw | Action::Close))
+        {
+            return Err(InvalidObject);
+        }
+        return match action {
+            Action::Activate if first && frames.len() + 1 == start => Ok(hash(canonical(&frames)?)),
+            Action::Withdraw if first => Ok(hash(canonical(&frames[0])?)),
+            Action::Vote(proof)
+                if bounded(proof) && !first && !frames.iter().any(|r| r.value.sender == sender) =>
+            {
+                Ok(hash(canonical(&frames[0])?))
+            }
+            Action::Close => Ok(hash(canonical(&frames[0])?)),
+            _ => Err(InvalidObject),
+        };
+    }
     let anchor = if first { &scope.first } else { &scope.second };
     let base = frames
         .iter()
         .rposition(|r| change(&r.value.action))
         .map_or(start, |i| i + 1);
     if change(action) {
-        if !devices(frames) || sender != anchor.device || !(3..MESSAGES + 3).contains(&frames.len())
+        if handoff(frames) && matches!(action, Action::Add { .. }) {
+            return Err(InvalidObject);
+        }
+        if !devices(frames)
+            || sender != anchor.device
+            || !(start..MESSAGES + start).contains(&frames.len())
         {
             return Err(InvalidObject);
         }
@@ -197,7 +298,7 @@ pub fn predecessor(
         return Ok(hash(canonical(&frames)?));
     }
     let prior = match action {
-        Action::Request | Action::RequestActions | Action::RequestDevices if first && frames.is_empty() => return Ok(String::new()),
+        Action::Request | Action::RequestActions | Action::RequestDevices | Action::RequestContinuity if first && frames.is_empty() => return Ok(String::new()),
         Action::Cutover(data) if bounded(data) && (frames.is_empty()
             || (moving && frames.len()==1 && frames[0].value.sender!=sender)) => return Ok(String::new()),
         Action::Accept(data) if !moving && !first && frames.len()==1 && bounded(data) => frames.last(),
@@ -214,13 +315,24 @@ pub fn predecessor(
     };
     Ok(hash(canonical(prior.ok_or(InvalidObject)?)?))
 }
+/// Authenticated transport response. Prefix and count are scheduling hints only.
+/// Verify every new record against the complete local prefix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryPage {
+    pub after: usize,
+    pub total: usize,
+    pub prefix: String,
+    pub segment: Transcript,
+}
+
 impl Transcript {
     /// # Errors
     /// Verify structure and device signatures. Callers must check current authority.
     pub fn verify(&self) -> Result<(), InvalidObject> {
         let s = &self.scope;
         if self.frames.is_empty()
-            || self.frames.len() > MESSAGES + 4
+            || self.frames.len() > MESSAGES + 10
             || Endpoint::from_contact(&self.contacts[0])? != s.first
             || Endpoint::from_contact(&self.contacts[1])? != s.second
         {
@@ -248,6 +360,41 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_handoff_framing_and_decisions() -> Result<(), Box<dyn std::error::Error>> {
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../test-vectors/direct-unanimous-v1.json"
+        ))?;
+        let frames = vectors
+            .iter()
+            .map(|v| serde_json::from_value::<Record>(v["frame"].clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(frames.len(), 4);
+        let scope = &frames[0].value.scope;
+        let valid = |i: usize, prefix: &[Record]| {
+            let v = &frames[i].value;
+            predecessor(scope, prefix, &v.sender, &v.action).is_ok_and(|h| h == v.previous)
+        };
+        for (i, f) in frames.iter().enumerate() {
+            f.verify(vectors[i]["public"].as_str().ok_or(InvalidObject)?)?;
+            assert_eq!(
+                hex::encode(crate::messaging::signing_bytes(&f.value)?),
+                vectors[i]["hex"]
+            );
+            assert!(valid(i, &frames[..i.min(2)]));
+        }
+        assert!(!valid(2, &frames[..1]));
+        assert!(!valid(1, &frames[..2]));
+        assert!(!valid(3, &frames[..3]));
+        assert!(valid(3, &frames[..1]));
+        let cancelled = [frames[0].clone(), frames[3].clone()];
+        assert!(!valid(1, &cancelled) && !valid(2, &cancelled) && !activated(&cancelled));
+        assert!(activated(&frames[..3]));
+        let mut forged = frames[..2].to_vec();
+        forged[1].signature = frames[0].signature.clone();
+        assert!(!valid(2, &forged));
+        Ok(())
+    }
     #[test]
     fn independent_device_request_vector() -> Result<(), Box<dyn std::error::Error>> {
         let j: serde_json::Value =

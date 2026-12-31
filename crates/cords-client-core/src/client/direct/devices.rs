@@ -90,14 +90,14 @@ impl Client {
         self.save_issuance().await?;
         Ok(record)
     }
-    async fn save_issuance(&mut self) -> Result<()> {
+    pub(super) async fn save_issuance(&mut self) -> Result<()> {
         if let Err(e) = self.persist(&[], &[]).await {
             self.reload().await?;
             return Err(e);
         }
         Ok(())
     }
-    fn revoked_link(&self, device: &str) -> bool {
+    pub(super) fn revoked_link(&self, device: &str) -> bool {
         self.durable
             .direct
             .issued
@@ -158,7 +158,7 @@ impl Client {
                 && wire::devices(&t.frames)
                 && t.ready()
                 && self.identity.holds_root()
-                && t.frames.len() < wire::MESSAGES + 3,
+                && t.frames.len() < wire::MESSAGES + wire::start(&t.frames),
             "Device changes unavailable"
         );
         let provider = t.provider(&self.crypto)?;
@@ -167,6 +167,10 @@ impl Client {
         let group = t.scope.group();
         let action = match op {
             Operation::AddDevice(offer) => {
+                ensure!(
+                    t.prior.is_empty(),
+                    "Fresh invitations need the original enrollment chain"
+                );
                 let Offer {
                     server,
                     thread,
@@ -254,7 +258,7 @@ impl Thread {
             .context("Original roster missing")?;
         let scope = self.prior.first().map_or(&self.scope, |r| &r.value.scope);
         let mut roster = roster::Roster::pair(scope, contacts, now()?)?;
-        for r in &self.frames {
+        for r in self.prior.iter().chain(&self.frames) {
             roster = advance(roster, &r.value.action)?;
         }
         Ok(roster)

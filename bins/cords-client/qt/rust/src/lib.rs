@@ -157,6 +157,7 @@ pub mod ffi {
     }
     #[derive(Clone, PartialEq, Eq)]
     struct DirectPost {
+        mentioned: bool,
         id: String,
         edited: bool,
         reply: String,
@@ -169,6 +170,8 @@ pub mod ffi {
     }
     #[derive(Clone, PartialEq, Eq)]
     struct DirectThread {
+        favorite: bool,
+        mentions: bool,
         id: String,
         peer: String,
         server: String,
@@ -176,6 +179,10 @@ pub mod ffi {
         unread: u32,
         pending_close: bool,
         can_move: bool,
+        can_cancel: bool,
+        can_activate: bool,
+        votes: u32,
+        required_votes: u32,
         endpoints: Vec<String>,
         amendment: String,
         can_link: bool,
@@ -1550,7 +1557,10 @@ impl Desktop {
             "hide" => return self.submit(Command::DirectHide),
             "read" => Operation::Read,
             "accept" => Operation::Accept,
+            "favorite" => Operation::Favorite,
             "move" => Operation::Move,
+            "activate" => Operation::Activate,
+            "withdraw" => Operation::Withdraw,
             "amend" => Operation::Amend(if text.is_empty() {
                 None
             } else {

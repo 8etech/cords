@@ -131,6 +131,31 @@ pub async fn load(
     now: u64,
     channel: Option<&str>,
 ) -> Result<Decision, Error> {
+    load_snapshot(tx, device, server, server_key, now, channel, false).await
+}
+
+/// A courier never writes policy. All readers in the transaction must use
+/// this path, including the later checks of the other devices.
+#[cfg(any(test, feature = "direct-pilot"))]
+pub(crate) async fn courier(
+    tx: &mut Tx<'_>,
+    device: &str,
+    server: &str,
+    server_key: &str,
+    now: u64,
+) -> Result<Decision, Error> {
+    load_snapshot(tx, device, server, server_key, now, None, true).await
+}
+
+async fn load_snapshot(
+    tx: &mut Tx<'_>,
+    device: &str,
+    server: &str,
+    server_key: &str,
+    now: u64,
+    channel: Option<&str>,
+    shared: bool,
+) -> Result<Decision, Error> {
     // Match existing ownership and identity transition lock order. Resolve the
     // device's account first, then verify that binding again under these locks.
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('server-ownership',0))")
@@ -146,7 +171,7 @@ pub async fn load(
         .bind(&account)
         .execute(&mut **tx)
         .await?;
-    let snapshot = persistence::load(tx).await?;
+    let snapshot = persistence::load_snapshot(tx, shared).await?;
     if !snapshot.active {
         return Err(Error::NotReady);
     }
