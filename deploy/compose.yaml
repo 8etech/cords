@@ -34,7 +34,7 @@ services:
     volumes:
       - server-data:/var/lib/cords
     ports:
-      - "127.0.0.1:4849:4848"
+      - "${CORDS_SERVER_PORT_MAPPING:-127.0.0.1:4849:4848}"
 
   caddy:
     image: caddy:2.10-alpine

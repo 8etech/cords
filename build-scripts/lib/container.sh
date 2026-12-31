@@ -15,7 +15,7 @@ container_absolute_dir() {
   mkdir -p -- "$1"
   (cd "$1" && pwd -P)
 }
-container_run_script() {
+container_run_script() (
   local kind="$1"; shift
   require_linux
   REPO_ROOT="$(cd "$REPO_ROOT" && pwd -P)"
@@ -51,6 +51,17 @@ container_run_script() {
   local suffix=''
   [[ -e /sys/fs/selinux/enforce ]] && suffix=':Z'
   image="${CORDS_BUILD_IMAGE_PREFIX:-cords-build}-${kind}:rust-1.97.1-qt-6.10.3"
+  if [[ "${CORDS_EPHEMERAL_BUILD_IMAGE:-0}" == 1 ]]; then
+    [[ "${CORDS_BUILD_IMAGE_PREFIX:-}" =~ ^cords-ci-[0-9]+-[0-9]+$ ]] || die 'Ephemeral builds require a run-scoped image prefix'
+    cleanup_image() {
+      if "$CONTAINER_ENGINE" image inspect "$image" >/dev/null 2>&1; then
+        "$CONTAINER_ENGINE" image rm "$image" >/dev/null || echo "warning: could not remove $image" >&2
+      fi
+    }
+    trap cleanup_image EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+  fi
   log "Preparing ${kind} build image with ${CONTAINER_ENGINE}"
   "$CONTAINER_ENGINE" build -f "${BUILD_SCRIPTS_DIR}/containers/${kind}.Containerfile" -t "$image" "${BUILD_SCRIPTS_DIR}/containers"
   local mounts=( -v "${source_root}:/workspace:ro${suffix:+,Z}" -v "${dist_root}:/output${suffix}" -v "${target_root}:/build-target${suffix}" -v "${qt_root}:/build-qt${suffix}" -v "${cargo_home_root}:/cache/cargo${suffix}" -v "${cache_root}/home:/cache/home${suffix}" -v "${xwin_cache_root}:/cache/xwin${suffix}" )
@@ -81,7 +92,7 @@ container_run_script() {
     return
   fi
   "$CONTAINER_ENGINE" run --rm "${label[@]}" --user "${uid}:${gid}" --workdir /workspace "${mounts[@]}" "${envs[@]}" "$image" bash "/workspace/build-scripts/${BUILD_SCRIPT_NAME}" "$@"
-}
+)
 
 # Docker image format retains HEALTHCHECK; Podman's OCI default discards it.
 container_build_release_image() {
@@ -116,6 +127,8 @@ container_run_docker_copy() (
   done
   container_id="$("$CONTAINER_ENGINE" create --workdir /workspace "${mounts[@]}" "${args[@]}" "$image" "${command[@]}")"
   trap '"$CONTAINER_ENGINE" rm --force "$container_id" >/dev/null 2>&1 || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   "$CONTAINER_ENGINE" cp "$source/." "${container_id}:/workspace/"
   "$CONTAINER_ENGINE" start --attach "$container_id" || true
   status="$("$CONTAINER_ENGINE" inspect --format '{{.State.ExitCode}}' "$container_id")"

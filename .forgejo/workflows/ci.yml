@@ -91,12 +91,32 @@ jobs:
           set -euo pipefail
           docker version || { echo 'error: Docker daemon unavailable; see .forgejo/docs/release-workflow.md for isolated runner configuration' >&2; exit 1; }
           docker compose version
-          docker compose up --build --wait
-          curl --fail --silent http://127.0.0.1:4849/health/ready
-          curl --fail --silent http://127.0.0.1:4849/.well-known/cords/server | jq -e '.protocol_min == 1 and .signature != ""'
-      - name: Stop topology
+          project="cords-ci-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:-1}"
+          [[ "$project" =~ ^cords-ci-[0-9]+-[0-9]+$ ]]
+          printf 'CORDS_CI_COMPOSE_PROJECT=%s\n' "$project" >> "$GITHUB_ENV"
+          compose=(docker compose --project-name "$project")
+          cleanup() {
+            "${compose[@]}" down --volumes --rmi local || echo "warning: could not clean up $project" >&2
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          export CORDS_SERVER_PORT_MAPPING=127.0.0.1::4848
+          "${compose[@]}" up --build --wait
+          endpoint="$("${compose[@]}" port cords-server 4848)"
+          [[ "$endpoint" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          curl --fail --silent "http://$endpoint/health/ready"
+          curl --fail --silent "http://$endpoint/.well-known/cords/server" | jq -e '.protocol_min == 1 and .signature != ""'
+      - name: Remove the run's remaining topology resources
         if: always()
-        run: docker compose down --volumes
+        shell: bash
+        run: |
+          project="${CORDS_CI_COMPOSE_PROJECT:-}"
+          if [[ "$project" =~ ^cords-ci-[0-9]+-[0-9]+$ ]]; then
+            export CORDS_SERVER_PORT_MAPPING=127.0.0.1::4848
+            docker compose --project-name "$project" down --volumes --rmi local ||
+              echo "warning: could not clean up $project" >&2
+          fi
 
   qt-linux:
     name: Native Qt desktop (Linux x86_64)
@@ -111,7 +131,12 @@ jobs:
           CONTAINER_ENGINE: docker
           CORDS_CONTAINER_TRANSFER: copy
           CARGO_BUILD_JOBS: '4'
-        run: bash build-scripts/linux-client-tar.sh
+        run: |
+          set -euo pipefail
+          export CORDS_BUILD_IMAGE_PREFIX="cords-ci-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:-1}"
+          [[ "$CORDS_BUILD_IMAGE_PREFIX" =~ ^cords-ci-[0-9]+-[0-9]+$ ]]
+          export CORDS_EPHEMERAL_BUILD_IMAGE=1
+          bash build-scripts/linux-client-tar.sh
 
   qt-windows:
     # Native host required; the former Linux cargo-xwin job cannot deploy Qt.
