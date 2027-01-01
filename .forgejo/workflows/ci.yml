@@ -2,9 +2,10 @@ name: Cords checks
 
 "on":
   push:
-    branches: [main]
-    tags: ["v*", "V*"]
-  pull_request:
+    branches: [ci/phase4-native-matrix]
+
+permissions:
+  contents: read
 
 jobs:
   rust-and-frontend:
