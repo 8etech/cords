@@ -227,9 +227,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.97.1 --profile minimal
           qt_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cords-qt.XXXXXXXX")"
           printf 'CORDS_QT_TEMP=%s\n' "$qt_root" >> "$GITHUB_ENV"
+          if ! command -v rustup >/dev/null && [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ]]; then
+            rust_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+            export PATH="$rust_bin:$PATH"
+            printf '%s\n' "$rust_bin" >> "$GITHUB_PATH"
+          fi
+          if ! command -v rustup >/dev/null; then
+            case "$(uname -m)" in
+              arm64) rust_arch=aarch64-apple-darwin; rustup_sha256=20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5 ;;
+              x86_64) rust_arch=x86_64-apple-darwin; rustup_sha256=9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496 ;;
+              *) echo 'Unsupported macOS architecture' >&2; exit 1 ;;
+            esac
+            export CARGO_HOME="$qt_root/cargo" RUSTUP_HOME="$qt_root/rustup"
+            curl --fail --location --silent --show-error --retry 3 --output "$qt_root/rustup-init" \
+              "https://static.rust-lang.org/rustup/archive/1.28.2/$rust_arch/rustup-init"
+            printf '%s  %s\n' "$rustup_sha256" "$qt_root/rustup-init" | shasum -a 256 --check
+            chmod 0755 "$qt_root/rustup-init"
+            "$qt_root/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+            rm -f -- "$qt_root/rustup-init"
+            export PATH="$CARGO_HOME/bin:$PATH"
+            printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
+            printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install 1.97.1 --profile minimal
           python3 -m venv "$qt_root/tools"
           "$qt_root/tools/bin/python" -m pip install aqtinstall==3.3.0 cmake==3.31.6
           "$qt_root/tools/bin/python" -m aqt install-qt mac desktop 6.10.3 clang_64 -O "$qt_root/sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
