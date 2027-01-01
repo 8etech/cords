@@ -207,8 +207,10 @@ jobs:
         if: always()
         shell: bash
         run: |
-          case "${CORDS_QT_TEMP:-}" in
-            "${RUNNER_TEMP:-${TMPDIR:-/tmp}}"/cords-qt.*)
-              rm -rf -- "$CORDS_QT_TEMP" || echo "warning: could not remove the Qt SDK work tree" >&2
-              ;;
-          esac
+          qt_root="${CORDS_QT_TEMP:-}"
+          temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+          name="${qt_root#"$temp_root"/}"
+          if [[ "$qt_root" == "$temp_root/$name" && "$name" =~ ^cords-qt\.[A-Za-z0-9]{8}$ &&
+                -d "$qt_root" && ! -L "$qt_root" ]]; then
+            rm -rf -- "$qt_root" || echo "warning: could not remove the Qt SDK work tree" >&2
+          fi
