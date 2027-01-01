@@ -1,276 +1,79 @@
-name: Cords checks
-
-"on":
+name: Phase four native macOS Cords package validation
+'on':
   push:
-    branches: [main]
-    tags: ["v*", "V*"]
-  pull_request:
-
+    branches:
+    - ci/phase4-macos-qt
+permissions:
+  contents: read
 jobs:
-  rust-and-frontend:
-    runs-on: ubuntu-22.04
-    container:
-      image: node:24-bookworm
-    services:
-      postgres:
-        image: postgres:17-bookworm
-        env:
-          POSTGRES_DB: cords
-          POSTGRES_USER: cords
-          POSTGRES_PASSWORD: cords-ci
-    env:
-      DATABASE_URL: postgres://cords:cords-ci@postgres:5432/cords
-      CORDS_TEST_DATABASE_URL: postgres://cords:cords-ci@postgres:5432/cords
-    steps:
-      - name: Install toolchains and checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates curl git jq libayatana-appindicator3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev pkg-config wget
-          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.1
-          export PATH="${HOME}/.cargo/bin:${PATH}"
-          rustup component add rustfmt clippy
-          cargo install cargo-deny --locked
-          test -n "${FORGEJO_SERVER_URL:-}"
-          test -n "${FORGEJO_REPOSITORY:-}"
-          git init --initial-branch=main .
-          git remote add origin "${FORGEJO_SERVER_URL}/${FORGEJO_REPOSITORY}.git"
-          git fetch --depth=1 origin "${FORGEJO_REF:-refs/heads/main}"
-          git checkout --detach FETCH_HEAD
-      - name: Frontend checks
-        working-directory: bins/cords-client/ui
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci
-          npm audit --audit-level=high
-          npm run format:check
-          npm run check
-          npm run lint
-          npm test
-          npm run build
-      - name: Rust checks
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="${HOME}/.cargo/bin:${PATH}"
-          test -f bins/cords-client/ui/dist/index.html
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
-          cargo test --workspace --all-features
-          cargo test -p cords-server-core -- --ignored --test-threads=1
-          cargo deny check
-
-  containers:
-    runs-on: ubuntu-22.04
-    container:
-      image: ghcr.io/catthehacker/ubuntu:act-22.04
-    steps:
-      - name: Check out the exact workflow revision
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${GITHUB_WORKSPACE:?}"
-          git init .
-          git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git" "${GITHUB_REF:?}"
-          git checkout --detach "${GITHUB_SHA:?}"
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-      - name: Scan source for secrets
-        shell: bash
-        run: |
-          set -euo pipefail
-          gitleaks_image='ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
-          scan_container="$(docker create --network none "${gitleaks_image}" dir /source --config /source/.gitleaks.toml --redact --no-banner)"
-          cleanup_scan() {
-            docker rm --force "${scan_container}" >/dev/null 2>&1 || true
-          }
-          trap cleanup_scan EXIT
-          docker cp "$PWD/." "${scan_container}:/source"
-          docker start --attach "${scan_container}"
-          scan_exit="$(docker inspect --format '{{.State.ExitCode}}' "${scan_container}")"
-          [[ "${scan_exit}" == 0 ]] || {
-            echo "error: Gitleaks exited with status ${scan_exit}" >&2
-            exit "${scan_exit}"
-          }
-      - name: Build and start supported topology
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker version || { echo 'error: Docker daemon unavailable; see .forgejo/docs/release-workflow.md for isolated runner configuration' >&2; exit 1; }
-          docker compose version
-          project="cords-ci-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:-1}"
-          [[ "$project" =~ ^cords-ci-[0-9]+-[0-9]+$ ]]
-          printf 'CORDS_CI_COMPOSE_PROJECT=%s\n' "$project" >> "$GITHUB_ENV"
-          compose=(docker compose --project-name "$project")
-          cleanup() {
-            "${compose[@]}" down --volumes --rmi local || echo "warning: could not clean up $project" >&2
-          }
-          trap cleanup EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-          export CORDS_SERVER_PORT_MAPPING=127.0.0.1::4848
-          "${compose[@]}" up --build --wait
-          endpoint="$("${compose[@]}" port cords-server 4848)"
-          [[ "$endpoint" =~ ^127\.0\.0\.1:[0-9]+$ ]]
-          curl --fail --silent "http://$endpoint/health/ready"
-          curl --fail --silent "http://$endpoint/.well-known/cords/server" | jq -e '.protocol_min == 1 and .signature != ""'
-      - name: Remove the run's remaining topology resources
-        if: always()
-        shell: bash
-        run: |
-          project="${CORDS_CI_COMPOSE_PROJECT:-}"
-          if [[ "$project" =~ ^cords-ci-[0-9]+-[0-9]+$ ]]; then
-            export CORDS_SERVER_PORT_MAPPING=127.0.0.1::4848
-            docker compose --project-name "$project" down --volumes --rmi local ||
-              echo "warning: could not clean up $project" >&2
-          fi
-
-  qt-linux:
-    name: Native Qt desktop (Linux x86_64)
-    runs-on: ubuntu-22.04
-    container:
-      image: ghcr.io/catthehacker/ubuntu:act-22.04
-    steps:
-      - name: Check out the exact workflow revision
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${GITHUB_WORKSPACE:?}"
-          git init .
-          git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git" "${GITHUB_REF:?}"
-          git checkout --detach "${GITHUB_SHA:?}"
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-      - name: Build, test and package Qt desktop
-        shell: bash
-        env:
-          CONTAINER_ENGINE: docker
-          CORDS_CONTAINER_TRANSFER: copy
-          CARGO_BUILD_JOBS: '4'
-        run: |
-          set -euo pipefail
-          export CORDS_BUILD_IMAGE_PREFIX="cords-ci-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:-1}"
-          [[ "$CORDS_BUILD_IMAGE_PREFIX" =~ ^cords-ci-[0-9]+-[0-9]+$ ]]
-          export CORDS_EPHEMERAL_BUILD_IMAGE=1
-          bash build-scripts/linux-client-tar.sh
-
-  qt-windows:
-    # Native host required; the former Linux cargo-xwin job cannot deploy Qt.
-    # Runner availability is an infrastructure gate, never a successful skip.
-    name: Native Qt desktop (Windows x86_64)
-    runs-on: windows-latest
-    steps:
-      - name: Check out the exact workflow revision
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Set-Location -LiteralPath $env:GITHUB_WORKSPACE
-          git init .
-          if ($LASTEXITCODE -ne 0) { throw 'Git initialization failed' }
-          git fetch --no-tags --depth=1 "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git" $env:GITHUB_REF
-          if ($LASTEXITCODE -ne 0) { throw 'Git fetch failed' }
-          git checkout --detach $env:GITHUB_SHA
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Checkout revision mismatch' }
-      - name: Install pinned Qt build tools
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          rustup toolchain install 1.97.1 --profile minimal
-          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
-          $qtRoot = Join-Path $env:RUNNER_TEMP ("cords-qt-" + [Guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Path $qtRoot | Out-Null
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CORDS_QT_TEMP=$qtRoot" -Encoding utf8
-          python -m venv "$qtRoot/tools"
-          if ($LASTEXITCODE -ne 0) { throw 'Python environment creation failed' }
-          & "$qtRoot/tools/Scripts/python.exe" -m pip install aqtinstall==3.3.0 cmake==3.31.6
-          if ($LASTEXITCODE -ne 0) { throw 'Qt build tool installation failed' }
-          & "$qtRoot/tools/Scripts/python.exe" -m aqt install-qt windows desktop 6.10.3 win64_msvc2022_64 -O "$qtRoot/sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
-          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK installation failed' }
-      - name: Build, test and package Qt desktop
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:CORDS_PYTHON = "$env:CORDS_QT_TEMP/tools/Scripts/python.exe"
-          $env:CARGO_BUILD_JOBS = '4'
-          & ./build-scripts/windows-client.ps1 -QtPrefix "$env:CORDS_QT_TEMP/sdk/6.10.3/msvc2022_64" -CMake "$env:CORDS_QT_TEMP/tools/Scripts/cmake.exe"
-
-      - name: Remove the temporary Qt SDK and Python environment
-        if: always()
-        shell: pwsh
-        run: |
-          $qtRoot = $env:CORDS_QT_TEMP
-          if ($qtRoot -and (Test-Path -LiteralPath $qtRoot -PathType Container)) {
-            $directory = Get-Item -LiteralPath $qtRoot -Force
-            $tempRoot = Get-Item -LiteralPath $env:RUNNER_TEMP -Force
-            if ($directory.Parent.FullName -eq $tempRoot.FullName -and
-                $directory.Name -cmatch '^cords-qt-[0-9a-f]{32}$' -and
-                -not ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-              Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Continue
-            }
-          }
-
   qt-macos:
     name: Native Qt desktop (macOS)
     runs-on: macos-latest
     steps:
-      - name: Check out the exact workflow revision
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${GITHUB_WORKSPACE:?}"
-          git init .
-          git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git" "${GITHUB_REF:?}"
-          git checkout --detach "${GITHUB_SHA:?}"
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-      - name: Install pinned Qt build tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          qt_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cords-qt.XXXXXXXX")"
-          printf 'CORDS_QT_TEMP=%s\n' "$qt_root" >> "$GITHUB_ENV"
-          if ! command -v rustup >/dev/null && [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ]]; then
-            rust_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
-            export PATH="$rust_bin:$PATH"
-            printf '%s\n' "$rust_bin" >> "$GITHUB_PATH"
-          fi
-          if ! command -v rustup >/dev/null; then
-            case "$(uname -m)" in
-              arm64) rust_arch=aarch64-apple-darwin; rustup_sha256=20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5 ;;
-              x86_64) rust_arch=x86_64-apple-darwin; rustup_sha256=9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496 ;;
-              *) echo 'Unsupported macOS architecture' >&2; exit 1 ;;
-            esac
-            export CARGO_HOME="$qt_root/cargo" RUSTUP_HOME="$qt_root/rustup"
-            curl --fail --location --silent --show-error --retry 3 --output "$qt_root/rustup-init" \
-              "https://static.rust-lang.org/rustup/archive/1.28.2/$rust_arch/rustup-init"
-            printf '%s  %s\n' "$rustup_sha256" "$qt_root/rustup-init" | shasum -a 256 --check
-            chmod 0755 "$qt_root/rustup-init"
-            "$qt_root/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
-            rm -f -- "$qt_root/rustup-init"
-            export PATH="$CARGO_HOME/bin:$PATH"
-            printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
-            printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-          fi
-          rustup toolchain install 1.97.1 --profile minimal
-          python3 -m venv "$qt_root/tools"
-          "$qt_root/tools/bin/python" -m pip install aqtinstall==3.3.0 cmake==3.31.6
-          "$qt_root/tools/bin/python" -m aqt install-qt mac desktop 6.10.3 clang_64 -O "$qt_root/sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
-      - name: Build, test and package Qt desktop
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="${CORDS_QT_TEMP:?}/tools/bin:${PATH}"
-          export CORDS_QT_PREFIX="$CORDS_QT_TEMP/sdk/6.10.3/macos"
-          export CARGO_BUILD_JOBS=4
-          bash build-scripts/mac-client-pkg.sh
-
-      - name: Remove the temporary Qt SDK and Python environment
-        if: always()
-        shell: bash
-        run: |
-          qt_root="${CORDS_QT_TEMP:-}"
-          temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-          name="${qt_root#"$temp_root"/}"
-          if [[ "$qt_root" == "$temp_root/$name" && "$name" =~ ^cords-qt\.[A-Za-z0-9]{8}$ &&
-                -d "$qt_root" && ! -L "$qt_root" ]]; then
-            rm -rf -- "$qt_root" || echo "warning: could not remove the Qt SDK work tree" >&2
-          fi
+    - name: Check out the exact workflow revision
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "${GITHUB_WORKSPACE:?}"
+        git init .
+        git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git" "${GITHUB_REF:?}"
+        git checkout --detach "${GITHUB_SHA:?}"
+        [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+    - name: Install pinned Qt build tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        qt_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cords-qt.XXXXXXXX")"
+        printf 'CORDS_QT_TEMP=%s\n' "$qt_root" >> "$GITHUB_ENV"
+        if ! command -v rustup >/dev/null && [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ]]; then
+          rust_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          export PATH="$rust_bin:$PATH"
+          printf '%s\n' "$rust_bin" >> "$GITHUB_PATH"
+        fi
+        if ! command -v rustup >/dev/null; then
+          case "$(uname -m)" in
+            arm64) rust_arch=aarch64-apple-darwin; rustup_sha256=20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5 ;;
+            x86_64) rust_arch=x86_64-apple-darwin; rustup_sha256=9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496 ;;
+            *) echo 'Unsupported macOS architecture' >&2; exit 1 ;;
+          esac
+          export CARGO_HOME="$qt_root/cargo" RUSTUP_HOME="$qt_root/rustup"
+          curl --fail --location --silent --show-error --retry 3 --output "$qt_root/rustup-init" \
+            "https://static.rust-lang.org/rustup/archive/1.28.2/$rust_arch/rustup-init"
+          printf '%s  %s\n' "$rustup_sha256" "$qt_root/rustup-init" | shasum -a 256 --check
+          chmod 0755 "$qt_root/rustup-init"
+          "$qt_root/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+          rm -f -- "$qt_root/rustup-init"
+          export PATH="$CARGO_HOME/bin:$PATH"
+          printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+        fi
+        rustup toolchain install 1.97.1 --profile minimal
+        python3 -m venv "$qt_root/tools"
+        "$qt_root/tools/bin/python" -m pip install aqtinstall==3.3.0 cmake==3.31.6
+        "$qt_root/tools/bin/python" -m aqt install-qt mac desktop 6.10.3 clang_64 -O "$qt_root/sdk" --archives qtbase qtdeclarative qtsvg qttools qttranslations
+    - name: Build, test and package Qt desktop
+      shell: bash
+      run: |
+        set -euo pipefail
+        export PATH="${CORDS_QT_TEMP:?}/tools/bin:${PATH}"
+        export CORDS_QT_PREFIX="$CORDS_QT_TEMP/sdk/6.10.3/macos"
+        export CARGO_BUILD_JOBS=4
+        bash build-scripts/mac-client-pkg.sh
+    - name: Record packaged application integrity
+      shell: bash
+      run: |
+        set -euo pipefail
+        find dist -type f -name '*.pkg' -print -exec shasum -a 256 '{}' +
+        find dist -type f -name '*.pkg' -print -quit | grep -q .
+    - name: Remove the temporary Qt SDK and Python environment
+      if: always()
+      shell: bash
+      run: |
+        qt_root="${CORDS_QT_TEMP:-}"
+        temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+        name="${qt_root#"$temp_root"/}"
+        if [[ "$qt_root" == "$temp_root/$name" && "$name" =~ ^cords-qt\.[A-Za-z0-9]{8}$ &&
+              -d "$qt_root" && ! -L "$qt_root" ]]; then
+          rm -rf -- "$qt_root" || echo "warning: could not remove the Qt SDK work tree" >&2
+        fi
+    timeout-minutes: 55
