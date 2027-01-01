@@ -67,7 +67,15 @@ jobs:
     container:
       image: ghcr.io/catthehacker/ubuntu:act-22.04
     steps:
-      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check out the exact workflow revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          git init .
+          git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git" "${GITHUB_REF:?}"
+          git checkout --detach "${GITHUB_SHA:?}"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
       - name: Scan source for secrets
         shell: bash
         run: |
@@ -124,7 +132,15 @@ jobs:
     container:
       image: ghcr.io/catthehacker/ubuntu:act-22.04
     steps:
-      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check out the exact workflow revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          git init .
+          git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git" "${GITHUB_REF:?}"
+          git checkout --detach "${GITHUB_SHA:?}"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
       - name: Build, test and package Qt desktop
         shell: bash
         env:
@@ -144,7 +160,17 @@ jobs:
     name: Native Qt desktop (Windows x86_64)
     runs-on: windows-latest
     steps:
-      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check out the exact workflow revision
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:GITHUB_WORKSPACE
+          git init .
+          if ($LASTEXITCODE -ne 0) { throw 'Git initialization failed' }
+          git fetch --no-tags --depth=1 "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git" $env:GITHUB_REF
+          if ($LASTEXITCODE -ne 0) { throw 'Git fetch failed' }
+          git checkout --detach $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Checkout revision mismatch' }
       - name: Install pinned Qt build tools
         shell: pwsh
         run: |
@@ -173,17 +199,29 @@ jobs:
         shell: pwsh
         run: |
           $qtRoot = $env:CORDS_QT_TEMP
-          if ($qtRoot -and (Split-Path -Parent $qtRoot) -eq $env:RUNNER_TEMP -and
-              (Split-Path -Leaf $qtRoot) -cmatch '^cords-qt-[0-9a-f]{32}$' -and
-              (Test-Path -LiteralPath $qtRoot -PathType Container)) {
-            Remove-Item -LiteralPath $qtRoot -Recurse -Force -ErrorAction Continue
+          if ($qtRoot -and (Test-Path -LiteralPath $qtRoot -PathType Container)) {
+            $directory = Get-Item -LiteralPath $qtRoot -Force
+            $tempRoot = Get-Item -LiteralPath $env:RUNNER_TEMP -Force
+            if ($directory.Parent.FullName -eq $tempRoot.FullName -and
+                $directory.Name -cmatch '^cords-qt-[0-9a-f]{32}$' -and
+                -not ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Continue
+            }
           }
 
   qt-macos:
     name: Native Qt desktop (macOS)
     runs-on: macos-latest
     steps:
-      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check out the exact workflow revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          git init .
+          git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git" "${GITHUB_REF:?}"
+          git checkout --detach "${GITHUB_SHA:?}"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
       - name: Install pinned Qt build tools
         shell: bash
         run: |
